@@ -5555,6 +5555,17 @@ class TickAhead(RepoCase):
         updated = self.repo.merge("origin/main")
         self.repo.publish_pr(5, updated)
         five = dict(prs[0], headRefOid=updated)
+        # A main newer than the one it was found red with is new
+        # evidence (agent-forge #638)...
+        self.assertEqual(m.red_suspects(self.state, [five], self.repo.path,
+                                        self.repo.main_tip()), {})
+        # ...but #627's update merged the tick's own tip, the one the
+        # hand-back recorded.
+        path = os.path.join(self.state, m.RED_SUSPECT_FILE)
+        saved = m.load_json(path, {})
+        self.assertTrue(saved["5"].get("main"))
+        saved["5"]["main"] = self.repo.main_tip()
+        m.save_json(path, saved)
         self.assertIn("5", m.red_suspects(self.state, [five], self.repo.path,
                                           self.repo.main_tip()))
         before = len(self.github.writes)
@@ -10870,6 +10881,21 @@ class UpdateOnce(Tick):
             lambda line: None)
         self.assertEqual((got, list(said)), ([], ["5"]))
 
+    def test_a_red_suspect_hand_back_is_released_by_a_green_rerun(self):
+        # Seen on 2026-11-29 (#642): handed back as a red suspect, the
+        # head then back at the approved commit, the suspect's own entry
+        # (keyed to the other head) gone, and a green rerun released
+        # nothing.
+        said = {"5": {"approved": T1, "head": "a" * 40, "at": T1,
+                      "reason": m.RED_SUSPECT_REASON % (
+                          m.STATUS_CONTEXT, m.MAIN)}}
+        got = m.clear_green_reruns(
+            said, [pr(5, head="a" * 40)],
+            {"results": {"a" * 40: {"ok": True, "finished": T3,
+                                    "rerun_of": "a" * 40}}},
+            lambda line: None)
+        self.assertEqual((got, list(said)), ([5], []))
+
     def test_other_hand_backs_are_left_alone(self):
         said = {"5": {"approved": T1, "head": "a" * 40, "at": T1,
                       "reason": m.CONFLICT_REASON}}
@@ -12614,6 +12640,25 @@ class UpdateWalk(RepoCase):
         own = pr(5, head=self.repo.commit("g.txt", "fix\n", "fix"))
         self.assertEqual(m.red_suspects(state, [own], self.repo.path, tip),
                          {})
+
+    def test_a_red_suspect_loses_its_hold_to_a_newer_main(self):
+        # agent-forge #638: one project, 2026-11-28, the author merged a
+        # main newer than the one the suspect was found red with, which
+        # fixed the red, and the new head was handed back for the old
+        # head's red.
+        state = tempfile.mkdtemp(dir=self.tmp.name)
+        path = os.path.join(state, m.RED_SUSPECT_FILE)
+        tip = self.repo.main_tip()
+        older = m.git(self.repo.path, "rev-parse", tip + "^").stdout.strip()
+        m.save_json(path, {"5": {"head": self.approved, "reason": "red",
+                                 "main": older}})
+        self.assertEqual(m.red_suspects(state, [self.item], self.repo.path,
+                                        tip), {})
+        # Found red with the tip it was then brought up to: kept.
+        m.save_json(path, {"5": {"head": self.approved, "reason": "red",
+                                 "main": tip}})
+        self.assertEqual(list(m.red_suspects(state, [self.item],
+                                             self.repo.path, tip)), ["5"])
 
     def test_a_covered_green_of_the_head_does_not(self):
         # A batch's cover isn't a run of its own.

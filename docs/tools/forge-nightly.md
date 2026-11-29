@@ -73,7 +73,11 @@ Each tick, under its own lock:
 **Judges the newest run.** It reads the newest runs of
 `nightly.workflow` on the default branch that were started by
 `schedule` or `workflow_dispatch`, and judges the newest completed one
-not yet judged, by its `nightly.job` jobs:
+if it is newer than the last it judged (a later run, or a later attempt
+of the same run), by its `nightly.job` jobs. A rerun puts its run back
+in progress, so the newest completed run is then an older one, judged
+before; it is not judged again, so a green that predates the red never
+closes its issue:
 
 * **green** when each succeeded (`GREEN run <id> at <sha>`);
 * **red** when one failed, timed out or failed to start

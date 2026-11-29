@@ -8352,7 +8352,14 @@ def red_suspects(state_dir, prs, repo=None, main_tip=None, run=sh):
     then keeps the head from the tick's start: on one project on
     2026-11-28 the next tick dropped the entry, updated the suspect
     again and put it first in a train, which went red on it 40 minutes
-    later."""
+    later.
+
+    Such a merge keeps it only when the default branch it brought in
+    was already in the tip the suspect was found red with (`main`): a
+    newer tip is new evidence, since it may carry the fix (agent-forge
+    #638). On one project on 2026-11-28 the author merged a newer tip
+    that fixed the red, and the next tick handed the new head back for
+    the old head's red, naming a head nothing had tested."""
     by_number = {str(pr["number"]): pr for pr in prs}
     saved = load_json(os.path.join(state_dir, RED_SUSPECT_FILE), {})
     kept = {}
@@ -8363,9 +8370,31 @@ def red_suspects(state_dir, prs, repo=None, main_tip=None, run=sh):
             continue
         if pr["headRefOid"] == v.get("head") or (
                 repo is not None and main_tip and v.get("head")
-                in update_walk(pr, repo, main_tip, run)[1:]):
+                and merged_only_known_main(pr, v, repo, main_tip, run)):
             kept[k] = v
     return kept
+
+
+def merged_only_known_main(pr, entry, repo, main_tip, run=sh):
+    """Whether `pr`'s head is the red suspect `entry`'s head brought up
+    to date (`update_walk`) with nothing of the default branch newer
+    than the tip it was found red with (`entry["main"]`): each merge's
+    second parent is that tip or an ancestor of it. An entry without
+    `main` only needs the walk, as before agent-forge #638."""
+    walk = update_walk(pr, repo, main_tip, run)
+    if entry["head"] not in walk[1:]:
+        return False
+    red_main = entry.get("main")
+    if not isinstance(red_main, str) or not red_main:
+        return True
+    for merge in walk[:walk.index(entry["head"])]:
+        parents = git(repo, "rev-list", "--parents", "-n", "1", merge,
+                      run=run).stdout.split()
+        if len(parents) != 3 or git(
+                repo, "merge-base", "--is-ancestor", parents[2], red_main,
+                run=run).returncode != 0:
+            return False
+    return True
 
 
 def rerun_green(entry, head, check_state, repo, run=sh):
@@ -8405,9 +8434,15 @@ def rerun_green(entry, head, check_state, repo, run=sh):
 
 def red_hand_back(reason):
     """Whether a hand-back's `reason` is the build check's red on the
-    head itself."""
-    return isinstance(reason, str) and \
+    head itself, or a red batch's search finding it red on its own
+    (designs/0044, rule 4). A suspect's own entry in `red-suspects.json`
+    is keyed to the head it was found red at, so once the head moves
+    back to the approved commit only this hand-back is left to release
+    it: seen on 2026-11-29 (#642), approved and green, and kept out
+    until it was approved again."""
+    return isinstance(reason, str) and (
         reason.startswith(head_context() + " is failure")
+        or reason.startswith(RED_SUSPECT_REASON.split("%s")[0]))
 
 
 def clear_green_reruns(said, prs, check_state, out):
