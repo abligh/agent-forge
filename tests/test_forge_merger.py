@@ -10881,6 +10881,21 @@ class UpdateOnce(Tick):
             lambda line: None)
         self.assertEqual((got, list(said)), ([], ["5"]))
 
+    def test_a_red_suspect_hand_back_is_released_by_a_green_rerun(self):
+        # Seen on 2026-11-29 (#642): handed back as a red suspect, the
+        # head then back at the approved commit, the suspect's own entry
+        # (keyed to the other head) gone, and a green rerun released
+        # nothing.
+        said = {"5": {"approved": T1, "head": "a" * 40, "at": T1,
+                      "reason": m.RED_SUSPECT_REASON % (
+                          m.STATUS_CONTEXT, m.MAIN)}}
+        got = m.clear_green_reruns(
+            said, [pr(5, head="a" * 40)],
+            {"results": {"a" * 40: {"ok": True, "finished": T3,
+                                    "rerun_of": "a" * 40}}},
+            lambda line: None)
+        self.assertEqual((got, list(said)), ([5], []))
+
     def test_other_hand_backs_are_left_alone(self):
         said = {"5": {"approved": T1, "head": "a" * 40, "at": T1,
                       "reason": m.CONFLICT_REASON}}
