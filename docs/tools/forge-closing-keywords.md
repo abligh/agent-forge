@@ -111,7 +111,9 @@ commit count and `closingIssuesReferences` from GitHub, and refuses:
   the bodies are joined beneath the title, so the count is no defence;
 * a title keyword, at two or more commits (when the title is the squash
   subject), that the body does not declare;
-* a body keyword in a sentence that denies it.
+* a body keyword in a sentence that denies it, or one whose issue
+  another sentence of the body names in a denial ("...and close #12."
+  then "This closes nothing; #12 closes later.").
 
 It prints what it read and the whole set the merge will close:
 
@@ -151,7 +153,8 @@ request's commits, and none already on its base branch. A range using
 
 **`--check-body FILE`** reads one local file and reports, per keyword,
 `FILE:line:column`. On `--surface body`, code spans and fences disarm
-a keyword, as GitHub reads a body; a denial in a sentence is refused.
+a keyword, as GitHub reads a body; a denial naming an issue the body
+closes is refused, in the keyword's sentence or another.
 On `--surface commit`, code is not known to disarm one in a commit
 message, so a keyword in code still counts, and the report says so. A
 keyword on line 1 of a commit message (the subject) is reported, not

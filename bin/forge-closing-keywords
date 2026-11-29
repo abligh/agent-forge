@@ -509,15 +509,26 @@ def sentences(text):
     return out
 
 
+# A plain mention of an issue number, keyword or not. `&#12;` is an
+# entity and `x#12` part of a word, so neither counts.
+MENTION_RE = re.compile(r"(?<![\w&#])#(\d+)\b")
+
+
 def negated_closers(body, acts_on):
-    """[(number, sentence)] for each body keyword GitHub will act on
-    (`acts_on`) whose sentence is a denial. The body is read with code
-    blanked, so a keyword quoted to explain it is not refused."""
+    """[(number, sentence)] for each issue GitHub will close from the
+    body (`acts_on`) that a denial in the body names: a sentence that
+    is a denial and holds the keyword itself, or that mentions the
+    number anywhere else in the body. "...and close #12." followed by
+    "This closes nothing; #12 closes later." closes #12 against its
+    own words just as one sentence would (seen 2026-11-29). The body
+    is read with code blanked, so a keyword quoted to explain it is not
+    refused."""
     found = []
     for sentence in sentences(blank_code(body)):
         if not NEGATION_RE.search(sentence):
             continue
-        for n in refs(sentence):
+        named = refs(sentence) + [int(n) for n in MENTION_RE.findall(sentence)]
+        for n in named:
             if n in acts_on and (n, sentence) not in found:
                 found.append((n, sentence))
     return found
