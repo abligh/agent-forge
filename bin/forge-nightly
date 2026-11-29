@@ -8,7 +8,9 @@ of the build check, the Merger and the router (designs/0028). Without
 a `nightly` section it does nothing. Each tick reads the newest runs of
 `nightly.workflow` on the default branch that were scheduled or
 dispatched (`schedule`, `workflow_dispatch`), and judges the newest
-completed one it has not judged yet by the jobs named `nightly.job`
+completed one newer than the last it judged (a later run, or a rerun's
+later attempt; while a rerun is in progress, the older run completed
+before it is not judged again) by the jobs named `nightly.job`
 (or `<job> (...)`, a matrix's): green when each succeeded, red when
 one failed or timed out, and neither (cancelled, say) otherwise.
 A judged run whose `nightly.release_jobs` all succeeded published its
@@ -228,6 +230,25 @@ query($o: String!, $r: String!, $first: Int!, $after: String) {
 """ + OPEN_PRS_QUERY[OPEN_PRS_QUERY.index("fragment closes"):]
 # At most this many pages of open pull requests (OPEN_PAGE each).
 OPEN_PAGES = 10
+
+
+def newer(run, kept):
+    """Whether `run` is newer than the run `kept` last judged: a larger
+    id (run ids rise), or the same run's later attempt (a rerun). A
+    rerun puts its run back in progress, so the newest completed run is
+    then an older one, judged long ago; judging it again would close an
+    issue on a green that predates the red."""
+    judged = kept.get("judged")
+    if judged is None or run["id"] > judged:
+        return True
+    return (run["id"] == judged
+            and (run.get("run_attempt") or 1) > (kept.get("attempt") or 1))
+
+
+def mark_judged(kept, run):
+    """Record `run` as the last judged, with its attempt."""
+    kept["judged"] = run["id"]
+    kept["attempt"] = run.get("run_attempt") or 1
 
 
 def own_messages(pr):
@@ -1185,14 +1206,14 @@ class Tick:
         kept = saved.setdefault("side", {})
         done = [r for r in runs if r.get("status") == "completed"]
         newest = done[0] if done else None
-        if newest is not None and newest["id"] != kept.get("judged"):
+        if newest is not None and newer(newest, kept):
             jobs = self.get("/repos/%s/actions/runs/%d/jobs?per_page=100"
                             % (self.repo, newest["id"]),
                             "the jobs of run %s" % newest["id"]).get(
                                 "jobs") or []
             ran = [j for name in side["jobs"] for j in decisive_jobs(jobs, name)
                    if j.get("conclusion") not in ("skipped", None)]
-            kept["judged"] = newest["id"]
+            mark_judged(kept, newest)
             if ran:
                 red = [j.get("name") for j in ran
                        if j.get("conclusion") in RED]
@@ -1439,9 +1460,9 @@ def main(argv=None, out=print, err=None, environ=None, now=None,
                 tick.find_steps(saved)
             else:
                 saved.pop("steps", None)
-            if newest is not None and newest["id"] != saved.get("judged"):
+            if newest is not None and newer(newest, saved):
                 if tick.judge(saved, newest):
-                    saved["judged"] = newest["id"]
+                    mark_judged(saved, newest)
                     # Keep the judgement even if a later read this tick
                     # fails: its comment is posted, and a tick skipped
                     # after it would judge, and post, the same run again.

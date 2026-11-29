@@ -314,6 +314,34 @@ class Main(unittest.TestCase):
         self.assertEqual(self.writes("POST", "/issues"), [])
         self.assertEqual(self.writes("POST", "/comments"), [])
 
+    def test_a_rerun_in_progress_does_not_judge_the_older_run_again(self):
+        # The red run is rerun: it is in progress again, so the newest
+        # completed run is the older green one, judged before the red.
+        self.red_night()
+        self.main()
+        self.gh.writes.clear()
+        rerun = run(2, RED_SHA, status="in_progress")
+        rerun["run_attempt"] = 2
+        self.gh.runs[0] = rerun
+        self.main(now=NOW + datetime.timedelta(minutes=5))
+        self.assertEqual(self.writes("PATCH"), [])
+        self.assertEqual(self.writes("POST", "/comments"), [])
+        self.assertEqual(self.saved()["judged"], 2)
+        self.assertIsNotNone(self.saved().get("issue"))
+
+    def test_a_rerun_s_completed_attempt_is_judged(self):
+        self.red_night()
+        self.main()
+        self.gh.writes.clear()
+        rerun = run(2, RED_SHA, "success", ended=NOW)
+        rerun["run_attempt"] = 2
+        self.gh.runs[0] = rerun
+        self.gh.jobs[2] = GREEN_JOBS
+        self.main(now=NOW + datetime.timedelta(minutes=5))
+        [(_, path, body)] = self.writes("PATCH")
+        self.assertEqual((path, body["state"]), ("/issues/101", "closed"))
+        self.assertEqual(self.saved()["attempt"], 2)
+
     def test_a_later_red_run_comments_and_adds_new_owners(self):
         self.red_night()
         self.main()
