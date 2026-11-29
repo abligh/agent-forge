@@ -22,7 +22,7 @@ import math
 import os
 import re
 
-from agent_forge import proc
+from agent_forge import proc, untimed
 
 CONFIG_DIR = ".agent-forge"
 CONFIG_NAME = os.path.join(CONFIG_DIR, "config.json")
@@ -77,7 +77,9 @@ MEMORY = {"dir": str, "remote": str, "git_dir": str, "seed_dir": str,
           "long_line": int}
 # forge-quiet and what honours a hold (agent_forge/quiet.py).
 QUIET = {"dir": str, "max_minutes": int, "settle": list,
-         "settle_minutes": int}
+         "settle_minutes": int, "untimed": dict}
+# What a hold does to the work forge-untimed runs (designs/0020).
+QUIET_UNTIMED = {"enabled": bool, "default_on_hold": str, "slice": str}
 # forge-queue (designs/0023): named queues of slow jobs.
 QUEUE = {"queues": dict, "state_dir": str, "retain_days": int}
 QUEUE_ENTRY = {"slots": int, "nice": int, "timeout_minutes": int,
@@ -511,6 +513,22 @@ def _check_quiet(quiet, present, problems):
         problems.append("quiet.settle must be a non-empty list of strings")
     if _is(quiet.get("settle_minutes"), int) and quiet["settle_minutes"] < 1:
         problems.append("quiet.settle_minutes must be at least 1")
+    if "untimed" in quiet:
+        _check_quiet_untimed(quiet["untimed"], problems)
+
+
+def _check_quiet_untimed(entry, problems):
+    """`quiet.untimed`: what a hold does to forge-untimed's scopes."""
+    if not _fields("quiet.untimed", entry, QUIET_UNTIMED, problems):
+        return
+    mode = entry.get("default_on_hold")
+    if isinstance(mode, str) and mode not in untimed.MODES:
+        problems.append("quiet.untimed.default_on_hold must be one of %s"
+                        % ", ".join(untimed.MODES))
+    name = entry.get("slice")
+    if isinstance(name, str) and not untimed.SLICE_RE.match(name):
+        problems.append("quiet.untimed.slice must be a systemd slice's "
+                        "name, ending .slice")
 
 
 def _check_queue(queue, problems):
