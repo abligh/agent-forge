@@ -358,7 +358,8 @@ class World:
         self.note("approve", pr=number)
 
     def open(self, number, base=None, mac=False, red=False, urgent=False,
-             approve=True, clash=None, hot=False, shared=(), contents=None):
+             approve=True, clash=None, hot=False, shared=(), contents=None,
+             mac_red=False):
         """Opens #`number`, on main or on the pull request `base`, with a
         change of its own (a file of its own, so nothing conflicts), and
         a line of its own in each of the `shared` files, so that it
@@ -381,8 +382,11 @@ class World:
             files["hot.txt"] = "#%d\n" % number
         # Whole files of its own making (a replay's real changed lines).
         files.update(contents or {})
-        if mac:
+        if mac or mac_red:
             files["mac/p%d.txt" % number] = "v1\n"
+        if mac_red:
+            # Green on the build check, red on the gated instance.
+            files["mac/red-%d.txt" % number] = "breaks the mac build\n"
         if red:
             files["red-%d.txt" % number] = "breaks the build\n"
         sha = self.commit(start, files, "#%d" % number)
@@ -390,7 +394,8 @@ class World:
             "number": number, "created": iso(self.now),
             "base": "main" if base is None else self.prs[base]["branch"],
             "branch": branch, "head": sha, "version": 1, "approved": None,
-            "mac": mac, "red": red, "state": "OPEN", "reviews": [],
+            "mac": mac or mac_red, "red": red, "state": "OPEN",
+            "reviews": [], "mac_red": mac_red,
             "files": dict(files),
             "labels": [URGENT] if urgent else [], "comments": []}
         self.set_head(number, sha)
@@ -811,7 +816,7 @@ class SimCheck:
                  mac_slots=1, mac_minutes=12, notice=2, later_first=None,
                  max_wait=None, stop_spent=False, background=(),
                  first_pr=None, layer_minutes=None, own_minutes=None,
-                 train_slots=0, quick_minutes=None):
+                 train_slots=0, quick_minutes=None, mac_tier="head"):
         """`minutes` is a run's length, or a function of (pull request
         number, whether the run is a top) giving it. With `later_first`
         (a number), runs start in `forge-pr-check`'s order rather than
@@ -851,6 +856,11 @@ class SimCheck:
         self.busy_minutes = 0
         self.background_runs = 0
         self.mac_slots, self.mac_minutes = mac_slots, mac_minutes
+        # designs/0057: "train", the gated instance runs the train tops
+        # the Merger publishes, not heads.
+        self.mac_tier = mac_tier
+        self.mac_trees = {}
+        self.mac_top_runs = 0
         self.state = {"results": {}, "ahead_started": {}}
         self.running = []
         self.queue = []
@@ -1168,10 +1178,56 @@ class SimCheck:
             self.queue.append({"sha": sha, "tree": tree, "pr": pr["number"],
                                "top": False})
 
+    def mac_verdict(self, tree):
+        return not any(name.startswith("mac/red-")
+                       for name in self.world.files(tree))
+
+    def mac_train(self):
+        """The gated instance under tier "train" (designs/0057): it runs
+        the tops the Merger publishes for it, the first train's (or a
+        search's prefix) first, and posts each tree's verdict on every
+        top published with it, as forge-pr-check does."""
+        w = self.world
+        now = w.now
+        for run in [r for r in self.mac_running if r["done"] <= now]:
+            self.mac_running.remove(run)
+            self.mac_trees[run["tree"]] = self.mac_verdict(run["tree"])
+        listed = w.og("for-each-ref", "--format=%(refname) %(objectname) "
+                      "%(tree)", "refs/heads/forge-train/").splitlines()
+        tops = []
+        for line in listed:
+            ref, sha, tree = line.split()
+            place = ref.rsplit("/", 1)[1]
+            if "Instances: " not in w.og("log", "-1", "--format=%B", sha) \
+                    or " mac" not in w.og("log", "-1", "--format=%B", sha):
+                continue
+            tops.append(((0 if place in ("0",) or place.startswith("s")
+                          else int(place)), sha, tree))
+        for _rank, sha, tree in sorted(tops):
+            if tree in self.mac_trees:
+                ok = self.mac_trees[tree]
+                self.post(sha, "success" if ok else "failure",
+                          "green" if ok else "red: mac failed", GATED)
+            elif not any(r["tree"] == tree
+                         for r in self.mac_running + self.mac_queue):
+                self.post(sha, "pending", "queued", GATED)
+                self.mac_queue.append({"sha": sha, "tree": tree})
+        live = {tree for _r, _s, tree in tops}
+        self.mac_queue = [r for r in self.mac_queue if r["tree"] in live]
+        order = {tree: k for k, (_r, _s, tree) in enumerate(sorted(tops))}
+        self.mac_queue.sort(key=lambda r: order.get(r["tree"], 99))
+        while self.mac_queue and len(self.mac_running) < self.mac_slots:
+            run = self.mac_queue.pop(0)
+            run["done"] = now + datetime.timedelta(minutes=self.mac_minutes)
+            self.mac_running.append(run)
+            self.mac_top_runs += 1
+
     def mac(self):
         """The gated instance: one run per pull request's own content
         (a merge of main into it changes none of it), posted on the head
         it ran on; the Merger looks back past merges of main for it."""
+        if self.mac_tier == "train":
+            return self.mac_train()
         w = self.world
         now = w.now
         for run in [r for r in self.mac_running if r["done"] <= now]:
@@ -1217,7 +1273,11 @@ class Monitor:
     6. No pull request merges on its author's resolution of a conflict
        (`resolve` by hand) that no reviewer has approved. With
        merge.resolve.board_unreviewed (designs/0056 item 3) such a
-       resolution may board a train (rule 3), but not merge."""
+       resolution may board a train (rule 3), but not merge.
+    7. Under the gated instance's tier "train" (designs/0057), no pull
+       request in its scope merges unless the instance found a tree
+       green that it merged as, or a train's top it was a prefix of;
+       rule 3's own green on the change is not asked then."""
 
     def __init__(self, sim):
         self.sim = sim
@@ -1289,7 +1349,7 @@ class Monitor:
                             self.sim.m, "BOARD_UNREVIEWED", False)):
                     self.say(3, "#%d boarded without an approval of its "
                              "latest change" % e["pr"])
-                if w.needs_gate(e["pr"]) \
+                if w.needs_gate(e["pr"]) and check.mac_tier != "train" \
                         and w.gate_verdict(e["pr"]) != "success":
                     self.say(3, "#%d boarded with %s not yet green on its "
                              "change" % (e["pr"], GATED))
@@ -1335,7 +1395,8 @@ class Monitor:
             if train["done"]:
                 continue
             result = check.state["results"].get(top)
-            red = result is not None and result.get("ok") is False
+            red = result is not None and result.get("ok") is False \
+                or check.mac_trees.get(train["tree"]) is False
             for at, (number, tree) in enumerate(train["members"]):
                 if merged.get(number) == tree:
                     continue
@@ -1389,6 +1450,10 @@ class Monitor:
             if not (check.green(m["tree"]) or self.prefix_green(m["tree"])):
                 self.say(2, "#%d merged a tree no green run covered"
                          % m["pr"])
+            if check.mac_tier == "train" and (w.prs.get(m["pr"]) or {}).get(
+                    "mac") and not self.mac_covered(m["tree"]):
+                self.say(7, "#%d merged with %s green on no train it was "
+                         "in" % (m["pr"], GATED))
         self.seen_merges = len(w.merges)
 
     def count_departures(self):
@@ -1433,6 +1498,13 @@ class Monitor:
             if line not in self.broken:
                 self.broken.append(line)
         self.pending = []
+
+    def mac_covered(self, tree):
+        """designs/0057: whether the gated instance under tier "train"
+        found `tree` green, or a top whose prefixes it is."""
+        greens = {t for t, ok in self.sim.check.mac_trees.items() if ok}
+        return tree in greens or any(tree in self.batches.get(t, ())
+                                     for t in greens)
 
     def prefix_green(self, tree):
         check = self.sim.check

@@ -47,6 +47,9 @@ class Configuration(unittest.TestCase):
         self.assertEqual(m.TRAIN_GATED, ())
         # The head gate stands, as before.
         self.assertEqual(len(m.GATED), 1)
+        m.configure(config.Project(train_tier_project(), None))
+        # designs/0057 §4: the train's top is gated instead.
+        self.assertEqual(m.GATED, ())
 
     def test_a_train_tier_instance_is_read(self):
         m.configure(config.Project(train_tier_project(), None))
@@ -113,13 +116,11 @@ class Scope(RepoCase):
         self.assertEqual(scope(self.change(7, "c.txt", ["Check:mac"])),
                          ["mac"])
 
-    def test_the_head_gate_reads_the_same_scope(self):
+    def test_the_head_gate_is_not_this_instances(self):
+        # designs/0057 §4: it gates the train's top, not each head.
         main = self.repo.main_tip()
         self.assertEqual(m.gated_instances(
-            self.repo.path, self.change(5, "mac/a.txt"), main, {}),
-            [("vm/mac", "mergerwidgetagent[bot]")])
-        self.assertEqual(m.gated_instances(
-            self.repo.path, self.change(6, "b.txt"), main, {}), [])
+            self.repo.path, self.change(5, "mac/a.txt"), main, {}), [])
 
 
 class OutOfScopeFirst(Scope):
@@ -324,23 +325,238 @@ class Publish(RepoCase):
         self.assertTrue(self.lines[-1].startswith(
             "TRAIN-TOPS: push refused: ! [rejected] stale info"))
         self.assertEqual(got, {"branches": {
-            "forge-train/0": saved["branches"]["forge-train/0"]}})
+            "forge-train/0": saved["branches"]["forge-train/0"]},
+            "published": saved["published"]})
+        self.assertEqual(saved["published"], {
+            saved["branches"]["forge-train/0"]["tree"]: [sha]})
         self.assertEqual(got["branches"]["forge-train/0"]["sha"], sha)
 
 
-class Simulated(unittest.TestCase):
-    """Step 1 over the simulated morning: the head gate still holds, so
-    nothing merges otherwise, every rule holds, and the tops come and
-    go with their trains."""
+SHA = {k: k * 40 for k in "abcdef"}
+TREE = {k: k.upper() * 40 for k in "pqrst"}
 
-    def run_day(self, tier):
+
+class GitHub:
+    """Statuses by commit, and writes that succeed."""
+
+    def __init__(self, statuses=None):
+        self.statuses = statuses or {}
+        self.writes = []
+        self.env = {}
+
+    def api(self, *args):
+        sha = args[-1].split("/commits/")[1].split("/")[0]
+        return [{"context": c, "state": st, "description": d,
+                 "creator": {"login": "mergerwidgetagent[bot]"}}
+                for c, st, d in self.statuses.get(sha, ())]
+
+    def write(self, *args, **kw):
+        self.writes.append(args)
+        return True, ""
+
+
+class Gate(unittest.TestCase):
+    """§4: a member in scope merges on the instance's green on a top
+    with its train's tree; §6: its red."""
+
+    def setUp(self):
+        self.addCleanup(m.configure, project())
+        m.configure(config.Project(train_tier_project(
+            scope={"label": "Check:mac"}), None))
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, self.dir)
+        self.lines = []
+
+    def published(self, **trees):
+        with open(os.path.join(self.dir, m.TOPS_FILE), "w") as handle:
+            json.dump({"branches": {}, "published": {
+                TREE[t]: [SHA[x] for x in shas] for t, shas in
+                trees.items()}}, handle)
+
+    def item(self, number, sha, mac=True):
+        got = pr(number, T1, head=sha)
+        got["labels"] = {"nodes": [{"name": "Check:mac"}] if mac else []}
+        return got
+
+    def test_red_steps(self):
+        self.assertEqual(m.red_steps("red on h in 3s: t failed (then u, v) "
+                                     "(2 of 3 steps)"), {"t", "u", "v"})
+        self.assertEqual(m.red_steps("red: t failed"), {"t"})
+        self.assertEqual(m.red_steps("green in 3s"), set())
+
+    def test_a_green_on_any_commit_with_the_tree(self):
+        self.published(p="ab")
+        hub = GitHub({SHA["b"]: [("vm/mac", "success", "green")],
+                      SHA["a"]: [("vm/mac", "failure", "red: t failed")]})
+        self.assertEqual(m.top_state(self.dir, hub, TREE["p"], "vm/mac",
+                                     "mergerwidgetagent[bot]")[:2],
+                         ("success", "green"))
+        hub = GitHub({SHA["b"]: [("vm/mac", "pending", "queued")],
+                      SHA["a"]: [("vm/mac", "failure", "red: t failed")]})
+        self.assertEqual(m.top_state(self.dir, hub, TREE["p"], "vm/mac",
+                                     "mergerwidgetagent[bot]"),
+                         ("failure", "red: t failed", SHA["a"]))
+        # A head's own run, asked for with the label, counts too.
+        hub = GitHub({SHA["c"]: [("vm/mac", "success", "green")]})
+        self.assertEqual(m.top_state(self.dir, hub, TREE["q"], "vm/mac",
+                                     "mergerwidgetagent[bot]",
+                                     (SHA["c"],))[0], "success")
+        self.assertEqual(m.top_state(self.dir, GitHub(), TREE["q"], "vm/mac",
+                                     "mergerwidgetagent[bot]"),
+                         (None, "", ""))
+
+    def test_the_train_merges_below_the_first_that_waits(self):
+        self.published(p="a")
+        entries = [{"pr": 5, "sha": SHA["d"], "tree": TREE["q"]},
+                   {"pr": 6, "sha": SHA["e"], "tree": TREE["r"]},
+                   {"pr": 7, "sha": SHA["f"], "tree": TREE["p"]}]
+        members = [self.item(5, SHA["d"], mac=False), self.item(6, SHA["e"]),
+                   self.item(7, SHA["f"])]
+        hub = GitHub({SHA["a"]: [("vm/mac", "pending", "running")]})
+        got = m.instance_ready(self.dir, "/repo", entries, members,
+                               TREE["p"], "0" * 40, hub, {},
+                               self.lines.append)
+        self.assertEqual(([e["pr"] for e in got[0]], got[1]),
+                         ([5], TREE["p"]))
+        self.assertEqual(self.lines, [
+            "TRAIN-INSTANCE #5..#7: its top ffffffffffff is green, and #6 is "
+            "waiting for vm/mac on its train's top (pending: running); #5 "
+            "merges on that green"])
+        hub = GitHub({SHA["a"]: [("vm/mac", "success", "green")]})
+        self.assertEqual(m.instance_ready(
+            self.dir, "/repo", entries, members, TREE["p"], "0" * 40, hub,
+            {}, self.lines.append), (entries, None))
+
+    def ahead(self, members, base="0" * 40):
+        """Last tick's train of `members` [(pr, head sha key, tree key,
+        in scope)], and its top published as forge-train/0."""
+        entries = [{"pr": n, "head": SHA[h], "sha": "%d" % n * 40,
+                    "tree": TREE[t]} for n, h, t, _ in members]
+        with open(os.path.join(self.dir, m.AHEAD_FILE), "w") as handle:
+            json.dump({"base": base, "entries": entries}, handle)
+        with open(os.path.join(self.dir, m.TOPS_FILE), "w") as handle:
+            json.dump({"branches": {"forge-train/0": {
+                "sha": SHA["a"], "tree": entries[-1]["tree"], "train": 0,
+                "instances": ["mac"], "members": [
+                    [n, SHA[h], ["mac"] if scoped else []]
+                    for n, h, _, scoped in members]}},
+                "published": {entries[-1]["tree"]: [SHA["a"]]}}, handle)
+
+    def search(self, hub, prs, main_said=None):
+        record = {"at": "2026-10-07T09:00:00Z", "decisions": []}
+        self.record = record
+
+        def run(argv, **kw):
+            return subprocess.CompletedProcess(argv, 0, "9" * 40 + "\n", "")
+        if main_said:
+            hub.statuses["9" * 40] = [("vm/mac", "failure", main_said)]
+        return m.instance_search(self.dir, "/repo", prs, {}, {}, "0" * 40,
+                                 hub, {}, True, record, self.lines.append,
+                                 run)
+
+    def test_one_in_scope_is_the_culprit(self):
+        self.ahead([(5, "b", "p", False), (6, "c", "q", True)])
+        hub = GitHub({SHA["a"]: [("vm/mac", "failure", "red: t failed")]})
+        prs = [self.item(5, SHA["b"], False), self.item(6, SHA["c"])]
+        held, probe = self.search(hub, prs)
+        self.assertEqual((sorted(held), probe), ([6], None))
+        self.assertEqual([d["pr"] for d in self.record["decisions"]], [6])
+        self.assertIn("It was the only pull request in that train in the "
+                      "check's scope.", self.record["decisions"][0]["detail"])
+        self.assertFalse(os.path.exists(os.path.join(
+            self.dir, m.INSTANCE_SEARCH_FILE)))
+        # #5, below it, merges on the build check's green on the top.
+        with open(os.path.join(self.dir, m.INSTANCE_CLEARED_FILE)) as handle:
+            self.assertEqual(json.load(handle), {"5": {
+                "head": SHA["b"], "tree": TREE["p"], "top": TREE["q"]}})
+
+    def test_several_are_searched(self):
+        self.ahead([(5, "b", "p", True), (6, "c", "q", True),
+                    (7, "d", "r", True)])
+        hub = GitHub({SHA["a"]: [("vm/mac", "failure", "red: t failed")]})
+        prs = [self.item(5, SHA["b"]), self.item(6, SHA["c"]),
+               self.item(7, SHA["d"])]
+        held, probe = self.search(hub, prs)
+        self.assertEqual(sorted(held), [5, 6, 7])
+        self.assertEqual((probe["place"], probe["tree"],
+                          [x[0] for x in probe["members"]]),
+                         ("s1", TREE["p"], [5]))
+        # Unanswered: it waits.
+        self.assertEqual(self.search(hub, prs)[1]["tree"], TREE["p"])
+        # #5's prefix green: #6's next.
+        with open(os.path.join(self.dir, m.TOPS_FILE)) as handle:
+            tops = json.load(handle)
+        tops["published"][TREE["p"]] = [SHA["e"]]
+        tops["published"][TREE["q"]] = [SHA["f"]]
+        with open(os.path.join(self.dir, m.TOPS_FILE), "w") as handle:
+            json.dump(tops, handle)
+        hub.statuses[SHA["e"]] = [("vm/mac", "success", "green")]
+        held, probe = self.search(hub, prs)
+        self.assertEqual(probe["tree"], TREE["q"])
+        hub.statuses[SHA["f"]] = [("vm/mac", "failure", "red: t failed")]
+        held, probe = self.search(hub, prs)
+        self.assertEqual((held, probe), ({6: m.INSTANCE_RED_REASON
+                                          % "vm/mac"}, None))
+        self.assertIn("SUSPECT-RED #6: vm/mac red with it", self.lines[-2])
+        self.assertIn("the search ends on #6; #5, #7 back in the queue",
+                      self.lines[-1])
+
+    def test_a_suspect_that_moves_ends_the_search(self):
+        self.ahead([(5, "b", "p", True), (6, "c", "q", True)])
+        hub = GitHub({SHA["a"]: [("vm/mac", "failure", "red: t failed")]})
+        self.search(hub, [self.item(5, SHA["b"]), self.item(6, SHA["c"])])
+        held, probe = self.search(hub, [self.item(5, SHA["e"]),
+                                        self.item(6, SHA["c"])])
+        self.assertEqual((held, probe), ({}, None))
+        self.assertIn("#5 moved, so the search ends", self.lines[-1])
+
+    def test_an_inherited_red_holds_and_hands_back_nobody(self):
+        self.ahead([(5, "b", "p", True), (6, "c", "q", True)])
+        hub = GitHub({SHA["a"]: [("vm/mac", "failure", "red: t failed")]})
+        prs = [self.item(5, SHA["b"]), self.item(6, SHA["c"])]
+        held, probe = self.search(hub, prs, main_said="red: t failed")
+        self.assertEqual((sorted(held), probe), ([5, 6], None))
+        self.assertEqual(self.record["decisions"], [])
+        self.assertIn("as main is (red: t failed); #5, #6 held, and nobody "
+                      "handed back", self.lines[-1])
+        # Still red so: still held. Fixed: back in the queue.
+        self.assertEqual(sorted(self.search(hub, prs)[0]), [5, 6])
+        hub.statuses["9" * 40] = [("vm/mac", "success", "green")]
+        self.assertEqual(self.search(hub, prs), ({}, None))
+        self.assertIn("no longer red the same way on main", self.lines[-1])
+
+    def test_another_red_on_main_is_not_inherited(self):
+        self.ahead([(5, "b", "p", True), (6, "c", "q", True)])
+        hub = GitHub({SHA["a"]: [("vm/mac", "failure", "red: t failed")]})
+        prs = [self.item(5, SHA["b"]), self.item(6, SHA["c"])]
+        held, probe = self.search(hub, prs, main_said="red: u failed")
+        self.assertEqual(probe["tree"], TREE["p"])
+
+    def test_the_build_checks_search_goes_first(self):
+        self.ahead([(5, "b", "p", True)])
+        open(os.path.join(self.dir, m.SUSPECTS_FILE), "w").close()
+        hub = GitHub({SHA["a"]: [("vm/mac", "failure", "red: t failed")]})
+        self.assertEqual(self.search(hub, [self.item(5, SHA["b"])]),
+                         ({}, None))
+
+
+class Simulated(unittest.TestCase):
+    """The simulated morning: the instance runs the published tops,
+    every rule holds (rule 7: nothing in its scope merges without its
+    green on a train it was in), and the tops come and go with their
+    trains."""
+
+    def run_day(self, tier, scenario=None, **check):
         merger = ms.load_merger()
         merger.configure(ms.project(tier=tier))
         with tempfile.TemporaryDirectory() as root:
-            sim = ms.Sim(merger, root, ms.day())
+            sim = ms.Sim(merger, root, scenario or ms.day(),
+                         mac_tier=tier or "head", **check)
             got = sim.run(300)
+            mac_runs = sim.check.mac_top_runs
             left = ms.Git(sim.world.origin)(
                 "for-each-ref", "refs/heads/forge-train/")
+        self.mac_runs = mac_runs
         return got, left
 
     def test_the_tops_are_published_and_cleared(self):
@@ -351,6 +567,46 @@ class Simulated(unittest.TestCase):
         self.assertTrue(any(" at " in l for l in pushed), got.lines)
         self.assertTrue(any("deleted" in l for l in pushed), got.lines)
         self.assertFalse(any("refused" in l for l in got.lines))
+        self.assertEqual(left, "")
+
+    def test_a_slow_instance_holds_its_train_not_the_day(self):
+        # Without the gate on the top (§4) #21 and #5 merge with the
+        # instance's runs unfinished (rule 7); without keeping the first
+        # train as cut (`instance_fold`), later trains fold into it and
+        # its top's run never finishes.
+        got, left = self.run_day("train", mac_minutes=40)
+        self.assertEqual(got.broken, [])
+        self.assertEqual(got.merged, 15)
+        self.assertEqual(left, "")
+
+    def test_one_in_scope_member_red_is_the_culprit(self):
+        red = (30, None, False, False, False, True, None, False, (), None,
+               True)
+        got, left = self.run_day("train", ms.day() + [(25, "open", red)])
+        self.assertEqual(got.broken, [])
+        self.assertEqual(got.merged, 15)
+        self.assertTrue(any("#30, the only one in its scope, is the "
+                            "culprit" in l for l in got.lines), got.lines)
+        self.assertTrue(any(" SUSPECT-RED #30: vm/mac red with it" in l
+                            for l in got.lines))
+        self.assertFalse(any("forge-train/s" in l for l in got.lines))
+
+    def test_a_search_finds_the_culprit(self):
+        red = (31, None, False, False, False, True, None, False, (), None,
+               True)
+        got, left = self.run_day("train", ms.day() + [
+            (25, "open", (30, None, True)), (25, "open", red)])
+        self.assertEqual(got.broken, [])
+        # #30, cleared by the search, merges; #31 is handed back.
+        self.assertEqual(got.merged, 16)
+        said = [l[6:] for l in got.lines if "INSTANCE-" in l
+                or "SUSPECT-RED" in l or "forge-train/s1" in l]
+        self.assertEqual([l.split(":")[0] for l in said], [
+            "INSTANCE-RED vm/mac", "TRAIN-TOPS", "INSTANCE-SEARCH vm/mac",
+            "SUSPECT-RED #31", "INSTANCE-SEARCH vm/mac", "TRAIN-TOPS"])
+        self.assertIn("its 2 pull requests in its scope, #30, #31, are the "
+                      "suspects", said[0])
+        self.assertIn("green through #30, red through #31", said[2])
         self.assertEqual(left, "")
 
     def test_without_the_tier_nothing_is_published(self):

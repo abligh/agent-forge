@@ -751,8 +751,20 @@ is said, and the branches are read from GitHub again. A new train's
 carriages are ordered with those in no such scope first, each group in
 the order cut, the one acted on still first and an unreviewed
 resolution still last (`out_of_scope_first`); a train whose top's tree
-that would change is kept as cut. Until the instance checks the tops,
-its head gate applies as before.
+that would change is kept as cut. Its head gate no longer applies
+(`instance_wait`): a member in its scope merges on the instance's green
+on a commit published with its train's top's tree, or with the tree it
+merges as (`top_wait`); a train that merges as one merges the members
+below the first that waits (`instance_ready`, `TRAIN-INSTANCE`), and a
+later green train isn't folded into a first train with such a member
+(`instance_fold`). The instance's red on the first train's top
+(`instance_search`): an inherited red (the instance red on the default
+branch with the same steps) holds the members in its scope; one member
+in scope is the culprit, handed back as a red suspect; more are
+searched, a prefix at a time published as `<train_branch>s1`, and only
+the culprit is handed back (`INSTANCE-RED`, `INSTANCE-SEARCH`). The
+members a red train's search cleared merge on the build check's green
+on its top (`instance-cleared.json`).
 
 **With `merge.hold_conflicting`, a pull request that conflicts with
 one ahead of it waits for that one instead of going round again**
@@ -1296,6 +1308,26 @@ TOPS_FILE = "train-tops.json"
 # A published top's branch, past TOPS_BRANCH: a train's place, or (a
 # red train's search, designs/0057 §6) "s" and a prefix's.
 TOPS_PLACE_RE = re.compile(r"^s?[0-9]+$")
+# designs/0057 §6: an instance's search of a red train's top.
+INSTANCE_SEARCH_FILE = "instance-search.json"
+# designs/0057 §6: the red train's members its search cleared.
+INSTANCE_CLEARED_FILE = "instance-cleared.json"
+# designs/0057 §4 and §6: why a pull request in such an instance's scope
+# waits.
+TOP_WAIT_REASON = "waiting for %s on its train's top (%s)"
+TOP_RED_REASON = "%s is %s on its train's top %s%s"
+INSTANCE_SEARCH_REASON = ("%s is red on its train's top; held while a "
+                          "search finds which pull request in its scope "
+                          "it came with")
+INSTANCE_MAIN_RED_REASON = ("%s is red on %s as on its train's top (%s); "
+                            "held until that is fixed")
+INSTANCE_RED_REASON = "%s is failure on the Merger's train with this head"
+INSTANCE_RED_DETAIL = ("%s was red on %s, the Merger's train with this "
+                       "head (%s) merged onto %s%s. %s It stays out of the "
+                       "Merger's trains until this pull request has a new "
+                       "head.")
+# How many trees TOPS_FILE's `published` keeps, and commits of each.
+PUBLISHED_TREES, PUBLISHED_SHAS = 64, 8
 # How long GitHub is given to mark the members merged once the train
 # is in: TRAIN_POLLS times TRAIN_POLL_S seconds.
 TRAIN_POLLS = 10
@@ -1666,6 +1698,11 @@ def configure(project):
         if (blocks.get(name) or {}).get("tier") == "train") \
         if TRAINS == "live" else ()
     TOPS_BRANCH = merge.get("train_branch", config.DEFAULT_TOPS_BRANCH)
+    if TRAIN_GATED:
+        # designs/0057 §4: an instance that checks trains gates the
+        # train's top, not each head (`instance_wait`).
+        train_contexts = {(t[1], t[2]) for t in TRAIN_GATED}
+        GATED = tuple(g for g in GATED if (g[0], g[1]) not in train_contexts)
     HOLD_CONFLICTING = merge.get("hold_conflicting", False) is True
     YIELD_PLACES = merge.get("yield_after_hand_back", 0)
     YIELD_CAP = merge.get("yield_cap", 3)
@@ -6817,8 +6854,10 @@ def top_message(top):
     instances whose scope it is in) and the instances, which
     forge-pr-check reads."""
     numbers = " ".join("#%d" % m[0] for m in top["members"])
-    lines = ["%s%d: the Merger's train %d, %s" % (
-        TOPS_BRANCH, top["train"], top["train"] + 1, numbers), "",
+    lines = ["%s%s: %s, %s" % (
+        TOPS_BRANCH, top_place(top), "the Merger's train %d" % (
+            top["train"] + 1) if "place" not in top else
+        "a prefix of the Merger's red train 1, for a search", numbers), "",
         "Its tree is what %s will be once the train merges. Published "
         "for the checks that gate trains (designs/0057); not for "
         "merging or pushing to." % MAIN, "", "Base: " + top["base"]]
@@ -6826,6 +6865,12 @@ def top_message(top):
               for n, head, names in top["members"]]
     lines.append("Instances: " + " ".join(top["instances"]))
     return "\n".join(lines) + "\n"
+
+
+def top_place(top):
+    """Where `top` is published, after TOPS_BRANCH: its train's place,
+    or a search's prefix's (`s1`)."""
+    return str(top.get("place", top["train"]))
 
 
 def top_commit(repo, top, run=sh):
@@ -6865,9 +6910,16 @@ def publish_tops(repo, state_dir, tops, github, out=print, run=sh):
     branch's `sha`, and the train's `tree`, `train`, `members` and
     `instances`. A refused push is said as `TRAIN-TOPS: ...`, and the
     branches are read from GitHub again for the next tick's lease.
-    Returns what TOPS_FILE now says."""
+    TOPS_FILE's `published` keeps, by tree, the commits pushed with it
+    (`published_shas`), branches deleted since too: an instance's green
+    on any of them is the tree's (§4). Returns what TOPS_FILE now
+    says."""
     path = os.path.join(state_dir, TOPS_FILE)
     kept = load_json(path, {})
+    published = kept.get("published") if isinstance(kept, dict) else None
+    published = {t: [x for x in v if isinstance(x, str)]
+                 for t, v in published.items() if isinstance(v, list)} \
+        if isinstance(published, dict) else {}
     was = kept.get("branches") if isinstance(kept, dict) else None
     was = {b: v for b, v in (was or {}).items()
            if isinstance(v, dict) and isinstance(v.get("sha"), str)} \
@@ -6876,10 +6928,10 @@ def publish_tops(repo, state_dir, tops, github, out=print, run=sh):
     for top in tops:
         sha = top_commit(repo, top, run)
         if sha is None:
-            out("TRAIN-TOPS: git could not make train %d's top; it is not "
-                "published" % (top["train"] + 1))
+            out("TRAIN-TOPS: git could not make %s%s; it is not published"
+                % (TOPS_BRANCH, top_place(top)))
             continue
-        want["%s%d" % (TOPS_BRANCH, top["train"])] = dict(
+        want[TOPS_BRANCH + top_place(top)] = dict(
             {k: top[k] for k in ("train", "tree", "members", "instances")},
             sha=sha)
     changes = [(b, (want.get(b) or {}).get("sha"),
@@ -6888,7 +6940,7 @@ def publish_tops(repo, state_dir, tops, github, out=print, run=sh):
                if (want.get(b) or {}).get("sha")
                != (was.get(b) or {}).get("sha")]
     if not changes:
-        return {"branches": was}
+        return {"branches": was, "published": published}
     argv = ["git", "-C", repo, "push", "-q"]
     argv += ["--force-with-lease=refs/heads/%s:%s" % (b, old or "")
              for b, _new, old in changes]
@@ -6898,6 +6950,10 @@ def publish_tops(repo, state_dir, tops, github, out=print, run=sh):
     if pushed.returncode == 0:
         now = want
         for b, new, _old in changes:
+            if new:
+                tree = want[b]["tree"]
+                shas = [x for x in published.pop(tree, []) if x != new]
+                published[tree] = (shas + [new])[-PUBLISHED_SHAS:]
             out("TRAIN-TOPS: %s %s" % (b, "at %s, %s" % (
                 short(new), " ".join("#%d" % m[0]
                                      for m in want[b]["members"]))
@@ -6912,9 +6968,386 @@ def publish_tops(repo, state_dir, tops, github, out=print, run=sh):
                      if v and v["sha"] == sha), {"sha": sha})
             for b, sha in there.items() if b.startswith(TOPS_BRANCH)
             and TOPS_PLACE_RE.match(b[len(TOPS_BRANCH):])}
-    saved = {"branches": now}
+    while len(published) > PUBLISHED_TREES:
+        published.pop(next(iter(published)))
+    saved = {"branches": now, "published": published}
     save_json(path, saved)
     return saved
+
+
+def published_shas(state_dir, tree):
+    """designs/0057 §4: the commits TOPS_FILE says were published with
+    `tree`, newest first."""
+    kept = load_json(os.path.join(state_dir, TOPS_FILE), {})
+    got = ((kept.get("published") if isinstance(kept, dict) else None)
+           or {}).get(tree) if tree else None
+    return [x for x in reversed(got) if isinstance(x, str)] \
+        if isinstance(got, list) else []
+
+
+def top_state(state_dir, github, tree, context, creator, extra=()):
+    """designs/0057 §4: (state, description, sha) of `context`, as
+    `creator` posted it, for `tree`: green when it is green on any
+    commit published with that tree (`published_shas`) or on any of
+    `extra` (a head's own run), else the newest final verdict on one,
+    else a pending one, else (None, "", "")."""
+    first = None
+    for sha in dict.fromkeys(list(extra) + published_shas(state_dir, tree)):
+        state, said = newest_status(github.api(*status_path(sha)), context,
+                                    creator)
+        if state == "success":
+            return state, said, sha
+        if state is not None and (first is None or first[0] == "pending"
+                                  and state != "pending"):
+            first = (state, said, sha)
+    return first or (None, "", "")
+
+
+def top_wait(state_dir, repo, pr, trees, main_tip, github, files, run=sh,
+             extra=()):
+    """designs/0057 §4: why `pr` can't merge yet for an instance that
+    checks trains, or None: each such instance whose scope it is in
+    (`in_scope`) must be green on one of `trees` (`top_state`)."""
+    for _name, context, creator, globs, label in TRAIN_GATED:
+        if not in_scope(repo, pr, main_tip, files, globs, label, run):
+            continue
+        got = None
+        for tree in dict.fromkeys(t for t in trees if t):
+            state = top_state(state_dir, github, tree, context, creator,
+                              extra)
+            if state[0] == "success":
+                break
+            got = got or state
+        else:
+            state, said, sha = got or (None, "", "")
+            if state in (None, "pending"):
+                return TOP_WAIT_REASON % (context, "pending: " + said
+                                          if state and said
+                                          else state or "absent")
+            return TOP_RED_REASON % (context, state, short(sha),
+                                     ": " + said if said else "")
+    return None
+
+
+def instance_cut(state_dir, repo, entries, members, tree, main_tip, github,
+                 files, run=sh):
+    """designs/0057 §4: (the members of `entries`, a train about to merge
+    on its top's green, below the first that waits for an instance's
+    green on the top's `tree` (`top_wait`), that one's number, why), or
+    (`entries`, None, None) when none waits. The members below it are
+    out of every such instance's scope, so the build check's green on
+    the top covers them, as it covers any prefix (designs/0032)."""
+    prs = {pr["number"]: pr for pr in members}
+    for k, e in enumerate(entries or ()):
+        pr = prs.get(e.get("pr"))
+        why = top_wait(state_dir, repo, pr, [tree], main_tip, github, files,
+                       run) if pr is not None else None
+        if why:
+            return entries[:k], e["pr"], why
+    return entries, None, None
+
+
+def instance_ready(state_dir, repo, entries, members, tree, main_tip, github,
+                   files, out=print, run=sh):
+    """designs/0057 §4, for a train that merges as one: (the members of
+    `entries` that merge now, the tree whose green covers them or None).
+    The members below the first that waits for an instance's green on
+    the top's `tree` (`instance_cut`) merge on the build check's green
+    on that top, said as `TRAIN-INSTANCE`; all of them when none
+    waits."""
+    cut, waiting, why = instance_cut(state_dir, repo, entries, members,
+                                     tree, main_tip, github, files, run)
+    if waiting is None:
+        return entries, None
+    out("TRAIN-INSTANCE #%d..#%d: its top %s is green, and #%d is %s; %s" % (
+        entries[0]["pr"], entries[-1]["pr"],
+        short(entries[-1].get("sha") or ""), waiting, why,
+        ("#%d merges" % cut[0]["pr"] if len(cut) == 1 else
+         "#%d..#%d merge" % (cut[0]["pr"], cut[-1]["pr"])) + " on that green"
+        if cut else "nothing is below it"))
+    return cut, tree if cut else None
+
+
+def instance_fold(repo, entries, prs, main_tip, files, run=sh):
+    """designs/0057: `train_batches`'s `fold` under an instance that
+    checks trains: the first n entries fold only when none of them is
+    in such an instance's scope (`train_scope`). Its run is on the
+    first train's top; a fold would make that top another tree, and the
+    run would be stopped for it, again each time a later train went
+    green before it answered."""
+    by_number = {pr["number"]: pr for pr in prs}
+    scoped = [e["pr"] in by_number and bool(train_scope(
+        repo, by_number[e["pr"]], main_tip, files, run)) for e in entries]
+    return lambda n: not any(scoped[:n])
+
+
+def red_steps(description):
+    """The steps a forge-pr-check red names ("red ...: a failed (then b,
+    c)"), as a set; empty for any other description."""
+    got = re.search(r": (\S+) failed(?: \(then ([^)]*)\))?", description or "")
+    if not got:
+        return set()
+    return {got.group(1)} | {n.strip() for n in (got.group(2) or "").split(",")
+                             if n.strip()}
+
+
+def main_instance_red(repo, main_tip, github, context, creator, run=sh):
+    """designs/0057 §6, rule 2: the description of `context`'s red on
+    the default branch, when its newest final verdict on the tip, or on
+    the first-parent commits below it, is red; else None."""
+    got = git(repo, "rev-list", "--first-parent", "-n", str(GATE_DEPTH),
+              main_tip, run=run)
+    for sha in got.stdout.split() if got.returncode == 0 else ():
+        state, said = newest_status(github.api(*status_path(sha)), context,
+                                    creator)
+        if state in (None, "pending"):
+            continue
+        return None if state == "success" else (said or state)
+    return None
+
+
+def instance_search(state_dir, repo, prs, approvals, reds, main_tip, github,
+                    said, live, record, out, run=sh):
+    """designs/0057 §6: what an instance's red on the first train's top
+    does. Returns ({number: why} held out of the queue this tick, the
+    search's prefix to publish or None).
+
+    The red is read from the top TOPS_FILE says was published for the
+    first train (`<train_branch>0`), on any commit published with its
+    tree (`top_state`); forge-pr-check has already run its red steps
+    again under retry_red. While the build check's own search runs
+    (SUSPECTS_FILE), it waits: that one goes first.
+
+    An inherited red is left alone: when the instance's newest verdict
+    on the default branch is red (`main_instance_red`), with the same
+    steps, the train's members in its scope are held while it stays so
+    (INSTANCE_MAIN_RED_REASON), and nobody is handed back.
+
+    Otherwise the members in its scope, at the heads they had in the
+    train, are the suspects. They are held while the search runs
+    (INSTANCE_SEARCH_REASON); the rest of the train goes on. With one,
+    it is the culprit. With more, the search halves them: the prefix
+    of the train through the middle suspect, its tree as last tick's
+    ahead.json predicted it, is published as `<train_branch>s1` for the
+    instance; green moves the search past it, red below it. The
+    culprit is handed back (`hand_back_instance_red`) and the others
+    go back into the queue. A suspect that moves or closes ends the
+    search, since a new head is new evidence. The search is kept in
+    INSTANCE_SEARCH_FILE."""
+    path = os.path.join(state_dir, INSTANCE_SEARCH_FILE)
+    saved = load_json(path, {})
+    by_number = {pr["number"]: pr for pr in prs}
+    cleared_path = os.path.join(state_dir, INSTANCE_CLEARED_FILE)
+    cleared = load_json(cleared_path, {})
+    if live and isinstance(cleared, dict) and cleared:
+        # Only while the pull request is open at that head.
+        kept = {k: v for k, v in cleared.items() if isinstance(v, dict)
+                and k.isdigit() and (by_number.get(int(k)) or {}).get(
+                    "headRefOid") == v.get("head")}
+        if kept != cleared:
+            save_json(cleared_path, kept)
+    if not (isinstance(saved, dict) and saved.get("members")):
+        saved = instance_red_start(state_dir, repo, by_number, main_tip,
+                                   github, out, run)
+        if not saved:
+            return {}, None
+        if live:
+            save_json(path, saved)
+            if not saved.get("inherited"):
+                clear_prefix(state_dir, saved, saved["members"][0]["at"])
+    members = saved["members"]
+    moved = [m["pr"] for m in members
+             if (by_number.get(m["pr"]) or {}).get("headRefOid") != m["head"]]
+    if saved.get("inherited"):
+        red = main_instance_red(repo, main_tip, github, saved["context"],
+                                saved["creator"], run)
+        if moved or red is None or red_steps(red) != set(saved["steps"]):
+            out("INSTANCE-RED %s: %s; #%s back in the queue" % (
+                saved["context"], "#%d moved" % moved[0] if moved else
+                "no longer red the same way on %s" % MAIN,
+                ", #".join(str(m["pr"]) for m in members)))
+            if live and os.path.exists(path):
+                os.remove(path)
+            return {}, None
+        return {m["pr"]: INSTANCE_MAIN_RED_REASON % (
+            saved["context"], MAIN, saved["main_said"])
+            for m in members}, None
+    if moved:
+        out("INSTANCE-SEARCH %s: #%d moved, so the search ends; #%s back in "
+            "the queue" % (saved["context"], moved[0], ", #".join(
+                str(m["pr"]) for m in members)))
+        if live and os.path.exists(path):
+            os.remove(path)
+        return {}, None
+    green, red = saved["green"], saved["red"]
+    while red > green + 1:
+        k = (green + red) // 2
+        state, _, _ = top_state(state_dir, github, members[k - 1]["tree"],
+                                saved["context"], saved["creator"])
+        if state == "success":
+            green = k
+        elif state in (None, "pending"):
+            break
+        else:
+            red = k
+    if (green, red) != (saved["green"], saved["red"]):
+        out("INSTANCE-SEARCH %s: green through %s, red through #%d" % (
+            saved["context"], "#%d" % members[green - 1]["pr"] if green
+            else "none of the suspects", members[red - 1]["pr"]))
+        saved.update(green=green, red=red)
+        if live:
+            save_json(path, saved)
+    if red == green + 1:
+        culprit = members[red - 1]
+        pr = by_number[culprit["pr"]]
+        hand_back_instance_red(state_dir, culprit, saved, pr,
+                               approvals.get(pr["number"]), reds, github,
+                               said, live, record, out, main_tip)
+        if live:
+            clear_prefix(state_dir, saved, culprit["at"])
+        others = [m["pr"] for m in members if m is not culprit]
+        if others:
+            out("INSTANCE-SEARCH %s: the search ends on #%d; #%s back in "
+                "the queue" % (saved["context"], culprit["pr"],
+                               ", #".join(str(n) for n in others)))
+        if live and os.path.exists(path):
+            os.remove(path)
+        return {culprit["pr"]: saved["reason"]}, None
+    k = (green + red) // 2
+    probe = {"train": 0, "place": "s1", "base": saved["base"],
+             "sha": members[k - 1]["sha"], "tree": members[k - 1]["tree"],
+             "members": saved["prefix"][:members[k - 1]["at"] + 1],
+             "instances": [saved["name"]]}
+    return {m["pr"]: INSTANCE_SEARCH_REASON % saved["context"]
+            for m in members}, probe
+
+
+def clear_prefix(state_dir, saved, at):
+    """designs/0057 §6: keep in INSTANCE_CLEARED_FILE the members of the
+    red train in `saved` (`instance_search`) below place `at`, each with
+    its head and the tree of the train through it: the build check's
+    green on the train's top covers each (designs/0032), and the search
+    found the instance green there or the member out of its scope. One
+    whose head still has that tree then merges on them though its train
+    is cut again (`cleared_covers`)."""
+    path = os.path.join(state_dir, INSTANCE_CLEARED_FILE)
+    kept = load_json(path, {})
+    kept = kept if isinstance(kept, dict) else {}
+    for (pr, head, _names), tree in list(zip(saved["prefix"],
+                                             saved["trees"]))[:at]:
+        kept[str(pr)] = {"head": head, "tree": tree, "top": saved["tree"]}
+    save_json(path, kept)
+
+
+def cleared_covers(state_dir, pr, tree, check_state):
+    """designs/0057 §6: whether INSTANCE_CLEARED_FILE (`clear_prefix`)
+    covers `pr` merging as `tree`: kept for its head and that tree, with
+    the build check's green on the red train's top."""
+    kept = load_json(os.path.join(state_dir, INSTANCE_CLEARED_FILE), {})
+    got = kept.get(str(pr["number"])) if isinstance(kept, dict) else None
+    return isinstance(got, dict) and got.get("head") == pr["headRefOid"] \
+        and got.get("tree") == tree \
+        and tree_verdict(check_state, got.get("top")) is True
+
+
+def instance_red_start(state_dir, repo, by_number, main_tip, github, out,
+                       run=sh):
+    """designs/0057 §6: the search INSTANCE_SEARCH_FILE is to keep for
+    the first instance that is red on the first train's published top,
+    or None (`instance_search`)."""
+    if os.path.exists(os.path.join(state_dir, SUSPECTS_FILE)):
+        return None
+    tops = load_json(os.path.join(state_dir, TOPS_FILE), {})
+    top = ((tops.get("branches") if isinstance(tops, dict) else None)
+           or {}).get(TOPS_BRANCH + "0")
+    if not isinstance(top, dict) or not top.get("tree"):
+        return None
+    last = load_json(os.path.join(state_dir, AHEAD_FILE), {})
+    entries = (last.get("entries") or []) if isinstance(last, dict) else []
+    for name, context, creator, _globs, _label in TRAIN_GATED:
+        if name not in (top.get("instances") or ()):
+            continue
+        state, said, sha = top_state(state_dir, github, top["tree"], context,
+                                     creator)
+        if state in (None, "pending", "success"):
+            continue
+        # The train as last tick predicted it, through its top.
+        heads = [(m[0], m[1]) for m in top.get("members") or ()]
+        at = next((k for k, e in enumerate(entries)
+                   if e.get("tree") == top["tree"]), None)
+        if at is None or [(e.get("pr"), e.get("head"))
+                          for e in entries[at + 1 - len(heads):at + 1]] \
+                != heads:
+            continue
+        prefix = entries[at + 1 - len(heads):at + 1]
+        members = [dict(pr=e["pr"], head=e["head"], sha=e["sha"],
+                        tree=e["tree"], at=k)
+                   for k, (e, m) in enumerate(zip(prefix, top["members"]))
+                   if name in m[2]
+                   and (by_number.get(e["pr"]) or {}).get("headRefOid")
+                   == e["head"]]
+        if not members:
+            continue
+        saved = {"name": name, "context": context, "creator": creator,
+                 "top": sha, "tree": top["tree"], "said": said,
+                 "base": (last.get("base") if at + 1 == len(heads)
+                          else entries[at - len(heads)]["sha"]),
+                 "prefix": [[e["pr"], e["head"], [name] if name in m[2]
+                             else []]
+                            for e, m in zip(prefix, top["members"])],
+                 "trees": [e["tree"] for e in prefix],
+                 "members": members, "green": 0, "red": len(members),
+                 "reason": INSTANCE_RED_REASON % context}
+        main_said = main_instance_red(repo, main_tip, github, context,
+                                      creator, run)
+        if main_said is not None and red_steps(main_said) \
+                and red_steps(main_said) == red_steps(said):
+            out("INSTANCE-RED %s: train 1's top %s is red, as %s is (%s); "
+                "#%s held, and nobody handed back" % (
+                    context, short(sha), MAIN, main_said, ", #".join(
+                        str(m["pr"]) for m in members)))
+            return dict(saved, inherited=True, main_said=main_said,
+                        steps=sorted(red_steps(main_said)))
+        out("INSTANCE-RED %s: train 1's top %s is red (%s); %s" % (
+            context, short(sha), said or state,
+            "#%d, the only one in its scope, is the culprit" % members[0]["pr"]
+            if len(members) == 1 else "its %d pull requests in its scope, "
+            "#%s, are the suspects" % (len(members), ", #".join(
+                str(m["pr"]) for m in members))))
+        return saved
+    return None
+
+
+def hand_back_instance_red(state_dir, culprit, saved, pr, approval, reds,
+                           github, said, live, record, out, main_tip=None):
+    """designs/0057 §6, rules 3 and 4: hand `pr` back for an instance's
+    red, as a red suspect is (`hand_back_red_suspect`), and keep it out
+    of the trains, in RED_SUSPECT_FILE with its `context`, until it has
+    a new head: a green of the build check's own doesn't release it,
+    since that check didn't run what was red."""
+    alone = len(saved["members"]) == 1
+    decision = conflict_hand_back(
+        pr, approval or approval_of(pr), github, said, live, saved["reason"],
+        INSTANCE_RED_DETAIL % (
+            saved["context"], short(saved["top"]), short(culprit["head"]),
+            MAIN, ": " + saved["said"] if saved.get("said") else "",
+            "It was the only pull request in that train in the check's "
+            "scope." if alone else "A search of the train's pull requests "
+            "in the check's scope found the red came with this one."))
+    decision["suspect"] = True
+    record["decisions"].append(decision)
+    out("SUSPECT-RED #%d: %s red with it at %s; %shanded back, and out of "
+        "trains until a new head" % (pr["number"], saved["context"],
+                                     short(culprit["head"]),
+                                     "" if live else "would be "))
+    if RED_SUSPECT_OUT:
+        kept = {"head": culprit["head"], "reason": saved["reason"],
+                "at": record["at"], "context": saved["context"]}
+        if main_tip:
+            kept["main"] = main_tip
+        reds[str(pr["number"])] = kept
+        if live:
+            save_json(os.path.join(state_dir, RED_SUSPECT_FILE), reds)
 
 
 def window_length(last):
@@ -6962,7 +7395,7 @@ def trains_gone(last, open_numbers):
     return whole
 
 
-def train_batches(entries, sizes, verdict):
+def train_batches(entries, sizes, verdict, fold=None):
     """designs/0047: (size, red, later) for trains as `batch_size` and
     `later_batches` give them for batches: the first train's size, that
     size again when its top is red (else None), and the trains after it
@@ -6970,7 +7403,10 @@ def train_batches(entries, sizes, verdict):
     cut. Nothing follows a red first train, nor a later one whose top is
     red. A later train whose top is green is folded into the first with
     every train in front of it: the first `size` is then theirs together,
-    whatever their own tops say."""
+    whatever their own tops say. `fold(n)`, when given, says whether the
+    first `n` entries may be folded so (designs/0057: not while one of
+    them waits for an instance's verdict on its own train's top, which
+    folding would take away)."""
     if not sizes or sizes[0] > len(entries):
         # Fixed trains longer than what is left (a member handed back
         # since they were cut): none of them holds; the next cut says.
@@ -6986,7 +7422,8 @@ def train_batches(entries, sizes, verdict):
         if at + n > len(entries):
             break
         at += n
-        if k and verdict(entries[at - 1]["tree"]) is True:
+        if k and verdict(entries[at - 1]["tree"]) is True \
+                and (fold is None or fold(at)):
             size, first = at, k + 1
     red = size if verdict(entries[size - 1]["tree"]) is False else None
     later, at = [], size
@@ -8848,6 +9285,10 @@ def clear_red_suspects(state_dir, reds, prs, check_state, repo, github,
     cleared = []
     for key in sorted(reds, key=int):
         entry = reds[key]
+        if entry.get("context") not in (None, STATUS_CONTEXT):
+            # designs/0057 §6: an instance's red; the build check's
+            # green says nothing of it.
+            continue
         r = rerun_green(entry, heads[key], check_state, repo, run)
         if r is None:
             continue
@@ -10177,6 +10618,19 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
                                if labelled_urgent(pr)),
               "elevated": sorted(pr["number"] for pr in prs
                                  if urgent(pr) and not labelled_urgent(pr))}
+    probe, gated_files = None, {}
+    if TRAIN_GATED and TEST_AHEAD:
+        # designs/0057 §6: an instance's red on the first train's top.
+        searching_for, probe = instance_search(
+            state_dir, repo, prs, approvals, reds, main_tip, github, said,
+            live, record, out, run)
+        for number, why in searching_for.items():
+            held[str(number)] = why
+        if searching_for:
+            queue = [pr for pr in queue if pr["number"] not in searching_for]
+            record["queue"] = [pr["number"] for pr in queue]
+            if live and any(d.get("suspect") for d in record["decisions"]):
+                save_json(said_path, said)
     if graph:
         record["stack_graph"] = {str(n): node for n, node in sorted(
             graph.items()) if node["base"] is not None}
@@ -10283,6 +10737,10 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
                               repo, run,
                               restacks if PREDICT_RESTACKED else None)
         tested_tree = None
+        if entries and TRAIN_GATED:
+            entries, tested_tree = instance_ready(
+                state_dir, repo, entries, members, entries[-1]["tree"],
+                main_tip, github, gated_files, out, run)
         reviewing = under_review(entries)
         if entries and len(reviewing) < len(entries):
             # designs/0056 item 3: its top is green, but a member's
@@ -10298,11 +10756,18 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
                         reviewing[0]["pr"], reviewing[-1]["pr"])
                     if reviewing else "nothing is below it"))
             if reviewing:
-                tested_tree = entries[-1]["tree"]
+                tested_tree = tested_tree or entries[-1]["tree"]
             entries = reviewing
         if not entries:
             entries = under_review(left_ready(last_ahead, members,
                                               train_base, check_state))
+            if entries and TRAIN_GATED:
+                # designs/0057, "What doesn't change": a left top covers
+                # the build check only.
+                entries, _ = instance_ready(
+                    state_dir, repo, entries, members,
+                    last_ahead["left_top"]["tree"], main_tip, github,
+                    gated_files, out, run)
             if entries:
                 tested_tree = last_ahead["left_top"]["tree"]
                 out("TRAIN-UNDER-LEFT #%d..#%d: merge on the green of the "
@@ -10459,14 +10924,32 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
             else None
         # A covered head merges while its batch holds, or once a run of
         # its tree itself (a batch split down to it) is green.
-        if tree and not batch_holds(
-                load_json(os.path.join(state_dir, AHEAD_FILE), {}),
-                pr["number"], tree, queue + batch_layers, check_state,
-                trees_of) \
+        holds = tree and batch_holds(
+            load_json(os.path.join(state_dir, AHEAD_FILE), {}),
+            pr["number"], tree, queue + batch_layers, check_state, trees_of)
+        cleared = tree and not holds and TRAIN_GATED and cleared_covers(
+            state_dir, pr, tree, check_state)
+        if cleared:
+            holds = True
+        if tree and not holds \
                 and tree_verdict(check_state, tree) is not True:
             decision = {"action": "WAIT", "pr": pr["number"],
                         "head": pr["headRefOid"],
                         "reason": BATCH_WAIT_REASON}
+        if decision["action"] == "MERGE" and TRAIN_GATED:
+            # designs/0057 §4: one in the scope of an instance that
+            # checks trains merges on that instance's green on the top
+            # of the batch that covers it, or on the tree it merges as.
+            top_tree = (load_json(os.path.join(state_dir, AHEAD_FILE), {})
+                        .get("batch") or {}).get("trees", [None])[-1] \
+                if holds and not cleared else None
+            why = top_wait(state_dir, repo, pr, [top_tree, tree or git(
+                repo, "rev-parse", pr["headRefOid"] + "^{tree}",
+                run=run).stdout.strip()], main_tip, github, gated_files,
+                run, extra=(pr["headRefOid"],))
+            if why:
+                decision = {"action": "WAIT", "pr": pr["number"],
+                            "head": pr["headRefOid"], "reason": why}
         boarded = train_boarded(last_ahead, pr, check_state) \
             if decision["action"] == "UPDATE" and last_ahead \
             and not train_failed else None
@@ -10943,7 +11426,6 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
             on_base = search_base(repo, saved, main_tip, train_base, run) \
                 if searching and BYPASS_SEARCH else train_base
             sizes, events = None, []
-            gated_files = {}
             layers_of = (lambda pr: ready_layers(
                 repo, pr, prs, open_numbers, when, said, run, regenerated,
                 rules, (lambda layer, approval: own_green_wait(
@@ -11241,7 +11723,10 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
                             "said"):
                         out(line)
             if AHEAD_BATCH > 1 and entries and not searching:
-                size, red, later = train_batches(entries, sizes, verdict) \
+                size, red, later = train_batches(
+                    entries, sizes, verdict, instance_fold(
+                        repo, entries, prs, main_tip, gated_files, run)
+                    if TRAIN_GATED else None) \
                     if sizes is not None else batch_size(
                         entries, (last or {}).get("batch"), verdict,
                         (last or {}).get("later") or (), urgents) + (None,)
@@ -11295,13 +11780,14 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
                 # designs/0057 §2: the tops the instances that check
                 # trains fetch, and post their verdicts on.
                 by_pr = {pr["number"]: pr for pr in prs}
-                publish_tops(repo, state_dir, train_tops(
+                # §6: and a search's prefix.
+                publish_tops(repo, state_dir, (train_tops(
                     entries, sizes, said_ahead["base"],
                     lambda n: train_scope(repo, by_pr[n], main_tip,
                                           gated_files, run)
                     if n in by_pr else ())
-                    if TRAIN_GATED and sizes and not searching else [],
-                    github, out, run)
+                    if TRAIN_GATED and sizes and not searching else [])
+                    + ([probe] if probe else []), github, out, run)
             save_json(os.path.join(state_dir, AHEAD_FILE), said_ahead)
     with open(os.path.join(state_dir, name), "a") as handle:
         handle.write(json.dumps(record, sort_keys=True) + "\n")

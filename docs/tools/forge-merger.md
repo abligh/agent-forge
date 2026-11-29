@@ -348,7 +348,16 @@ head`): the check hands it back when it reaches it.
   its top pushed to GitHub as `merge.train_branch` + its place
   (`forge-train/0` for the first), with a lease, and the branch is
   deleted when the train goes (`TRAIN-TOPS`, `train-tops.json`). A new
-  train's carriages are ordered with those in no such scope first.
+  train's carriages are ordered with those in no such scope first. A
+  member in such a scope isn't held for the instance's green on its
+  head; it merges on the instance's green on its train's top
+  (`TRAIN-INSTANCE` when the members below it merge without it), and a
+  later green train isn't folded into a first train that has one. The
+  instance's red on the first train's top hands back its only member
+  in scope, or starts a search over them, whose prefix is published
+  as `<train_branch>s1` (`INSTANCE-RED`, `INSTANCE-SEARCH`,
+  `SUSPECT-RED`, `instance-search.json`, `instance-cleared.json`); an
+  inherited red holds them instead.
 
 The pull requests that fix a red default branch, and whether a red is
 only the default branch's, come from the build check's state. That is
@@ -416,7 +425,9 @@ In the state directory (`--state-dir`, default
 | `merger.jsonl`, `dry-run.jsonl` | One record per tick, live and dry run. |
 | `next.json` | The pull request the last live tick stopped at, and as `blocked` the approved ones held until another merges (`Blocked-by:`, stacked), for the build check's `approved_first` order. |
 | `ahead.json` | The predictions, batches and trains (`test_ahead`). |
-| `train-tops.json` | The train tops pushed for instances that check trains (`tier: "train"`), by branch. |
+| `train-tops.json` | The train tops pushed for instances that check trains (`tier: "train"`), by branch, and by tree the last commits published with it (`published`). |
+| `instance-search.json` | Such an instance's red on the first train's top: the suspects, the search's bounds, or the default branch's red it inherited. |
+| `instance-cleared.json` | The members of such a red train that its search cleared, each with its head and the tree it merges as. |
 | `handed-back.json` | What was handed back, per approval and head. |
 | `held-said.json`, `held-conflicting.json` | Which holds were said. |
 | `waiting.json` | Since when it has waited on which head. |
