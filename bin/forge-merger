@@ -8434,9 +8434,15 @@ def rerun_green(entry, head, check_state, repo, run=sh):
 
 def red_hand_back(reason):
     """Whether a hand-back's `reason` is the build check's red on the
-    head itself."""
-    return isinstance(reason, str) and \
+    head itself, or a red batch's search finding it red on its own
+    (designs/0044, rule 4). A suspect's own entry in `red-suspects.json`
+    is keyed to the head it was found red at, so once the head moves
+    back to the approved commit only this hand-back is left to release
+    it: seen on 2026-11-29 (#642), approved and green, and kept out
+    until it was approved again."""
+    return isinstance(reason, str) and (
         reason.startswith(head_context() + " is failure")
+        or reason.startswith(RED_SUSPECT_REASON.split("%s")[0]))
 
 
 def clear_green_reruns(said, prs, check_state, out):
