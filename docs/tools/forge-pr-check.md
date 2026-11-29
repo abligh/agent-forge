@@ -318,6 +318,16 @@ files can't be read). With `main_paths`, a default-branch head that
 changes none of its `paths` gets the last verdict (`CARRIED`) instead
 of a run. With `gate`, the Merger waits for its context.
 With `lock`, a run takes the host's shared lock directory first.
+With `tier: "train"`
+([designs/0057](../designs/0057-a-second-instance-checks-trains-not-heads.md);
+being built), it runs the train tops the Merger publishes for it,
+fetched each tick into `refs/agent-forge-tops/` in the cron checkout
+(`NO-TOPS` when they can't be): the first train's first
+(`STARTED-TOP`), then the default branch's head, then the later
+trains', then the heads that carry `pull_requests.label`. Its verdict
+is posted on the top, and given to any later top with the same tree
+without a run (`TOP-MATCHED`). A run of a tree no top has any more is
+stopped (`STOPPED-TOP`).
 
 ## State and logs
 

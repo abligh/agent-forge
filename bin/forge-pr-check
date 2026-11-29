@@ -41,6 +41,25 @@ Merger takes the earlier verdict for it. A run already started is
 never stopped for a release taken back. Which heads were held,
 released or updated is kept in reviewed.json.
 
+**With the block's `tier: "train"` (designs/0057), it checks the
+Merger's trains, not heads.** Each tick fetches the tops the Merger
+publishes (`merge.train_branch`, default `forge-train/`) into
+`refs/agent-forge-tops/` in the cron checkout, pruning those gone, and
+keeps those whose message lists this instance (`Instances:`). A free
+slot takes, in order: the first train's top or a red train's search's
+prefix (`<branch>s<k>`), unless its tree has a verdict here; then a
+default-branch head waiting (`main`); then a later train's top; then
+a head, which runs only when its pull request carries
+`pull_requests.label` (the paths scope the Merger's trains instead). A
+top runs as a prediction does, from the object store, with its red
+steps run again under `merge.test_ahead.retry_red`, and its verdict is
+posted on the top (`STARTED-TOP`). A top whose tree has a verdict here,
+green or red, is given it without a run and posted (`TOP-MATCHED`): the
+Merger pushes a train again when the default branch moves under it.
+A running top whose tree no published top has any more is stopped
+(`STOPPED-TOP`); one re-cut to the same tree runs on. When the tops
+can't be fetched (`NO-TOPS`), nothing is stopped.
+
 **The cron tick returns at once and the check runs detached.**
 `forge-cron-run` holds locks while a job runs, so a long test run under
 it would starve the rest of the schedule. The worker is started with
@@ -1258,6 +1277,16 @@ PULL_REQUESTS = None
 # Which heads were found in or out of that scope, so each pull
 # request's files are read from GitHub once a head.
 SCOPE_FILE = "scope.json"
+# checks.instances.<name>.tier (designs/0057): "train" runs the tops the
+# Merger publishes under TOPS_BRANCH (merge.train_branch) for this
+# instance, and the heads that carry pull_requests.label; "head", the
+# default, runs heads as above. A top is fetched into TOPS_REF.
+TIER = "head"
+TOPS_BRANCH = config.DEFAULT_TOPS_BRANCH
+TOPS_REF = "refs/agent-forge-tops/"
+# A top's place, past TOPS_BRANCH: a train's (0 the first), or a red
+# train's search's prefix ("s1"...).
+TOPS_PLACE_RE = re.compile(r"^(s?)([0-9]+)$")
 # GitHub's files list stops at this many; a pull request that long is
 # run rather than judged from part of its paths.
 FILES_LIMIT = 3000
@@ -1345,7 +1374,7 @@ def configure(project, instance=None):
     global PULL_REQUESTS, HOST_LOCK, APPROVED_FIRST, REVIEWER_LOGINS, ORDER
     global OWNER_LOGINS
     global ARMED_LABEL, REVIEWED_HEADS, EARLY_LABEL
-    global SCOPED, SCOPED_S
+    global SCOPED, SCOPED_S, TIER, TOPS_BRANCH
     global QUICK_CONTEXT, QUICK_SLOTS, TIERS, ALL_STEPS
     INSTANCE = instance
     if instance is None:
@@ -1459,6 +1488,11 @@ def configure(project, instance=None):
     scope = checks.get("pull_requests") if instance is not None else None
     PULL_REQUESTS = (tuple(scope.get("paths", ())), scope.get("label")) \
         if scope else None
+    # designs/0057; the configuration allows it in an instance's block
+    # only, with gate and live trains.
+    TIER = checks.get("tier", "head") if instance is not None else "head"
+    TOPS_BRANCH = (project.section("merge") or {}).get(
+        "train_branch", config.DEFAULT_TOPS_BRANCH)
     # designs/0064; the configuration allows it in an instance's block
     # only. `true` is `{}`: no early label.
     reviewed = checks.get("reviewed_heads") if instance is not None else None
@@ -1512,7 +1546,10 @@ def configure(project, instance=None):
     STOP_SPENT = (ahead or {}).get("stop_spent") is True
     LATER_FIRST = (ahead or {}).get("later_first", 0)
     TRAIN_SLOTS = (ahead or {}).get("train_slots", 0)
-    RETRY_RED = (ahead or {}).get("retry_red") is True
+    # designs/0057 §6: an instance that checks trains runs a top's red
+    # steps again as the build check runs a prediction's.
+    RETRY_RED = ((ahead or {}) if TIER != "train" else (
+        config.test_ahead(project.data) or {})).get("retry_red") is True
     STOP_ON_RED = (ahead or {}).get("stop_on_red") is True
     FLAKE_ISSUE = None
     if instance is None and isinstance(checks.get("flake_issue"), dict):
@@ -2234,9 +2271,13 @@ def in_scope(heads, state_dir, token, run=sh, out=print, when=None,
     verdicts.log. Returns (heads kept, [(pr, sha)] newly
     left out); `outside`, a list, gets every head left out because it
     changes none of the paths, newly or not (#615)."""
-    if PULL_REQUESTS is None:
+    if PULL_REQUESTS is None and TIER != "train":
         return heads, []
-    globs, label = PULL_REQUESTS
+    globs, label = PULL_REQUESTS or ((), None)
+    if TIER == "train":
+        # designs/0057 §3: an instance that checks trains runs a head
+        # only on request; the paths only scope the Merger's trains.
+        globs = ()
     key = globs_key(globs)
     when = when or now_utc()
     path = os.path.join(state_dir, SCOPE_FILE)
@@ -3923,6 +3964,161 @@ def next_ahead(state, ahead, busy=(), when=None, busy_trees=(), batch=(),
     return None
 
 
+def parse_top(message):
+    """(members, instances) a published top's commit message lists
+    (forge-merger's `top_message`): [(number, head, [instance])] from its
+    `Member:` lines, and the names on its `Instances:` line."""
+    members, names = [], []
+    for line in (message or "").splitlines():
+        words = line.split()
+        if line.startswith("Instances:"):
+            names = words[1:]
+        elif line.startswith("Member:") and len(words) >= 3 \
+                and words[1].startswith("#") and words[1][1:].isdigit():
+            members.append((int(words[1][1:]), words[2], words[3:]))
+    return members, names
+
+
+def fetch_tops(checkout, run=sh):
+    """designs/0057 §3: the tops the Merger has published for this
+    instance, fetched from GitHub's TOPS_BRANCH branches into TOPS_REF
+    in the cron `checkout` (whose object store the slots' worktrees
+    share), pruning those gone. [{sha, tree, place, rank, pr}], in the
+    order they are run: the first train's and a search's prefixes (rank
+    0), then each later train's. `pr` is the first member in this
+    instance's scope, which the run's lines name. None when they can't
+    be fetched or listed: nothing is then stopped as superseded."""
+    if not checkout:
+        return None
+    got = run(["git", "-C", checkout, "fetch", "-q", "--prune", "origin",
+               "+refs/heads/%s*:%s*" % (TOPS_BRANCH, TOPS_REF)])
+    if got.returncode != 0:
+        return None
+    got = run(["git", "-C", checkout, "for-each-ref",
+               "--format=%(refname) %(objectname) %(tree)", TOPS_REF])
+    if got.returncode != 0:
+        return None
+    tops = []
+    for line in (got.stdout or "").splitlines():
+        parts = line.split()
+        if len(parts) != 3:
+            continue
+        place = parts[0][len(TOPS_REF):]
+        shape = TOPS_PLACE_RE.match(place)
+        if not shape:
+            continue
+        body = run(["git", "-C", checkout, "log", "-1", "--format=%B",
+                    parts[1]])
+        if body.returncode != 0:
+            continue
+        members, names = parse_top(body.stdout)
+        if INSTANCE not in names or not members:
+            continue
+        mine = [n for n, _head, on in members if INSTANCE in on]
+        k = int(shape.group(2))
+        tops.append({"sha": parts[1], "tree": parts[2], "place": place,
+                     "rank": 0 if shape.group(1) else k,
+                     "pr": (mine or [members[0][0]])[0],
+                     "search": bool(shape.group(1)), "k": k})
+    tops.sort(key=lambda t: (t["rank"], t["search"], t["k"]))
+    for top in tops:
+        del top["k"]
+    return tops
+
+
+def next_top(state, tops, busy=(), when=None, busy_trees=(), first=True):
+    """(sha, pr) of the first of `tops` (`fetch_tops`) worth a run, or
+    None: of rank 0 when `first` (the first train's, a search's
+    prefixes), else of a later train's. Not one a slot is running, or
+    whose tree it is, or started less than START_GRACE before `when`,
+    or given up on, nor one whose tree has a verdict here, green or red:
+    a top is judged by its tree (`post_tops`)."""
+    started = state.get("ahead_started", {})
+    when = when or now_utc()
+    for top in tops or ():
+        if (top["rank"] == 0) != first:
+            continue
+        sha = top["sha"]
+        if (sha in busy or top["tree"] in busy_trees
+                or sha in state["results"]
+                or just_started({"started": started.get(sha)}, when)
+                or state.get("ahead_errors", {}).get(sha, 0) >= MAX_ERRORS
+                or tested(state, top["tree"], when) is not None):
+            continue
+        return sha, top["pr"]
+    return None
+
+
+def train_order(state, tops, busy, when, pick, trees=()):
+    """designs/0057 §3: (top, head) to start next in an instance that
+    checks trains, one of them None: the first train's top or a
+    search's prefix (`next_top`), else a default-branch head waiting
+    (`checks.main`), else a later train's top, else `pick`, the head
+    `next_head` chose (which carries the block's label). `busy` and
+    `trees` are what the slots are running."""
+    first = next_top(state, tops, busy, when, trees, first=True)
+    if first is not None:
+        return first, None
+    if pick is not None and pick[1] == 0:
+        return None, pick
+    others = {s for s, w in state["waiting"].items() if not w.get("main")}
+    main = next_head(state, set(busy) | others, when=when) \
+        if len(others) < len(state["waiting"]) else None
+    if main is not None:
+        return None, main
+    later = next_top(state, tops, busy, when, trees, first=False)
+    if later is not None:
+        return later, None
+    return None, pick
+
+
+def post_tops(state_dir, tops, busy, when, post, out=print):
+    """designs/0057 §3: each of `tops` that no slot is running, has no
+    verdict of its own here, and whose tree has one, green or red, is
+    given that verdict without a run, recorded and posted: the Merger
+    pushes the same train as a new commit when the default branch moves
+    under it, and reads the verdict on the commit it pushed. Logged
+    `TOP-MATCHED`."""
+    for top in tops or ():
+        sha = top["sha"]
+        if sha in busy:
+            continue
+        with state_lock(state_dir):
+            state = load(state_dir)
+            if sha in state["results"]:
+                continue
+            same = tested(state, top["tree"], when)
+            if same is None:
+                continue
+            source = state["results"][same]
+            record = {
+                "pr": top["pr"], "seen": iso(when), "started": iso(when),
+                "finished": source.get("finished", iso(when)),
+                "ok": source.get("ok") is True,
+                "failed": list(source.get("failed") or ()) or (
+                    [] if source.get("ok") is True else ["its run"]),
+                "seconds": 0,
+                "tree": top["tree"], "host": socket.gethostname(),
+                "steps": steps_digest(), "matched": same, "ahead": True,
+                "top": True,
+                "matched_as": "the Merger's train top %s" % top["place"]
+                if source.get("top") else "#%s" % source.get("pr")}
+            if source.get("selection"):
+                record["selection"] = source["selection"]
+            state["results"][sha] = record
+            save(state_dir, state)
+        log(state_dir, "TOP-MATCHED #%d %s: %s%s, its tree %s as %s" % (
+            top["pr"], sha[:10], TOPS_BRANCH, top["place"],
+            "green" if record["ok"] else "red", same[:10]), when, out)
+        if post is not None:
+            posted = post_verdict(post, sha, record)
+            with state_lock(state_dir):
+                state = load(state_dir)
+                if sha in state["results"]:
+                    state["results"][sha]["posted"] = posted
+                    save(state_dir, state)
+
+
 def waiting_predictions(state, ahead, busy=(), when=None, batch=(),
                         later=()):
     """How many of the Merger's predictions `next_ahead` would start
@@ -5273,6 +5469,13 @@ def tick(state_dir, token, run=sh, spawn=spawn_worker, out=print, when=None,
     if held:
         finish_reviewed(held, state_dir, token, run, post, out)
     current = {head[1] for head in heads}
+    # designs/0057: the tops the Merger publishes for an instance that
+    # checks trains, fetched each tick.
+    tops = fetch_tops(checkout, run) if TIER == "train" else None
+    if TIER == "train" and tops is None:
+        out("NO-TOPS: could not fetch the Merger's train tops (%s*); "
+            "nothing is stopped as superseded this tick" % TOPS_BRANCH)
+    top_trees = {t["tree"] for t in tops or ()}
     halt = merger_stop(merger_dir, when, checkout) \
         if TEST_AHEAD and merger_dir else set()
     spent = merger_spent(merger_dir, when, {
@@ -5314,7 +5517,19 @@ def tick(state_dir, token, run=sh, spawn=spawn_worker, out=print, when=None,
         if holder is None:
             continue
         got = fields[slot]
-        if got and not got[4] and got[1] not in current and got[3]:
+        if got and got[4] and got[3] and tops is not None \
+                and "top" in holder.split()[3:] \
+                and tree_of(checkout, got[1], run) not in top_trees | {None}:
+            # designs/0057 §3: a train re-cut to another tree, left by a
+            # member, or under a default branch that moved: no train's top
+            # has its tree any more. One re-cut to the same tree keeps it.
+            pr, sha, since, pid, _ = got
+            sent = stop(pid)
+            log(state_dir, "STOPPED-TOP #%d %s: no train's top has its tree "
+                "any more; %s the run in %s (pid %d), since %s"
+                % (pr, sha[:10], "stopping" if sent else "could not stop",
+                   slot_label(slot), pid, since), when, out)
+        elif got and not got[4] and got[1] not in current and got[3]:
             pr, sha, since, pid, _ = got
             sent = stop(pid)
             log(state_dir, "SUPERSEDED #%d %s: no longer the head of any "
@@ -5370,6 +5585,8 @@ def tick(state_dir, token, run=sh, spawn=spawn_worker, out=print, when=None,
                 % ("the worker lock" if slot == 1
                    else os.path.basename(lock_path(state_dir, slot)),
                    len(queued - busy)))
+    if tops:
+        post_tops(state_dir, tops, busy, when, post, out)
     # A head that would only be matched is matched now, slot or none.
     for sha, pr, same, tree, covered in settled_heads(
             state, checkout, busy, when, run, state_dir, batch):
@@ -5526,6 +5743,14 @@ def tick(state_dir, token, run=sh, spawn=spawn_worker, out=print, when=None,
                                             queued=predicted_prs,
                                             unblocks=unblocks,
                                             slotted=slotted)
+            if free and TIER == "train":
+                # designs/0057 §3: the first train's top, the default
+                # branch, the later trains' tops, then labelled heads.
+                if tops is not None:
+                    forget_ahead(state, tops)
+                predicted, pick = train_order(
+                    state, tops, taken | slot_queued, when, pick,
+                    busy_trees(taken, checkout, run))
             if free:
                 if TEST_AHEAD:
                     forget_ahead(state, ahead)
@@ -5622,9 +5847,17 @@ def tick(state_dir, token, run=sh, spawn=spawn_worker, out=print, when=None,
             sha, pr = predicted
             place(sha, False, pr)
             spawn(state_dir, sha, pr, post is not None, free[0], checkout, True)
-            out("STARTED-AHEAD #%d %s%s, the Merger's prediction; %d waiting"
-                % (pr, sha[:10], "" if free[0] == 1 else " in slot %d" % free[0],
-                   len(queued - taken)))
+            place_of = {t["sha"]: t["place"] for t in tops or ()}
+            if sha in place_of:
+                out("STARTED-TOP #%d %s%s, the Merger's train top %s%s; %d "
+                    "waiting" % (pr, sha[:10], "" if free[0] == 1
+                                 else " in slot %d" % free[0], TOPS_BRANCH,
+                                 place_of[sha], len(queued - taken)))
+            else:
+                out("STARTED-AHEAD #%d %s%s, the Merger's prediction; %d "
+                    "waiting" % (pr, sha[:10], "" if free[0] == 1
+                                 else " in slot %d" % free[0],
+                                 len(queued - taken)))
             busy.add(sha)
             # So the next pass holds a head of the same tree for it.
             fields[free.pop(0)] = (pr, sha, iso(when), None, True)
@@ -8241,7 +8474,9 @@ def run_worker(repo, state_dir, sha, pr, run=sh, out=print, clock=now_utc,
     held = try_lock(lock_path(state_dir, slot),
                     "#%d %s %s pid=%d%s%s" % (pr, sha, iso(started),
                                               os.getpid(),
-                                              " ahead" if ahead else
+                                              " ahead top"
+                                              if ahead and TIER == "train"
+                                              else " ahead" if ahead else
                                               " main warm" if warm else
                                               " main" if main else "",
                                               " quick" if quick else ""))
@@ -8261,7 +8496,10 @@ def run_worker(repo, state_dir, sha, pr, run=sh, out=print, clock=now_utc,
     wt = os.path.join(state_dir, slot_name("wt", slot))
     # Under the slot's lock: what a run killed outright left goes.
     fresh_tmp(slot_tmp(state_dir, slot), state_dir, out=out)
-    if ahead:
+    # designs/0057: an instance that checks trains runs no prediction
+    # but the tops the Merger publishes for it, and posts on each.
+    top = ahead and TIER == "train"
+    if ahead and not top:
         # A prediction is no pull request's head: it gets no status.
         post = None
     name = who(pr, main)
@@ -8364,7 +8602,8 @@ def run_worker(repo, state_dir, sha, pr, run=sh, out=print, clock=now_utc,
                         if n not in selection["skipped"]:
                             selection["skipped"].append(n)
         phases.mark("choose")
-        tree = tree_of(wt, checked, run) if TEST_AHEAD or main else None
+        tree = tree_of(wt, checked, run) \
+            if TEST_AHEAD or main or top else None
         force = False
         if RERUN_LABEL and not (ahead or main):
             with state_lock(state_dir):
@@ -8746,8 +8985,10 @@ def run_worker(repo, state_dir, sha, pr, run=sh, out=print, clock=now_utc,
             if os.path.isdir(logs):
                 # Each step's whole output, a time on every line.
                 record["logs"] = os.path.join(LOGS_DIR, mark)
-            if TEST_AHEAD:
-                # What a later head with the same tree is matched by.
+            if TEST_AHEAD or TIER == "train" and tree:
+                # What a later head with the same tree is matched by; in
+                # an instance that checks trains, a later top, and the
+                # default branch once its train has merged (designs/0057).
                 record.update(tree=tree, host=socket.gethostname(),
                               steps=steps_digest())
             if digests:
@@ -8787,6 +9028,8 @@ def run_worker(repo, state_dir, sha, pr, run=sh, out=print, clock=now_utc,
                 record["main_weight"] = True
             if ahead:
                 record["ahead"] = True
+            if top:
+                record["top"] = True
             if QUICK_CONTEXT is not None:
                 record["tier"] = "quick" if quick else "full"
             if main:
