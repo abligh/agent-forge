@@ -121,13 +121,14 @@ def merger_source(tag):
     return got.stdout if got.returncode == 0 else None
 
 
-def project(merge=None, quick=False, **ahead):
+def project(merge=None, quick=False, tier=None, **ahead):
     """The configuration the simulation runs the Merger with: batches,
     trains, stacks and a gated instance, as a busy project has them.
     `merge` adds or replaces other `merge` keys. With `quick`, the
     quick check on heads and the train gate (designs/0055): checks.quick
     with QUICK as its context, merge.gate_tier "train" and train_merge,
-    which the train gate needs; run SimCheck with `quick_minutes`."""
+    which the train gate needs; run SimCheck with `quick_minutes`.
+    `tier` is the gated instance's `tier` (designs/0057), when given."""
     data = example()
     data["merge"] = {
         "merger": "Merger", "ci_workflow": "", "stall_minutes": 600,
@@ -148,6 +149,8 @@ def project(merge=None, quick=False, **ahead):
         "context": GATED, "poster": "Merger", "gate": True,
         "steps": [{"name": "t", "run": ["true"]}],
         "pull_requests": {"paths": ["mac/*"]}}}
+    if tier is not None:
+        data["checks"]["instances"]["mac"]["tier"] = tier
     return config.Project(data, None)
 
 

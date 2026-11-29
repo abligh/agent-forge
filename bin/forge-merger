@@ -736,6 +736,24 @@ tip, without it and without what the bypass train merged, so its
 green members are run once more there. Any other commit moving the
 default branch puts the search on the tip, as before.
 
+**With a gated instance's `tier: "train"`, its trains' tops are
+published** (designs/0057, being built; `checks.instances.<name>.tier`,
+with `gate` and `trains: "live"`). Each live tick pushes the top of
+every train with a member in such an instance's scope to
+`merge.train_branch` (default `forge-train/`) + the train's place, 0
+for the first, as a commit of the top's tree on the train's base,
+made like a prediction so the same train is the same commit, whose
+message lists the base, the members and heads with the instances
+whose scope each is in, and the instances (`top_message`). Each push
+and deletion takes a lease on what `train-tops.json` says was pushed;
+a branch whose train is gone is deleted (`TRAIN-TOPS`). A refused push
+is said, and the branches are read from GitHub again. A new train's
+carriages are ordered with those in no such scope first, each group in
+the order cut, the one acted on still first and an unreviewed
+resolution still last (`out_of_scope_first`); a train whose top's tree
+that would change is kept as cut. Until the instance checks the tops,
+its head gate applies as before.
+
 **With `merge.hold_conflicting`, a pull request that conflicts with
 one ahead of it waits for that one instead of going round again**
 (default off). An author with several approved pull requests that
@@ -1265,6 +1283,19 @@ TICKS_PER_RUN = 10
 # and merged by one pull request.
 TRAIN_MERGE = False
 TRAIN_BRANCH = "forge/train-"
+# checks.instances.<name>.tier "train" (designs/0057): the gated
+# instances that check the Merger's trains' tops rather than heads, as
+# (name, context, creator login, path globs or None, label or None),
+# by name; () unless trains are live. A train with a member in one's
+# scope has its top pushed to TOPS_BRANCH<n> (merge.train_branch), n
+# its place, 0 the first, and its carriages are ordered with those in
+# no such scope first. TOPS_FILE keeps what is pushed.
+TRAIN_GATED = ()
+TOPS_BRANCH = config.DEFAULT_TOPS_BRANCH
+TOPS_FILE = "train-tops.json"
+# A published top's branch, past TOPS_BRANCH: a train's place, or (a
+# red train's search, designs/0057 §6) "s" and a prefix's.
+TOPS_PLACE_RE = re.compile(r"^s?[0-9]+$")
 # How long GitHub is given to mark the members merged once the train
 # is in: TRAIN_POLLS times TRAIN_POLL_S seconds.
 TRAIN_POLLS = 10
@@ -1538,6 +1569,7 @@ def configure(project):
     global LEFT_TOP_COVERS, BYPASS_SEARCH
     global OWN_GREEN_TO_BOARD, APPROVAL
     global GATE_TIER, HEAD_CONTEXT, STEP_TIERS, GREENS_FILE
+    global TRAIN_GATED, TOPS_BRANCH
     merge, checks = project.section("merge"), project.section("checks")
     REPO_SLUG = project.repo
     MAIN = project.default_branch
@@ -1624,6 +1656,16 @@ def configure(project):
     OWN_GREEN_TO_BOARD = (ahead or {}).get("own_green_to_board") \
         is not False
     TRAIN_BRANCH = (ahead or {}).get("train_branch", "forge/train-")
+    blocks = checks.get("instances") or {}
+    TRAIN_GATED = tuple(
+        (name, context, project.bot_login(poster or ACT_AS),
+         tuple((scope or {}).get("paths", ())) if scope else None,
+         (scope or {}).get("label") if scope else None)
+        for name, context, poster, scope
+        in config.gated_instances(project.data)
+        if (blocks.get(name) or {}).get("tier") == "train") \
+        if TRAINS == "live" else ()
+    TOPS_BRANCH = merge.get("train_branch", config.DEFAULT_TOPS_BRANCH)
     HOLD_CONFLICTING = merge.get("hold_conflicting", False) is True
     YIELD_PLACES = merge.get("yield_after_hand_back", 0)
     YIELD_CAP = merge.get("yield_cap", 3)
@@ -5379,23 +5421,35 @@ def save_greens(state_dir, greens):
         pass
 
 
+def in_scope(repo, pr, main_tip, cache, globs, label, run=sh):
+    """Whether an instance whose `pull_requests` are `globs` and `label`
+    (both None: no `pull_requests`, every pull request) applies to `pr`:
+    it carries the label, or changes a path a glob matches since it left
+    the default branch (`changed_files`, kept in `cache`); one whose
+    paths git can't list applies."""
+    if globs is None and label is None:
+        return True
+    if label and label in label_names(pr):
+        return True
+    if globs:
+        paths = changed_files(repo, main_tip, pr, cache, run)
+        return paths is None or any(fnmatch.fnmatchcase(path, glob)
+                                    for path in paths for glob in globs)
+    return False
+
+
 def gated_instances(repo, pr, main_tip, cache, run=sh):
     """The (context, creator) of each gated instance that applies to
     `pr` (see instance_wait): only these need its head's statuses."""
-    labels, found = None, []
-    for context, creator, globs, label in GATED:
-        applies = globs is None and label is None
-        if not applies and label:
-            labels = label_names(pr) if labels is None else labels
-            applies = label in labels
-        if not applies and globs:
-            paths = changed_files(repo, main_tip, pr, cache, run)
-            applies = paths is None or any(
-                fnmatch.fnmatchcase(path, glob)
-                for path in paths for glob in globs)
-        if applies:
-            found.append((context, creator))
-    return found
+    return [(context, creator) for context, creator, globs, label in GATED
+            if in_scope(repo, pr, main_tip, cache, globs, label, run)]
+
+
+def train_scope(repo, pr, main_tip, cache, run=sh):
+    """designs/0057: the names of the TRAIN_GATED instances `pr` is in
+    the scope of (`in_scope`), by name."""
+    return [name for name, _context, _creator, globs, label in TRAIN_GATED
+            if in_scope(repo, pr, main_tip, cache, globs, label, run)]
 
 
 def instance_wait(repo, pr, main_tip, github, cache, run=sh):
@@ -6303,7 +6357,7 @@ def cut_trains(repo, main_tip, carriages, last, heads, open_numbers,
                trains=None, red=frozenset(), restacks=None, run=sh,
                files=None, note=None, force_merges=True, started=None,
                acting=None, length=None, unreviewed=frozenset(),
-               live_main=None):
+               live_main=None, scoped=None):
     """designs/0047: (entries, sizes, events) for the trains this tick,
     end to end from `main_tip`: the predictions as `predict_ahead` makes
     them, each with `train` (its train's place) and `carriage` (its
@@ -6362,7 +6416,12 @@ def cut_trains(repo, main_tip, carriages, last, heads, open_numbers,
     members ahead of it can merge without it; it heads no train, and
     one left at the head of the first train by the merges ahead of it
     leaves (`TRAIN-LEFT`) to wait for its review rather than hold every
-    train behind it."""
+    train behind it.
+
+    `scoped(pr)` (designs/0057 §5), when given, says whether `pr` is in
+    the scope of an instance that checks trains (`train_scope`): each
+    new train's carriages are then ordered with those that have no such
+    member first (`out_of_scope_first`)."""
     trains = AHEAD_BATCHES if trains is None else trains
     # designs/0056 item 4: new trains are cut at `length` (the window),
     # AHEAD_BATCH without one; trains already cut keep theirs.
@@ -6558,6 +6617,7 @@ def cut_trains(repo, main_tip, carriages, last, heads, open_numbers,
     waits = {}
     while len(sizes) < trains:
         start, touched, kind = len(entries), set(), None
+        base, base_graph = parent, graph
         for carriage in pool:
             bases = carriage_bases(carriage)
             members = [pr for pr in carriage if pr["number"] not in used
@@ -6656,6 +6716,14 @@ def cut_trains(repo, main_tip, carriages, last, heads, open_numbers,
                 break
         if len(entries) == start:
             break
+        if scoped is not None:
+            # designs/0057 §5: what the instances that check trains
+            # don't need to see goes first, and merges on the build
+            # check's green while they run.
+            entries[start:] = out_of_scope_first(
+                repo, base, base_graph, entries[start:], by_number, scoped,
+                restacks, run, acting, unreviewed)
+            parent, graph = entries[-1]["sha"], entries[-1].get("graph")
         sizes.append(len(entries) - start)
         cut.append(entries[start:])
     if note is not None:
@@ -6669,6 +6737,184 @@ def cut_trains(repo, main_tip, carriages, last, heads, open_numbers,
             train[0]["train"] + 1, " ".join(
                 "#%d" % e["pr"] for e in train))))
     return entries, sizes, events
+
+
+def out_of_scope_first(repo, base, graph, made, by_number, scoped,
+                       restacks=None, run=sh, acting=None,
+                       unreviewed=frozenset()):
+    """designs/0057 §5: `made`, a train just cut onto `base` (`graph`
+    its history, as `predict_one` takes it), with its carriages ordered
+    so that every carriage with no member `scoped` (in the scope of an
+    instance that checks trains) comes before every carriage with one,
+    each group in the order it was cut, and predicted again in that
+    order. Two carriages stay where they are: the one the Merger acts
+    on (`acting`), first, since it merges next whatever the train says,
+    and one holding a member in `unreviewed`, last, since it boards
+    only there (designs/0056 item 3).
+
+    The carriages touch disjoint files, so the top's tree is the same in
+    any order and no run is spent. When it isn't (urgent carriages
+    share files and need only merge in order), or git can't predict
+    the new order, `made` is kept as it was."""
+    carriages = []
+    for entry in made:
+        if carriages and carriages[-1][0].get("carriage") \
+                == entry.get("carriage"):
+            carriages[-1].append(entry)
+        else:
+            carriages.append([entry])
+    head = carriages[:1] if acting is not None and carriages \
+        and carriages[0][0]["pr"] == acting else []
+    tail = carriages[-1:] if len(carriages) > len(head) and any(
+        e["pr"] in unreviewed for e in carriages[-1]) else []
+    middle = carriages[len(head):len(carriages) - len(tail)]
+    inside = [any(scoped(by_number[e["pr"]]) for e in c) for c in middle]
+    order = [c for c, i in zip(middle, inside) if not i] \
+        + [c for c, i in zip(middle, inside) if i]
+    if order == middle:
+        return made
+    out, top, top_graph = [], base, graph
+    for entry in (e for c in head + order + tail for e in c):
+        again, _failed = predict_one(repo, top, by_number[entry["pr"]],
+                                     restacks, run, top_graph)
+        if again is None:
+            return made
+        again.update({k: entry[k] for k in ("train", "carriage", "on")
+                      if k in entry})
+        out.append(again)
+        top, top_graph = again["sha"], again.get("graph")
+    return out if out[-1]["tree"] == made[-1]["tree"] else made
+
+
+def train_tops(entries, sizes, base, scope_of):
+    """designs/0057 §2: [{train, base, sha, tree, members, instances}]
+    for each train in `entries` (cut into `sizes` on `base`) with a
+    member in the scope of an instance that checks trains: its place
+    (0 the first), the commit it is predicted on (`base`, then the top
+    before it), its top's prediction and tree, its members as [pr,
+    head, [instance names]], and the instances whose scope they're in.
+    `scope_of(number)` names a member's instances (`train_scope`)."""
+    tops, at, below = [], 0, base
+    for k, size in enumerate(sizes or ()):
+        train = entries[at:at + size]
+        at += size
+        if not train:
+            break
+        members = [[e["pr"], e["head"], list(scope_of(e["pr"]))]
+                   for e in train]
+        names = sorted({n for m in members for n in m[2]})
+        if names:
+            tops.append({"train": k, "base": below,
+                         "sha": train[-1]["sha"], "tree": train[-1]["tree"],
+                         "members": members, "instances": names})
+        below = train[-1]["sha"]
+    return tops
+
+
+def top_message(top):
+    """The message of a train's published top (`top_commit`): what it
+    is, then one line for its base, each member (number, head and the
+    instances whose scope it is in) and the instances, which
+    forge-pr-check reads."""
+    numbers = " ".join("#%d" % m[0] for m in top["members"])
+    lines = ["%s%d: the Merger's train %d, %s" % (
+        TOPS_BRANCH, top["train"], top["train"] + 1, numbers), "",
+        "Its tree is what %s will be once the train merges. Published "
+        "for the checks that gate trains (designs/0057); not for "
+        "merging or pushing to." % MAIN, "", "Base: " + top["base"]]
+    lines += ["Member: #%d %s%s" % (n, head, "".join(" " + i for i in names))
+              for n, head, names in top["members"]]
+    lines.append("Instances: " + " ".join(top["instances"]))
+    return "\n".join(lines) + "\n"
+
+
+def top_commit(repo, top, run=sh):
+    """The commit published for a train's top: its top's tree on its
+    base, with `top_message`, made as a prediction is (AHEAD_IDENTITY,
+    AHEAD_DATE), so the same train gives the same commit tick after
+    tick and is pushed once. None when git fails."""
+    made = run(["git", "-C", repo, "commit-tree", "--no-gpg-sign",
+                top["tree"], "-p", top["base"], "-m", top_message(top)],
+               env=ahead_env())
+    sha = (made.stdout or "").strip()
+    return sha if made.returncode == 0 and len(sha) == 40 else None
+
+
+def remote_tops(repo, github, run=sh):
+    """{branch: sha} of TOPS_BRANCH's branches on GitHub, as `git
+    ls-remote` lists them, or None when it can't."""
+    got = run(["git", "-C", repo, "ls-remote",
+               "https://github.com/%s.git" % REPO_SLUG,
+               "refs/heads/%s*" % TOPS_BRANCH], env=push_env(github))
+    if got.returncode != 0:
+        return None
+    found = {}
+    for line in (got.stdout or "").splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[1].startswith("refs/heads/"):
+            found[parts[1][len("refs/heads/"):]] = parts[0]
+    return found
+
+
+def publish_tops(repo, state_dir, tops, github, out=print, run=sh):
+    """designs/0057 §2: push each of `tops` (`train_tops`) to
+    TOPS_BRANCH<train> as its `top_commit`, and delete every branch
+    TOPS_FILE says was pushed that isn't one of them, in one push, each
+    with a lease on what TOPS_FILE says is there, so nobody else's
+    branch is overwritten. TOPS_FILE then says what is there: each
+    branch's `sha`, and the train's `tree`, `train`, `members` and
+    `instances`. A refused push is said as `TRAIN-TOPS: ...`, and the
+    branches are read from GitHub again for the next tick's lease.
+    Returns what TOPS_FILE now says."""
+    path = os.path.join(state_dir, TOPS_FILE)
+    kept = load_json(path, {})
+    was = kept.get("branches") if isinstance(kept, dict) else None
+    was = {b: v for b, v in (was or {}).items()
+           if isinstance(v, dict) and isinstance(v.get("sha"), str)} \
+        if isinstance(was, dict) else {}
+    want = {}
+    for top in tops:
+        sha = top_commit(repo, top, run)
+        if sha is None:
+            out("TRAIN-TOPS: git could not make train %d's top; it is not "
+                "published" % (top["train"] + 1))
+            continue
+        want["%s%d" % (TOPS_BRANCH, top["train"])] = dict(
+            {k: top[k] for k in ("train", "tree", "members", "instances")},
+            sha=sha)
+    changes = [(b, (want.get(b) or {}).get("sha"),
+                (was.get(b) or {}).get("sha"))
+               for b in sorted(set(want) | set(was))
+               if (want.get(b) or {}).get("sha")
+               != (was.get(b) or {}).get("sha")]
+    if not changes:
+        return {"branches": was}
+    argv = ["git", "-C", repo, "push", "-q"]
+    argv += ["--force-with-lease=refs/heads/%s:%s" % (b, old or "")
+             for b, _new, old in changes]
+    argv.append("https://github.com/%s.git" % REPO_SLUG)
+    argv += ["%s:refs/heads/%s" % (new or "", b) for b, new, _old in changes]
+    pushed = run(argv, env=push_env(github))
+    if pushed.returncode == 0:
+        now = want
+        for b, new, _old in changes:
+            out("TRAIN-TOPS: %s %s" % (b, "at %s, %s" % (
+                short(new), " ".join("#%d" % m[0]
+                                     for m in want[b]["members"]))
+                if new else "deleted: its train is gone"))
+    else:
+        out("TRAIN-TOPS: push refused: %s; the branches are read again "
+            "for the next tick" % tail((pushed.stderr or "") + "\n"
+                                       + (pushed.stdout or ""), 1))
+        there = remote_tops(repo, github, run)
+        now = was if there is None else {
+            b: next((v for v in (want.get(b), was.get(b))
+                     if v and v["sha"] == sha), {"sha": sha})
+            for b, sha in there.items() if b.startswith(TOPS_BRANCH)
+            and TOPS_PLACE_RE.match(b[len(TOPS_BRANCH):])}
+    saved = {"branches": now}
+    save_json(path, saved)
+    return saved
 
 
 def window_length(last):
@@ -10743,7 +10989,10 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
                 acting=waiting_on if acting else None,
                 length=window_length(last)
                 if WINDOW and TRAINS == "live" else None,
-                unreviewed=frozenset(UNREVIEWED), live_main=main_tip)
+                unreviewed=frozenset(UNREVIEWED), live_main=main_tip,
+                scoped=(lambda pr: bool(train_scope(
+                    repo, pr, main_tip, gated_files, run)))
+                if TRAIN_GATED else None)
             files, note = {}, {}
             red_top = False
             if TRAINS == "live" and not searching and boarding:
@@ -11041,6 +11290,18 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
                 if w != was:
                     out("TRAIN-WINDOW: %d -> %d: %s; new trains are cut at "
                         "%d" % (was, w, why, w))
+            if TRAIN_GATED or os.path.exists(os.path.join(state_dir,
+                                                           TOPS_FILE)):
+                # designs/0057 §2: the tops the instances that check
+                # trains fetch, and post their verdicts on.
+                by_pr = {pr["number"]: pr for pr in prs}
+                publish_tops(repo, state_dir, train_tops(
+                    entries, sizes, said_ahead["base"],
+                    lambda n: train_scope(repo, by_pr[n], main_tip,
+                                          gated_files, run)
+                    if n in by_pr else ())
+                    if TRAIN_GATED and sizes and not searching else [],
+                    github, out, run)
             save_json(os.path.join(state_dir, AHEAD_FILE), said_ahead)
     with open(os.path.join(state_dir, name), "a") as handle:
         handle.write(json.dumps(record, sort_keys=True) + "\n")
