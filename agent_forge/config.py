@@ -157,6 +157,8 @@ TOPS_BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*[/-]$")
 # checks, and so gates: each pull request's head, or the Merger's
 # trains' tops.
 INSTANCE_TIERS = ("head", "train")
+# designs/0057 §7: checks.instances.<name>.train_wait_minutes's default.
+DEFAULT_TRAIN_WAIT = 60
 # merge.gate_tier (designs/0055): which tier's green gates a merge.
 # "head" is the head's own checks.context, as before; "train" takes
 # checks.quick's context on the head and merges only trains.
@@ -225,7 +227,7 @@ CHECKS = {"context": str, "poster": str, "steps": list, "caches": dict,
           "approved_first": bool, "scoped_minutes": int,
           "gate": bool, "flake_issue": dict, "order": str, "quick": dict,
           "main_paths": bool, "reviewed_heads": (bool, dict),
-          "tier": str}
+          "tier": str, "train_wait_minutes": int}
 # checks.flake_issue (agent-forge #287): an issue for each step a
 # prediction's retry (merge.test_ahead.retry_red) turned green.
 FLAKE_ISSUE = {"labels": list, "owner": str}
@@ -277,7 +279,7 @@ INSTANCE_CHECKS_ONLY = ("first_authors", "merger_first",
 # `tier` (designs/0057): "train" checks the Merger's trains' tops, and
 # gates the train, not each head.
 INSTANCE_ONLY = ("pull_requests", "gate", "main_paths", "reviewed_heads",
-                 "tier")
+                 "tier", "train_wait_minutes")
 # An instance's host's own exclusive lock, which agents sharing the
 # machine take with `mkdir` (agent-forge issue 54): {dir, wait_minutes}.
 # Instance-only, and checked here rather than as a `checks` key.
@@ -1401,7 +1403,7 @@ def _check_checks(checks, data, problems, where="checks"):
     if "gate" in checks and where == "checks":
         problems.append("checks.gate: only an instance may set it; the "
                         "Merger always requires checks.context")
-    if "tier" in checks:
+    if "tier" in checks or "train_wait_minutes" in checks:
         _check_instance_tier(checks, data, problems, where)
     if checks.get("reviewed_heads", False) is not False:
         _check_reviewed_heads(checks["reviewed_heads"], data, problems,
@@ -1634,10 +1636,30 @@ def _check_reviewed_heads(setting, data, problems, where):
                         "a head" % at)
 
 
-def warnings(data):
+def warnings(data, root=None):
     """What `forge-config check` warns of in `data`, a configuration
-    with no problems: settings that work but likely not as meant."""
+    with no problems: settings that work but likely not as meant.
+    `root`, the checkout's top, lets the CI workflow be read."""
     said = []
+    merge = data.get("merge") or {}
+    trains = sorted(name for name, block in ((data.get("checks") or {}).get(
+        "instances") or {}).items() if isinstance(block, dict)
+        and block.get("tier") == "train")
+    workflow = merge.get("ci_workflow", "ci")
+    if trains and workflow and root is not None:
+        prefix = merge.get("train_branch", DEFAULT_TOPS_BRANCH)
+        text = _workflow_text(root, workflow)
+        if text is None:
+            said.append("merge.ci_workflow %r: no workflow of that name in "
+                        ".github/workflows, so it can't be checked that it "
+                        "ignores %s, which the Merger pushes train tops to "
+                        "for checks.instances.%s (designs/0057)"
+                        % (workflow, prefix, trains[0]))
+        elif not _ignores(text, prefix):
+            said.append("merge.ci_workflow %r doesn't list %s under "
+                        "branches-ignore: it would run on every train top "
+                        "the Merger pushes for checks.instances.%s "
+                        "(designs/0057)" % (workflow, prefix, trains[0]))
     labels = data.get("labels") or {}
     for name, block in sorted(((data.get("checks") or {}).get(
             "instances") or {}).items()):
@@ -1648,6 +1670,56 @@ def warnings(data):
                         "labels.armed: only an approval releases a head, "
                         "so its run starts later" % name)
     return said
+
+
+def _workflow_text(root, name):
+    """The text of the workflow in `root`/.github/workflows named `name`
+    (its top-level `name:`, or else its file's stem), or None."""
+    where = os.path.join(root, ".github", "workflows")
+    try:
+        files = sorted(f for f in os.listdir(where)
+                       if f.endswith((".yml", ".yaml")))
+    except OSError:
+        return None
+    stem = None
+    for f in files:
+        try:
+            with open(os.path.join(where, f)) as handle:
+                text = handle.read()
+        except OSError:
+            continue
+        said = re.search(r"^name:\s*(.+?)\s*$", text, re.M)
+        if said and said.group(1).strip("\"'") == name:
+            return text
+        if os.path.splitext(f)[0] == name:
+            stem = text
+    return stem
+
+
+def _ignores(text, prefix):
+    """Whether a workflow's `text` lists `prefix` (as itself or with a
+    glob after it) in a `branches-ignore:` list. Read as lines, not as
+    YAML: a list inline (`[a, b]`) or one item a line below the key."""
+    lines = text.splitlines()
+    for k, line in enumerate(lines):
+        key = re.match(r"^(\s*)branches-ignore:\s*(.*)$", line)
+        if not key:
+            continue
+        items = []
+        if key.group(2).startswith("["):
+            items = key.group(2).strip("[] ").split(",")
+        else:
+            for below in lines[k + 1:]:
+                item = re.match(r"^\s*-\s*(.+?)\s*$", below)
+                if not item:
+                    break
+                items.append(item.group(1))
+        for item in items:
+            item = item.strip().strip("\"'")
+            if item.startswith(prefix) and not item[len(prefix):].strip(
+                    "*"):
+                return True
+    return False
 
 
 def _check_pull_requests(scope, problems, where):
@@ -1966,11 +2038,19 @@ def _check_instance_tier(block, data, problems, where):
     train rather than each head in scope. "train" needs `gate: true`
     and live trains: without the gate it would gate nothing, and
     without trains there is no top to check."""
-    tier = block["tier"]
+    tier = block.get("tier", "head")
     if where == "checks":
-        problems.append("checks.tier: only an instance may set it; the "
-                        "build check itself runs heads and trains alike")
+        problems.append("checks.%s: only an instance may set it; the "
+                        "build check itself runs heads and trains alike"
+                        % ("tier" if "tier" in block
+                           else "train_wait_minutes"))
         return
+    wait = block.get("train_wait_minutes")
+    if "train_wait_minutes" in block and tier != "train":
+        problems.append("%s.train_wait_minutes: only with tier \"train\": "
+                        "how long a train waits for the instance" % where)
+    elif _is(wait, int) and wait < 1:
+        problems.append("%s.train_wait_minutes must be at least 1" % where)
     if not isinstance(tier, str):
         return
     if tier not in INSTANCE_TIERS:
