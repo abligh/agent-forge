@@ -1796,8 +1796,7 @@ in scope is run, as before.
 being built). For a gated instance on a scarce host, where runs of
 heads in its scope fill the slot and hold each pull request for hours.
 `"head"`, the default, is as above. `"train"` needs `gate: true` and
-`merge.test_ahead.trains` `"live"`. What is built so far is the
-Merger's half of the first step:
+`merge.test_ahead.trains` `"live"`. What is built so far:
 
 * **The tops are published.** Each live tick pushes the top of every
   train with a member in the instance's scope to `merge.train_branch`
@@ -1827,9 +1826,33 @@ Merger's half of the first step:
   run is spent; a train whose tree would change (urgent ones may share
   files), or which git can't predict in the new order, is kept as cut.
 
-Until the later steps are built (the instance running those tops, and
-the train waiting for its verdict instead of each head), the head gate
-`gate` applies as before.
+* **The instance runs the tops.** `forge-pr-check --instance <name>`
+  fetches the branches each tick (`git fetch --prune origin
+  +refs/heads/<train_branch>*:refs/agent-forge-tops/*` in its cron
+  checkout, `NO-TOPS` when it can't) and keeps the tops whose
+  `Instances:` line names it. A free slot takes, in this order: the
+  first train's top, or a red train's search's prefix
+  (`<train_branch>s<k>`), unless its tree has a verdict here; then a
+  default-branch head waiting (`main` `every` or `newest`), which is
+  usually given the verdict of the top whose train just merged, since
+  it has that tree; then a later train's top; then a head whose pull
+  request carries `pull_requests.label`. `paths` no longer runs a head:
+  they say which pull requests' trains the instance checks. A top runs
+  as the build check's predictions do, its red steps once more with
+  `merge.test_ahead.retry_red`, and its verdict is posted on the top
+  as the block's `context` (`STARTED-TOP`). A top whose tree has a
+  verdict here, green or red, is given that verdict and posted without
+  a run (`TOP-MATCHED`): the Merger pushes a train again, as a new
+  commit with the same tree, when the default branch moves under it. A
+  running top whose tree no published top has any more (its train cut
+  again, left by a member, or under a default branch that moved to
+  another tree) is stopped (`STOPPED-TOP`); one cut again to the same
+  tree runs on. The host's `lock` applies to tops as to any run.
+
+Until the last steps are built (the train waiting for the instance's
+verdict on its top instead of each head's), the head gate `gate`
+applies as before, so a project should not set `tier: "train"` yet:
+its heads in scope would no longer be run, and would be held.
 
 **`main_paths`: which default-branch heads an instance runs.** With
 `main` `every` or `newest`, an instance runs every new default-branch
