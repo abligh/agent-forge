@@ -537,6 +537,28 @@ class NegatedClosers(unittest.TestCase):
         self.assertEqual(tool.negated_closers(body, {1271}),
                          [(1271, "Neither fixes #1271, which stays open.")])
 
+    # A real body (2026-11-29), cut to its two sentences about the issue.
+    DENIED_ELSEWHERE = ("Then I'll run `the check` and close #8423.\n\n"
+                 "This closes nothing; #8423 closes once the roll is out.\n")
+
+    def test_a_denial_in_another_sentence_names_the_close(self):
+        self.assertEqual(
+            tool.negated_closers(self.DENIED_ELSEWHERE, {8423}),
+            [(8423, "This closes nothing; #8423 closes once the roll is "
+                    "out.")])
+
+    def test_a_denial_of_another_issue_leaves_the_close_alone(self):
+        self.assertEqual(tool.negated_closers(
+            "Fixes #20. It does not touch #21.", {20}), [])
+
+    def test_a_quoted_mention_in_a_denial_is_not_read(self):
+        self.assertEqual(tool.negated_closers(
+            "Fixes #20. It does not change `#20`'s text.", {20}), [])
+
+    def test_an_entity_is_not_a_mention(self):
+        self.assertEqual(tool.negated_closers(
+            "Fixes #20. No &#20; here.", {20}), [])
+
     def test_nothing_is_a_denial(self):
         self.assertEqual(
             tool.negated_closers("It fixes #1072 and does nothing here.",
@@ -1066,6 +1088,12 @@ class CheckBody(TextFile, unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn(":2:3:", out)
         self.assertIn("#7", out)
+
+    def test_a_denial_in_another_sentence_exits_one(self):
+        rc, out = self.run_on(NegatedClosers.DENIED_ELSEWHERE, "body",
+                              declares=[8423])
+        self.assertEqual(rc, 1)
+        self.assertIn("#8423", out)
 
     def test_an_unreadable_file_exits_two_rather_than_zero(self):
         err = io.StringIO()
