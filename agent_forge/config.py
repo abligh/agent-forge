@@ -146,7 +146,17 @@ MERGE = {"merger": str, "ci_workflow": str, "gate": list,
          "resolve_slot_minutes": (int, float), "resolve_slot_on": str,
          "mode": str, "code_owner_ask": dict, "code_owner_sequence": bool,
          "approval": str, "gate_tier": str,
-         "area_reviewers": (bool, dict)}
+         "area_reviewers": (bool, dict), "train_branch": str}
+# merge.train_branch (designs/0057): the prefix the Merger pushes the
+# tops of trains to, for the instances that check trains, when it isn't
+# DEFAULT_TOPS_BRANCH. A branch name's characters, ending in "/" or "-"
+# so that the train's place reads apart from it.
+DEFAULT_TOPS_BRANCH = "forge-train/"
+TOPS_BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*[/-]$")
+# checks.instances.<name>.tier (designs/0057): what a gated instance
+# checks, and so gates: each pull request's head, or the Merger's
+# trains' tops.
+INSTANCE_TIERS = ("head", "train")
 # merge.gate_tier (designs/0055): which tier's green gates a merge.
 # "head" is the head's own checks.context, as before; "train" takes
 # checks.quick's context on the head and merges only trains.
@@ -214,7 +224,8 @@ CHECKS = {"context": str, "poster": str, "steps": list, "caches": dict,
           "docker_slices": dict, "pull_requests": dict, "warm": dict,
           "approved_first": bool, "scoped_minutes": int,
           "gate": bool, "flake_issue": dict, "order": str, "quick": dict,
-          "main_paths": bool, "reviewed_heads": (bool, dict)}
+          "main_paths": bool, "reviewed_heads": (bool, dict),
+          "tier": str}
 # checks.flake_issue (agent-forge #287): an issue for each step a
 # prediction's retry (merge.test_ahead.retry_red) turned green.
 FLAKE_ISSUE = {"labels": list, "owner": str}
@@ -263,7 +274,10 @@ INSTANCE_CHECKS_ONLY = ("first_authors", "merger_first",
 # the last one run is given that one's verdict instead of a run.
 # `reviewed_heads` (designs/0064): a head is run only once its pull
 # request is approved by a reviewer agent, armed, or asked for early.
-INSTANCE_ONLY = ("pull_requests", "gate", "main_paths", "reviewed_heads")
+# `tier` (designs/0057): "train" checks the Merger's trains' tops, and
+# gates the train, not each head.
+INSTANCE_ONLY = ("pull_requests", "gate", "main_paths", "reviewed_heads",
+                 "tier")
 # An instance's host's own exclusive lock, which agents sharing the
 # machine take with `mkdir` (agent-forge issue 54): {dir, wait_minutes}.
 # Instance-only, and checked here rather than as a `checks` key.
@@ -857,6 +871,13 @@ def check(data):
                     and merge.get("own_head_green") is False:
                 problems.append("merge.approval green needs own_head_green")
         _check_gate_tier(data, problems)
+        if isinstance(merge.get("train_branch"), str) and (
+                not TOPS_BRANCH_RE.match(merge["train_branch"])
+                or ".." in merge["train_branch"]
+                or "//" in merge["train_branch"]):
+            problems.append("merge.train_branch must be a branch name's "
+                            "start ending in / or -, such as %s"
+                            % DEFAULT_TOPS_BRANCH)
         name = merge.get("merger")
         if isinstance(name, str) and name not in data.get("machinery", {}):
             problems.append("merge.merger %r is not in machinery" % name)
@@ -1380,6 +1401,8 @@ def _check_checks(checks, data, problems, where="checks"):
     if "gate" in checks and where == "checks":
         problems.append("checks.gate: only an instance may set it; the "
                         "Merger always requires checks.context")
+    if "tier" in checks:
+        _check_instance_tier(checks, data, problems, where)
     if checks.get("reviewed_heads", False) is not False:
         _check_reviewed_heads(checks["reviewed_heads"], data, problems,
                               where)
@@ -1935,6 +1958,36 @@ def _check_quick(checks, data, problems):
             isinstance(s, dict) and s.get("tier") == "train" for s in steps):
         problems.append("checks.quick: every step's tier is \"train\", so "
                         "a quick run would run nothing")
+
+
+def _check_instance_tier(block, data, problems, where):
+    """checks.instances.<name>.tier (designs/0057): "head", the default,
+    or "train", which checks the Merger's trains' tops and gates the
+    train rather than each head in scope. "train" needs `gate: true`
+    and live trains: without the gate it would gate nothing, and
+    without trains there is no top to check."""
+    tier = block["tier"]
+    if where == "checks":
+        problems.append("checks.tier: only an instance may set it; the "
+                        "build check itself runs heads and trains alike")
+        return
+    if not isinstance(tier, str):
+        return
+    if tier not in INSTANCE_TIERS:
+        problems.append("%s.tier must be one of %s"
+                        % (where, ", ".join(INSTANCE_TIERS)))
+        return
+    if tier != "train":
+        return
+    if block.get("gate") is not True:
+        problems.append("%s.tier \"train\" needs %s.gate true: the "
+                        "instance's verdict on a train's top is what "
+                        "the train waits for" % (where, where))
+    ahead = test_ahead(data)
+    if ahead is None or ahead.get("trains") != "live":
+        problems.append("%s.tier \"train\" needs merge.test_ahead.trains "
+                        "\"live\": the instance checks the trains' tops"
+                        % where)
 
 
 def _check_gate_tier(data, problems):

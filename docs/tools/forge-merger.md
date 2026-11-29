@@ -342,6 +342,13 @@ head`): the check hands it back when it reaches it.
   files, and then fixed (`TRAIN-CUT`, `TRAIN-LEFT`, `TRAIN-RECUT`).
   `"dry-run"` only logs the trains it would cut (`TRAIN-DRY`,
   `trains-dry.json`).
+* **Trains an instance checks** (a gated instance's `tier: "train"`,
+  [designs/0057](../designs/0057-a-second-instance-checks-trains-not-heads.md);
+  being built): each train with a member in that instance's scope has
+  its top pushed to GitHub as `merge.train_branch` + its place
+  (`forge-train/0` for the first), with a lease, and the branch is
+  deleted when the train goes (`TRAIN-TOPS`, `train-tops.json`). A new
+  train's carriages are ordered with those in no such scope first.
 
 The pull requests that fix a red default branch, and whether a red is
 only the default branch's, come from the build check's state. That is
@@ -392,7 +399,8 @@ head back at the approved commit), `UNION`, `STACK`, `NO-TOKEN`,
 
 Live ticks only, as the `merge.merger` App: branch updates, squash
 merges, pushes of its own merge commits (`UNION`, `RESOLVE`,
-`STACK-UPDATE`, with a lease on the head it judged), base changes
+`STACK-UPDATE`, with a lease on the head it judged), the train tops
+an instance with `tier: "train"` checks (`TRAIN-TOPS`), base changes
 (`RETARGET`, `RESYNC`), CI re-runs, comments (hand-backs, holds,
 updates), issue closes, and the stall issue and its label. It never
 approves and never posts the build check's status.
@@ -408,6 +416,7 @@ In the state directory (`--state-dir`, default
 | `merger.jsonl`, `dry-run.jsonl` | One record per tick, live and dry run. |
 | `next.json` | The pull request the last live tick stopped at, and as `blocked` the approved ones held until another merges (`Blocked-by:`, stacked), for the build check's `approved_first` order. |
 | `ahead.json` | The predictions, batches and trains (`test_ahead`). |
+| `train-tops.json` | The train tops pushed for instances that check trains (`tier: "train"`), by branch. |
 | `handed-back.json` | What was handed back, per approval and head. |
 | `held-said.json`, `held-conflicting.json` | Which holds were said. |
 | `waiting.json` | Since when it has waited on which head. |
