@@ -74,7 +74,7 @@ heads that do need it.
   boarding, so a train never takes a member without it.
 * **Trains.** The instance doesn't run train tops. A train's members
   each carry their own green, and the train's run is the build
-  check's. designs/0057 (proposed) would move the gate to the tops.
+  check's. designs/0057 (approved, not yet built) would move the gate to the tops.
 
 ## The rule
 
