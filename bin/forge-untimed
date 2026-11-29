@@ -1,0 +1,270 @@
+#!/usr/bin/env python3
+"""Run untimed work so that a quiet hold can freeze, wait for or stop it.
+
+    forge-untimed -- make gate
+    forge-untimed --on-hold finish --name tests -- make test
+    forge-untimed list
+
+Agents sharing a host run heavy work by hand: builds, gates, reviews. A
+quiet hold (`forge-quiet`) keeps the build check and deploys from
+starting, but not that work. Run through this tool, the command runs in
+its own systemd user scope (designs/0020, agent_forge/untimed.py), and
+`forge-quiet hold` handles the scope before the holder's measurement
+starts, as `--on-hold` says:
+
+* `freeze` (default `quiet.untimed.default_on_hold`, else this): its
+  whole process tree is frozen (cgroup v2, `systemctl --user freeze`)
+  until the hold ends; for builds, which don't mind a pause.
+* `finish`: the hold waits for it to end, for at most
+  `quiet.settle_minutes`; for test runs, which a freeze might fail.
+* `stop`: it is stopped (SIGTERM, then SIGKILL after 10 seconds); for
+  work that is cheap to run again.
+
+A hold only does so when the configuration's `quiet.untimed.enabled` is
+true; this tool's own part is the same either way.
+
+**Before it starts**, the command waits while a hold other than the
+agent's own is live, saying why, so new untimed work never starts in
+someone's slot; `--no-wait` starts it at once. Then it runs as
+
+    systemd-run --user --scope --slice=<quiet.untimed.slice> \\
+        --unit=forge-untimed-<agent>-<label>-<n> ... -- COMMAND...
+
+in place, with the caller's terminal, environment and directory, at
+nice 10 at least, and FORGE_UNTIMED_SCOPE set to the scope's name: a
+project's container wrapper passes `--label forge-untimed=$FORGE_UNTIMED_SCOPE`
+to docker, so a hold pauses, waits for or stops the container too. The
+agent is $FORGE_AGENT; the label is `--name`, else the command's
+program. Without a systemd user manager the command runs directly,
+with a warning, and no hold can touch it.
+
+**list** shows each scope: agent, label, mode, state (waiting, running,
+frozen, ended, lost) and age.
+
+Exit status: the command's own (128 + N for a signal N); 125 when this
+tool fails before the command runs: bad arguments, no FORGE_AGENT.
+"""
+
+import argparse
+import os
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+from agent_forge import config, proc, quiet, untimed  # noqa: E402
+
+PROG = "forge-untimed"
+POLL_S = 30
+NICE = 10
+FAILED = 125
+# What `systemctl --user is-system-running` says of a manager there is.
+MANAGER_UP = ("running", "degraded", "starting", "initializing",
+              "maintenance", "stopping")
+
+
+def say(line):
+    print(line, file=sys.stderr, flush=True)
+
+
+def spawn(argv, env):
+    """Run `argv` in place and return its exit status. An interrupt
+    reaches the command too (it shares the terminal), so this waits for
+    it to end instead of leaving it behind."""
+    child = subprocess.Popen(argv, env=env)
+    while True:
+        try:
+            return child.wait()
+        except KeyboardInterrupt:
+            continue
+
+
+class Refused(Exception):
+    pass
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        raise Refused(message)
+
+
+def load_section(environ):
+    try:
+        project = config.load_reviewed(environ=environ)
+    except config.ConfigError:
+        return {}
+    return project.section("quiet")
+
+
+def has_manager(run, environ):
+    got = run(untimed.systemctl(environ, "is-system-running"), timeout=10)
+    return (got.stdout or "").strip() in MANAGER_UP
+
+
+def niceness():
+    try:
+        return os.getpriority(os.PRIO_PROCESS, 0)
+    except OSError:
+        return 0
+
+
+def wait_for_holds(folder, agent, no_wait, clock, sleep, out):
+    """Wait while a hold other than the agent's own is live."""
+    if not folder or no_wait:
+        return
+    said = None
+    while True:
+        holds = [h for h in quiet.live(folder, clock()) if h[0] != agent]
+        if not holds:
+            if said:
+                out("%s: no hold is live; starting" % PROG)
+            return
+        text = "; ".join(quiet.describe(holds))
+        if text != said:
+            out("%s: waiting for the quiet hold to end: %s" % (PROG, text))
+            said = text
+        sleep(min(POLL_S, max(1, (holds[-1][1] - clock()).total_seconds())))
+
+
+def status_of(code):
+    return 128 - code if code < 0 else code
+
+
+def age(since, now):
+    when = untimed.parse_stamp(since)
+    if when is None:
+        return "?"
+    seconds = max(0, int((now - when).total_seconds()))
+    if seconds < 3600:
+        return "%dm" % (seconds // 60)
+    if seconds < 86400:
+        return "%dh%02dm" % (seconds // 3600, seconds % 3600 // 60)
+    return "%dd" % (seconds // 86400)
+
+
+def show_list(run, environ, folder, slice_, clock, out, is_alive):
+    now = clock()
+    ours, _ = untimed.scopes(run, environ, slice_)
+    live = {s["unit"]: s for s in ours}
+    rows = []
+    for record in untimed.records(folder, now, is_alive):
+        scope = record.get("scope", "?")
+        unit = live.pop(scope, None)
+        state = record.get("state")
+        if unit is not None:
+            state = "frozen" if unit["freezer"] in ("frozen", "freezing") \
+                else "running"
+        elif state == "ended":
+            state = "ended (exit %s)" % record.get("exit", "?")
+        elif not is_alive(record.get("pid")):
+            state = "lost"
+        elif state == "running":
+            state = "ended"
+        elif state == "direct":
+            state = "running (no scope)"
+        rows.append((scope, record.get("agent", "?"),
+                     record.get("label", "?"), record.get("mode", "?"),
+                     state, age(record.get("since"), now)))
+    for unit in live.values():
+        rows.append((unit["unit"], unit["agent"], unit["label"],
+                     unit["mode"], "frozen" if unit["freezer"] == "frozen"
+                     else "running", "?"))
+    if not rows:
+        out("no untimed work")
+        return 0
+    head = ("SCOPE", "AGENT", "LABEL", "MODE", "STATE", "AGE")
+    widths = [max(len(str(r[i])) for r in rows + [head])
+              for i in range(len(head))]
+    for row in [head] + rows:
+        out("  ".join(str(v).ljust(w) for v, w in zip(row, widths)).rstrip())
+    return 0
+
+
+def main(argv=None, environ=None, run=proc.sh, spawn_cmd=spawn,
+         clock=untimed.now_utc, sleep=time.sleep, out=say, emit=print,
+         is_alive=untimed.alive, nice=niceness):
+    environ = dict(os.environ if environ is None else environ)
+    argv = list(sys.argv[1:] if argv is None else argv)
+    section = load_section(environ)
+    keys = untimed.settings(section)
+    folder = environ.get("FORGE_QUIET_DIR") or section.get("dir")
+    folder = os.path.expanduser(folder) if folder else None
+    records = untimed.runtime_dir(environ)
+
+    if argv[:1] == ["list"]:
+        if len(argv) > 1:
+            out("%s: list takes no arguments" % PROG)
+            return 2
+        return show_list(run, environ, records, keys["slice"], clock, emit,
+                         is_alive)
+
+    parser = Parser(prog=PROG, description=__doc__.splitlines()[0])
+    parser.add_argument("--on-hold", choices=untimed.MODES, help=(
+        "what a quiet hold does to this work (default "
+        "quiet.untimed.default_on_hold, else freeze)"))
+    parser.add_argument("--name", help="a label for the scope (default the "
+                        "command's program)")
+    parser.add_argument("--no-wait", action="store_true", help=(
+        "start at once, even while a hold is live"))
+    parser.add_argument("command", nargs=argparse.REMAINDER)
+    try:
+        args = parser.parse_args(argv)
+        command = args.command[1:] if args.command[:1] == ["--"] \
+            else args.command
+        if not command:
+            raise Refused("no command: forge-untimed [options] -- COMMAND...")
+        if command[0].startswith("-"):
+            raise Refused("unknown option %s" % command[0])
+    except Refused as err:
+        out("%s: %s" % (PROG, err))
+        return FAILED
+    agent = environ.get("FORGE_AGENT", "")
+    if not quiet.HOLDER_RE.match(agent):
+        out("%s: set FORGE_AGENT to the agent's name (letters, digits, '.', "
+            "'_' or '-')" % PROG)
+        return FAILED
+    mode = args.on_hold or keys["default_on_hold"]
+    if mode not in untimed.MODES:
+        mode = untimed.DEFAULT_MODE
+    label = args.name or os.path.basename(command[0])
+
+    try:
+        scope = untimed.new_record(records, agent, label, mode, os.getpid(),
+                                   clock())
+    except OSError:
+        records = None
+        scope = "%s%s-%s-%d.scope" % (untimed.PREFIX, untimed.unit_part(agent),
+                                      untimed.unit_part(label), os.getpid())
+
+    def note(**fields):
+        if records:
+            untimed.update_record(records, scope, **fields)
+
+    wait_for_holds(folder, agent, args.no_wait, clock, sleep, out)
+    env = dict(environ, FORGE_UNTIMED_SCOPE=scope)
+    lift = max(0, NICE - nice())
+    inner = (["nice", "-n", str(lift)] if lift else []) + command
+    if has_manager(run, environ):
+        full = untimed.bus_env(environ) + [
+            "systemd-run", "--user", "--scope", "--quiet", "--collect",
+            "--unit=" + scope, "--slice=" + keys["slice"],
+            "--description=" + untimed.description(mode, agent, label),
+            "--property=TimeoutStopSec=%ds" % untimed.STOP_S, "--"] + inner
+        note(state="running", since=untimed.stamp(clock()))
+    else:
+        out("%s: no systemd user manager here, so %s runs outside a scope "
+            "and a quiet hold can't freeze or stop it" % (PROG, label))
+        env.pop("FORGE_UNTIMED_SCOPE")
+        full = inner
+        note(state="direct", since=untimed.stamp(clock()))
+    try:
+        code = status_of(spawn_cmd(full, env))
+    except OSError as err:
+        out("%s: %s: %s" % (PROG, full[0], err))
+        code = 127
+    note(state="ended", exit=code, ended=untimed.stamp(clock()))
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

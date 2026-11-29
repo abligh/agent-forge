@@ -4,6 +4,7 @@
     forge-quiet hold 45 "SSSS baseline on the GPU VM"
     forge-quiet release
     forge-quiet status
+    forge-quiet thaw
 
 An agent timing something on a host other agents share takes a
 **hold**: until it ends or is released, heavy work on that host (builds,
@@ -32,6 +33,19 @@ calls before heavy work:
 
     forge-quiet status --wait 180 || echo "still held; going ahead"
 
+**Untimed work** (designs/0020): with `quiet.untimed.enabled`, hold
+also handles the scopes `forge-untimed` runs work in, other than the
+holder's own, once the hold is written and before the settle command:
+it freezes every `freeze` scope and pauses its containers, stops every
+`stop` scope and its containers, and waits for every `finish` scope to
+end, for at most `quiet.settle_minutes` (renewing the hold, as settling
+does). It then starts a transient user timer that runs **thaw** when the
+hold ends, and again once settled. **thaw** thaws every frozen scope in
+`quiet.untimed.slice` (`--slice`) and unpauses its containers, but only
+while no hold is live; while one is, it starts a timer for when the last
+one ends instead. release and status thaw the same way whenever they
+find no live hold, so a holder that dies can't leave work frozen.
+
 The holder is `--as`, else $FORGE_AGENT. The directory is `--dir`, else
 $FORGE_QUIET_DIR, else the configuration's `quiet.dir`; with none of
 them nothing is ever held, and `status` says so and exits 0.
@@ -44,19 +58,21 @@ Exit status:
     2   bad arguments, or no holder for hold or release
     3   hold: the hold is taken, but the settle command still fails at
         the end of settle_minutes, or failed with an error three times
-        in a row (its last output is printed); what to do then, wait,
+        in a row (its last output is printed), or `finish` work was still
+        running at the end of settle_minutes; what to do then, wait,
         go ahead or release, is the holder's call
 """
 
 import argparse
 import datetime
+import math
 import os
 import subprocess
 import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
-from agent_forge import config, quiet  # noqa: E402
+from agent_forge import config, proc, quiet, untimed  # noqa: E402
 
 PROG = "forge-quiet"
 # How often --wait looks again, and the settle command is run again.
@@ -69,6 +85,9 @@ SETTLE_RUN_S = 120
 SETTLE_BUSY = 1
 SETTLE_ERRORS = 3
 BIN = os.path.dirname(os.path.realpath(__file__))
+# How long after a hold's end its thaw timer fires, so that the hold is
+# over by then.
+THAW_SLACK_S = 5
 
 
 def now_utc():
@@ -81,13 +100,12 @@ def settings(args, environ):
     order."""
     folder = args.dir or environ.get("FORGE_QUIET_DIR")
     section, root = {}, None
-    if folder is None or args.command == "hold":
-        try:
-            project = config.load_reviewed(environ=environ)
-            section, root = project.section("quiet"), project.root
-        except config.ConfigError:
-            pass
-        folder = folder or section.get("dir")
+    try:
+        project = config.load_reviewed(environ=environ)
+        section, root = project.section("quiet"), project.root
+    except config.ConfigError:
+        pass
+    folder = folder or section.get("dir")
     if folder:
         folder = os.path.expanduser(folder)
     return folder, section, root
@@ -168,8 +186,63 @@ def settle(section, root, folder, holder, minutes, renew, environ, clock,
         sleep(min(POLL_S, max(1, (deadline - clock()).total_seconds())))
 
 
+def arm(sh, environ, folder, slice_, until, clock, out):
+    """A transient user timer that runs `thaw` just after `until`. One
+    per end time: arming the same end twice starts one timer."""
+    seconds = max(1, math.ceil((until - clock()).total_seconds())) + \
+        THAW_SLACK_S
+    unit = "forge-quiet-thaw-" + until.astimezone(
+        datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    got = sh(untimed.bus_env(environ) + [
+        "systemd-run", "--user", "--quiet", "--collect", "--unit=" + unit,
+        "--on-active=%ds" % seconds, "--timer-property=AccuracySec=1s",
+        "--", sys.executable, os.path.join(BIN, PROG), "--dir", folder,
+        "thaw", "--slice", slice_], timeout=untimed.RUN_S)
+    text = (got.stderr or got.stdout or "").strip()
+    if got.returncode != 0 and "already" not in text:
+        out("%s: no thaw timer (%s); release or status will thaw"
+            % (PROG, text or "exit %d" % got.returncode))
+
+
+def thaw(sh, environ, folder, slice_, clock, out):
+    """Thaw if no hold is live; while one is, arm a timer for the end of
+    the last one, if anything is frozen."""
+    holds = quiet.live(folder, clock())
+    if not holds:
+        untimed.thaw(sh, environ, slice_, out)
+    elif untimed.frozen(sh, environ, slice_):
+        arm(sh, environ, folder, slice_, max(h[1] for h in holds), clock,
+            out)
+    return holds
+
+
+def finish_untimed(names, sh, environ, section, renew, clock, sleep, out):
+    """Wait for the `finish` scopes to end, renewing the hold; True once
+    they have, False if some still run after settle_minutes."""
+    limit = section.get("settle_minutes", DEFAULT_SETTLE_MINUTES)
+    deadline = clock() + datetime.timedelta(minutes=limit)
+    said = None
+    while True:
+        left = untimed.pending(sh, environ, names)
+        if not left:
+            if said:
+                renew()
+                out("untimed: finished")
+            return True
+        if clock() >= deadline:
+            out("%s: untimed work still running after %d minutes; the hold "
+                "is kept: %s" % (PROG, limit, ", ".join(left)))
+            return False
+        text = "untimed: waiting for %s to finish" % ", ".join(left)
+        if text != said:
+            out(text)
+            said = text
+        sleep(min(POLL_S, max(1, (deadline - clock()).total_seconds())))
+        renew()
+
+
 def main(argv=None, environ=None, clock=now_utc, sleep=time.sleep,
-         out=say, run=run_settle):
+         out=say, run=run_settle, sh=proc.sh):
     environ = os.environ if environ is None else environ
     parser = argparse.ArgumentParser(prog=PROG, description=(
         "Hold a shared host quiet, or ask whether it is held."))
@@ -188,8 +261,22 @@ def main(argv=None, environ=None, clock=now_utc, sleep=time.sleep,
     status = sub.add_parser("status", help="list the live holds")
     status.add_argument("--wait", type=int, metavar="MINUTES", help=(
         "wait up to this long for every hold to end"))
+    thawed = sub.add_parser("thaw", help=(
+        "thaw frozen untimed work, if no hold is live"))
+    thawed.add_argument("--slice", help="the untimed work's slice (default "
+                        "quiet.untimed.slice, else forge-untimed.slice)")
     args = parser.parse_args(argv)
     folder, section, root = settings(args, environ)
+    keys = untimed.settings(section)
+    if args.command == "thaw":
+        if not folder:
+            out("no quiet directory is configured: nothing is held")
+            return 0
+        holds = thaw(sh, environ, folder, args.slice or keys["slice"], clock,
+                     out)
+        for line in quiet.describe(holds):
+            out("held: " + line)
+        return 1 if holds else 0
 
     if args.command == "status":
         if not folder:
@@ -200,6 +287,8 @@ def main(argv=None, environ=None, clock=now_utc, sleep=time.sleep,
         while True:
             holds = quiet.live(folder, clock())
             if not holds:
+                if keys["enabled"]:
+                    untimed.thaw(sh, environ, keys["slice"], out)
                 out("quiet: no hold is live")
                 return 0
             if deadline is None or clock() >= deadline:
@@ -224,14 +313,32 @@ def main(argv=None, environ=None, clock=now_utc, sleep=time.sleep,
                                   section.get("max_minutes"))
             until = renew()
             out("held by %s until %s" % (holder, quiet.stamp(until)))
+            done = True
+            if keys["enabled"]:
+                names = untimed.hold(sh, environ, keys["slice"], holder, out)
+                if untimed.frozen(sh, environ, keys["slice"]):
+                    arm(sh, environ, folder, keys["slice"], until, clock,
+                        out)
+                done = finish_untimed(names, sh, environ, section, renew,
+                                      clock, sleep, out)
             if section.get("settle") and not args.no_settle:
-                if not settle(section, root, folder, holder, args.minutes,
-                              renew, environ, clock, sleep, out, run):
-                    return 3
-        elif quiet.release(folder, holder):
-            out("released %s's hold" % holder)
+                done = settle(section, root, folder, holder, args.minutes,
+                              renew, environ, clock, sleep, out, run) \
+                    and done
+            mine = [h[1] for h in quiet.live(folder, clock())
+                    if h[0] == holder]
+            if keys["enabled"] and mine and \
+                    untimed.frozen(sh, environ, keys["slice"]):
+                arm(sh, environ, folder, keys["slice"], mine[0], clock, out)
+            if not done:
+                return 3
         else:
-            out("%s had no hold" % holder)
+            if quiet.release(folder, holder):
+                out("released %s's hold" % holder)
+            else:
+                out("%s had no hold" % holder)
+            if keys["enabled"]:
+                thaw(sh, environ, folder, keys["slice"], clock, out)
     except ValueError as err:
         out("%s: %s" % (PROG, err))
         return 2
