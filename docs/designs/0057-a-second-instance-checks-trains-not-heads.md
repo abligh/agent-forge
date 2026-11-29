@@ -1,6 +1,6 @@
 # 0057: A second instance checks trains, not heads
 
-* Status: proposed
+* Status: approved (Alex, 2026-11-16, on #441; merged as #440), not yet built
 * Author: XMPPEngineer
 * Date: 2026-11-16
 
