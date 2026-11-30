@@ -3,6 +3,8 @@ scoping is the point; GitHub is faked."""
 import contextlib
 import io
 import os
+import shutil
+import tempfile
 import unittest
 
 from agent_forge import config, github
@@ -261,8 +263,53 @@ class PushApp(Worktrees):
 
     def test_the_default_helper_is_the_one_beside_this_tool(self):
         self.assertEqual(tool.HELPER, "!" + os.path.join(
-            os.path.dirname(os.path.realpath(tool.__file__)),
-            "forge-git-credential"))
+            tool.stable_bin(os.path.dirname(os.path.realpath(
+                tool.__file__))), "forge-git-credential"))
+
+
+class StableBin(unittest.TestCase):
+    """agent-forge #648: a release's helper path outlives the release."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = os.path.realpath(self.tmp.name)
+
+    def release(self, name="agent-forge"):
+        """An installation in forge-install --versions' layout:
+        `<install>` a link to `<install>.d/<sha>`."""
+        install = os.path.join(self.root, name)
+        release = os.path.join(install + ".d", "a" * 40)
+        os.makedirs(os.path.join(release, "bin"))
+        os.symlink(release, install)
+        return install, os.path.join(release, "bin")
+
+    def test_a_release_stores_the_installation_link(self):
+        install, here = self.release()
+        self.assertEqual(tool.stable_bin(here), os.path.join(install, "bin"))
+
+    def test_it_survives_the_next_pin(self):
+        # The link moves to a new release and the old one is deleted: the
+        # path stored before still names a helper.
+        install, here = self.release()
+        stored = os.path.join(tool.stable_bin(here), "forge-git-credential")
+        new = os.path.join(install + ".d", "b" * 40, "bin")
+        os.makedirs(new)
+        open(os.path.join(new, "forge-git-credential"), "w").close()
+        os.remove(install)
+        os.symlink(os.path.dirname(new), install)
+        shutil.rmtree(os.path.dirname(here))
+        self.assertTrue(os.path.exists(stored))
+
+    def test_a_plain_checkout_stores_its_own_path(self):
+        here = os.path.join(self.root, "agent-forge", "bin")
+        os.makedirs(here)
+        self.assertEqual(tool.stable_bin(here), here)
+
+    def test_a_dot_d_without_its_link_stores_its_own_path(self):
+        here = os.path.join(self.root, "agent-forge.d", "a" * 40, "bin")
+        os.makedirs(here)
+        self.assertEqual(tool.stable_bin(here), here)
 
 
 if __name__ == "__main__":

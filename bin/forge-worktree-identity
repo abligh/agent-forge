@@ -32,7 +32,7 @@ key's owner. It writes, at worktree scope only:
 
     remote.origin.pushurl = https://github.com/<repo>.git
     credential.https://github.com.helper = (empty, then)
-                                           !<this copy>/forge-git-credential
+                                           !<install>/bin/forge-git-credential
     credential.https://github.com.useHttpPath = false
 
 `<repo>` is the configuration's repository. In a clone of any other
@@ -48,7 +48,12 @@ empty helper value first clears any helper a broader scope configures
 helper in turn and the first answer wins. The helper is the installed
 agent-forge's, which outlives any worktree, unless `--helper` names
 another: a project that runs agent-forge from a cache whose path moves
-with each release passes a path that doesn't. Running it again changes
+with each release passes a path that doesn't. With `forge-install
+--versions` (designs/0015) this copy is one release,
+`<install>.d/<sha>`, which a later pin retires and deletes, so the
+helper is stored through the installation's link, `<install>/bin`,
+which always names the current release (agent-forge #648); any other
+copy stores its own path. Running it again changes
 nothing; with `--check` it verifies instead of writing. Undo it for one
 worktree with `git config --worktree --unset remote.origin.pushurl`.
 
@@ -71,7 +76,21 @@ from agent_forge import config, github, proc  # noqa: E402
 
 HELPER_KEY = "credential.https://github.com.helper"
 HTTP_PATH_KEY = "credential.https://github.com.useHttpPath"
-HELPER = "!" + os.path.join(HERE, "forge-git-credential")
+
+
+def stable_bin(here):
+    """The `bin` directory to store paths into: with forge-install
+    --versions (designs/0015), where `here` is a release's,
+    `<install>.d/<sha>/bin`, the installation link's `<install>/bin`,
+    which outlives the release (agent-forge #648); else `here`."""
+    release = os.path.dirname(here)
+    parent = os.path.dirname(release)
+    if parent.endswith(".d") and os.path.islink(parent[:-len(".d")]):
+        return os.path.join(parent[:-len(".d")], os.path.basename(here))
+    return here
+
+
+HELPER = "!" + os.path.join(stable_bin(HERE), "forge-git-credential")
 
 
 def git(run, *args):
