@@ -1384,6 +1384,8 @@ IN_FLIGHT = ("UPDATE", "RESOLVE", "UNION", "RESTACK", "STACK-UPDATE",
              "WAIT")
 # merge.hold_conflicting: hold one that conflicts with one ahead of it.
 HOLD_CONFLICTING = False
+# agent-forge #667: `merge.main_conflicts`.
+MAIN_CONFLICTS = False
 HOLD_REASON = "conflicts with #%d, ahead of it in the queue"
 # merge.hold_conflicting's answers by pair of commits, kept from tick to
 # tick (agent-forge #301).
@@ -1747,6 +1749,7 @@ def configure(project):
         train_contexts = {(t[1], t[2]) for t in TRAIN_GATED}
         GATED = tuple(g for g in GATED if (g[0], g[1]) not in train_contexts)
     HOLD_CONFLICTING = merge.get("hold_conflicting", False) is True
+    MAIN_CONFLICTS = merge.get("main_conflicts", False) is True
     YIELD_PLACES = merge.get("yield_after_hand_back", 0)
     YIELD_CAP = merge.get("yield_cap", 3)
     YIELD_IGNORES_CONFLICTS = merge.get("yield_ignores_conflicts",
@@ -10064,6 +10067,19 @@ def resolve_ahead(repo, state_dir, queue, skip, approvals, main_tip, github,
 # designs/0025, amendment of 2026-11-11: stacks are read from commits.
 GRAPH_FILE = "stack-graph.json"
 STACK_NOTICES_FILE = "stack-notices.json"
+# agent-forge #667: open pull requests on the default branch whose head
+# conflicts with its tip, each head told once; and the last tip each
+# head was test-merged with.
+MAIN_CONFLICT_FILE = "main-conflicts.json"
+# How many heads a tick test-merges at most, those checked longest ago
+# first.
+MAIN_CONFLICT_PER_TICK = 40
+MAIN_CONFLICT_NOTE = (
+    "Not-a-review\n\n%s conflicts with `main` at %s, in %s. Its build "
+    "check may still read green, but against an older `main`, so nothing "
+    "else will say so and it can't merge. Please merge `main` into it "
+    "and push: that is the hand-back. Its review and check then go on "
+    "as usual.\n\n%s")
 STALE_RESTACKED_FILE = "stale-restacked.json"
 STALE_PUSH = True
 STALE_REASON = ("stacked on #%d, but it conflicts with #%d's head %s, so "
@@ -10201,6 +10217,84 @@ def apply_graph(prs, graph):
             pr["githubBaseRefName"] = pr.get("baseRefName")
             pr["baseRefName"] = by_number[node["base"]]["headRefName"]
     return differ
+
+
+def main_conflicts(state_dir, repo, prs, candidates, said, github, live,
+                   main_tip, when, out, run=sh):
+    """agent-forge #667: tell the author of each open pull request on
+    the default branch whose head no longer merges with its tip, once
+    per head, when nothing else will. A candidate is left to the usual
+    hand-back, a head already handed back (`said`) is told, and a draft
+    or a pull request on another base (a stack layer, which the Merger
+    carries) is skipped. The build check's green is judged against the
+    tip it ran on, so a head can read green, or its approval wait for a
+    green, long after `main` moved under it: one project found 14 such
+    pull requests in a morning, one 22 hours old, none approved, since
+    the conflict kept the status their approval waited for red.
+    Test-merging is `git merge-tree`: no build and no slot. At most
+    MAIN_CONFLICT_PER_TICK heads a tick, those checked longest ago
+    first; a head is checked again only when it or the tip moves.
+    Returns the decisions, for the record."""
+    path = os.path.join(state_dir, MAIN_CONFLICT_FILE)
+    record = load_json(path, {})
+    if not isinstance(record, dict):
+        record = {}
+    open_now = {str(pr["number"]) for pr in prs}
+    record = {k: v for k, v in record.items()
+              if k in open_now and isinstance(v, dict)}
+    skip = {pr["number"] for pr in candidates}
+    todo = []
+    for pr in prs:
+        n = pr["number"]
+        if n in skip or pr.get("isDraft") or \
+                pr.get("baseRefName") != MAIN:
+            continue
+        if (said.get(str(n)) or {}).get("head") == pr["headRefOid"]:
+            continue
+        before = record.get(str(n)) or {}
+        if before.get("head") == pr["headRefOid"] and \
+                before.get("main") == main_tip:
+            continue
+        todo.append((before.get("checked") or "", n, pr))
+    done = []
+    for _, n, pr in sorted(todo)[:MAIN_CONFLICT_PER_TICK]:
+        head = pr["headRefOid"]
+        before = record.get(str(n)) or {}
+        have_head(repo, pr, run)
+        merged = git(repo, "merge-tree", "--write-tree", "--name-only",
+                     "--no-messages", main_tip, head, run=run)
+        entry = {"head": head, "main": main_tip, "checked": iso(when)}
+        if before.get("head") == head and before.get("told"):
+            entry["told"] = before["told"]
+        if merged.returncode != 1:
+            record[str(n)] = entry
+            continue
+        paths = [line for line in merged.stdout.splitlines()[1:]
+                 if line.strip()] or ["files git didn't name"]
+        if entry.get("told"):
+            record[str(n)] = entry
+            continue
+        decision = {"action": "NOTICE", "kind": "main-conflict", "pr": n,
+                    "head": head, "main": main_tip, "paths": paths}
+        if live:
+            ok, why = github.write(
+                "POST", "repos/%s/issues/%d/comments" % (REPO_SLUG, n),
+                body=MAIN_CONFLICT_NOTE % (
+                    head[:10], main_tip[:10],
+                    ", ".join("`%s`" % p for p in paths[:10]) +
+                    (" and %d more" % (len(paths) - 10)
+                     if len(paths) > 10 else ""), SIGNATURE))
+            decision["result"] = "done" if ok else "refused: " + why
+            if ok:
+                entry["told"] = iso(when)
+        record[str(n)] = entry
+        done.append(decision)
+        out("MAIN-CONFLICT #%d: %s conflicts with %s in %s; %s" % (
+            n, short(head), short(main_tip), ", ".join(paths[:5]),
+            "told its author" if live else "a live tick tells its author"))
+    if live:
+        save_json(path, record)
+    return done
 
 
 def stale_layers(state_dir, repo, prs, graph, said, github, live, held,
@@ -10730,6 +10824,9 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
         run) if reds else []
     clear_green_reruns(said, prs, check_state, out)
     clear_returned_heads(said, prs, out)
+    told_conflicts = main_conflicts(
+        state_dir, repo, prs, candidates, said, github, live, main_tip,
+        when, out, run) if MAIN_CONFLICTS else []
     stale = []
     if graph:
         stale = base_mismatches(state_dir, prs, differ, github, live, when,
@@ -10954,6 +11051,8 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
                            for e in stack["pending"]]
     if expired:
         record["stack_waited"] = tell_waited(github, expired, live)
+    if told_conflicts:
+        record["main_conflicts"] = told_conflicts
     if spoken or os.path.exists(os.path.join(state_dir, HELD_FILE)):
         record["spoken"] = tell_spoken(state_dir, github, prs, spoken, live)
     if HOLD_CONFLICTING or RIGHT_OF_WAY:
