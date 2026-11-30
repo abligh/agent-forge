@@ -1338,6 +1338,10 @@ RUN_QUICK = False
 # The configured step list, whatever a run's tier: what the steps
 # digest is taken over, so the tiers' verdicts compare.
 ALL_STEPS = DEFAULT_STEPS
+# checks.merge_only.steps (designs/0067): the steps a quick run of a
+# merge-only head runs, a clean merge of the default branch onto a
+# green first parent; None: off, such a head runs as any other.
+MERGE_ONLY = None
 COVERED_TEXT = "covered by the full check"
 # The project's quiet directory (`quiet.dir`): while a hold in it is
 # live on this host, a tick starts no run (agent_forge/quiet.py).
@@ -1527,7 +1531,7 @@ def configure(project, instance=None):
     global OWNER_LOGINS
     global ARMED_LABEL, REVIEWED_HEADS, EARLY_LABEL
     global SCOPED, SCOPED_S, TIER, TOPS_BRANCH
-    global QUICK_CONTEXT, QUICK_SLOTS, TIERS, ALL_STEPS
+    global QUICK_CONTEXT, QUICK_SLOTS, TIERS, ALL_STEPS, MERGE_ONLY
     global HELPERS, TOOLCHAIN, HOME_HOST, HELPER, POSTER_LOGIN
     INSTANCE = instance
     HELPER = None
@@ -1565,6 +1569,11 @@ def configure(project, instance=None):
     TIERS = {s["name"]: s.get("tier", "both")
              for s in checks.get("steps", [])} \
         if QUICK_CONTEXT is not None else {}
+    # designs/0067; the configuration refuses it without checks.quick.
+    merge_only = checks.get("merge_only") if instance is None else None
+    MERGE_ONLY = tuple(merge_only.get("steps") or ()) \
+        if isinstance(merge_only, dict) and QUICK_CONTEXT is not None \
+        else None
     ALWAYS = frozenset(s["name"] for s in checks.get("steps", [])
                        if s.get("always"))
     VERSIONS = {s["name"]: list(s["version"])
@@ -1990,6 +1999,13 @@ def tier_note(record):
     """What a verdicts.log line adds to say the run's tier (designs/0055):
     nothing without checks.quick."""
     return "" if QUICK_CONTEXT is None else " tier=" + run_tier(record)
+
+
+def merge_only_note(record):
+    """What a verdicts.log line adds for a merge-only run (designs/0067),
+    before its tier: ` merge-only from <first parent>`."""
+    got = record.get("merge_only")
+    return " merge-only from %s" % got["from"][:10] if got else ""
 
 
 def run_tier(record):
@@ -4899,13 +4915,15 @@ def tested(state, tree, when, ok=None, accept=None, quick=False):
     run's verdict counts only for another `quick` one, which may take
     a full run's too. With checks.helpers.toolchain (designs/0066), a
     verdict from another host counts when its toolchain digest is this
-    host's (`same_host`)."""
+    host's (`same_host`). A merge-only run's (designs/0067) never
+    counts: it ran only what its merge changed, from its first parent."""
     steps = steps_digest()
     best = None
     for sha, r in state["results"].items():
         age = verdict_age(r, when)
         if (tree and r.get("tree") == tree and same_host(r)
                 and r.get("steps") == steps and not r.get("covered")
+                and not r.get("merge_only")
                 and (quick or r.get("tier") != "quick")
                 and (ok is None or r.get("ok") is ok)
                 and (accept is None or accept(r))
@@ -5910,6 +5928,9 @@ def final_status(r):
     # checks.merge_default: what the head was merged with, and whether
     # that tip was red here itself, early, since GitHub cuts the end.
     where = on_host()
+    if r.get("merge_only"):
+        # designs/0067: what it was compared with, early.
+        where += " merge-only from %s" % r["merge_only"]["from"][:10]
     if r.get("base") and not r.get("matched"):
         where += " with %s at %s" % (MAIN, r["base"][:10])
         if not r["ok"] and r.get("base_red"):
@@ -8365,7 +8386,39 @@ def prune_logs(state_dir, when):
             shutil.rmtree(path, ignore_errors=True)
 
 
-def choose(wt, sha, state_dir, run=sh, names=None):
+def merge_only_from(wt, sha, state, run=sh):
+    """designs/0067: (first parent, None) when head `sha` is merge-only,
+    or (None, why not). A merge-only head is a two-parent commit whose
+    second parent is on the default branch (an ancestor of its remote
+    ref), whose tree is exactly `git merge-tree --write-tree` of its
+    parents (no conflict resolved by hand), and whose first parent has
+    a green verdict here, at any tier, taken with the steps' digest of
+    now. The first failing test decides, in that order."""
+    got = run(["git", "-C", wt, "rev-list", "--parents", "-n", "1", sha])
+    commits = (got.stdout or "").split() if got.returncode == 0 else []
+    if len(commits) != 3:
+        return None, "not a merge of two parents"
+    first, second = commits[1], commits[2]
+    if run(["git", "-C", wt, "merge-base", "--is-ancestor", second,
+            "refs/remotes/origin/" + MAIN]).returncode != 0:
+        return None, "its second parent is not on %s" % MAIN
+    got = run(["git", "-C", wt, "merge-tree", "--write-tree", first, second])
+    merged = (got.stdout or "").split("\n", 1)[0].strip() \
+        if got.returncode == 0 else None
+    if merged is None:
+        return None, "its parents conflict"
+    if merged != tree_of(wt, sha, run):
+        return None, "it changes the merge of its parents"
+    record = state["results"].get(first) or {}
+    if record.get("ok") is not True:
+        return None, "its first parent %s has no green verdict here" \
+            % first[:10]
+    if record.get("steps") != steps_digest():
+        return None, "its first parent's verdict is from other steps"
+    return first, None
+
+
+def choose(wt, sha, state_dir, run=sh, names=None, since=None):
     """The steps head `sha` needs, from the newest dependency record
     that answers for its merge base (checks.depends): {"base", "record"
     (the recorded commit), "depends" (the record's path), "ran" ({step:
@@ -8374,14 +8427,20 @@ def choose(wt, sha, state_dir, run=sh, names=None):
 
     wt is the head's worktree, or, with `names` (the steps that apply
     to it), any checkout that has the commit and the default branch's
-    remote ref, such as the cron checkout: nothing here reads files."""
+    remote ref, such as the cron checkout: nothing here reads files.
+
+    With `since` (designs/0067, a merge-only head's first parent), the
+    head is compared with that commit instead of its merge base."""
     if names is None:
         names = [name for name, _, _ in applicable(wt)]
-    ref = "refs/remotes/origin/" + MAIN
-    got = run(["git", "-C", wt, "merge-base", sha, ref])
-    base = (got.stdout or "").strip()
-    if got.returncode != 0 or len(base) != 40:
-        return {"every": "no merge base with %s" % MAIN}
+    if since is not None:
+        base = since
+    else:
+        ref = "refs/remotes/origin/" + MAIN
+        got = run(["git", "-C", wt, "merge-base", sha, ref])
+        base = (got.stdout or "").strip()
+        if got.returncode != 0 or len(base) != 40:
+            return {"every": "no merge base with %s" % MAIN}
     digest = steps_digest()
     records = [(path, r) for path, r in trace.load_records(state_dir)
                if r.get("steps") == digest]
@@ -8436,7 +8495,8 @@ def diff_of(wt, old, new, run=sh):
     return _DIFFS[key]
 
 
-def choose_fresh(wt, sha, state_dir, run=sh, names=None, onto=None):
+def choose_fresh(wt, sha, state_dir, run=sh, names=None, onto=None,
+                 since=None):
     """`choose` with checks.fresh (designs/0010): each step from its own
     record. As `choose` returns, plus "records" ({step: the record's
     path}) and "stale" (the steps that run only because their record
@@ -8456,14 +8516,21 @@ def choose_fresh(wt, sha, state_dir, run=sh, names=None, onto=None):
     step, that answers for it (the base's tree first, then newest). A
     step none answers for is stale: it is chosen from the first that
     has it, and runs, for its own changes or else because it is stale.
-    A step no record has runs."""
+    A step no record has runs.
+
+    With `since` (designs/0067, a merge-only head's first parent), that
+    commit stands for the merge base: the base, and what the head's
+    own changes are measured from."""
     if names is None:
         names = [name for name, _, _ in applicable(wt)]
-    ref = "refs/remotes/origin/" + MAIN
-    got = run(["git", "-C", wt, "merge-base", sha, ref])
-    merged = (got.stdout or "").strip()
-    if got.returncode != 0 or len(merged) != 40:
-        return {"every": "no merge base with %s" % MAIN}
+    if since is not None:
+        merged = since
+    else:
+        ref = "refs/remotes/origin/" + MAIN
+        got = run(["git", "-C", wt, "merge-base", sha, ref])
+        merged = (got.stdout or "").strip()
+        if got.returncode != 0 or len(merged) != 40:
+            return {"every": "no merge base with %s" % MAIN}
     base = onto or merged
     digest = steps_digest()
     records = [(path, r) for path, r in trace.load_records(state_dir)
@@ -9502,7 +9569,13 @@ def run_worker(repo, state_dir, sha, pr, run=sh, out=print, clock=now_utc,
     pull request's head first claims it (`claims.Claimer`), and runs
     only if its claim wins: `CLAIM-LOST` leaves the head waiting,
     marked claimed by the winner, and chains the next tick;
-    `CLAIM-FAILED` leaves it waiting for cron's next tick."""
+    `CLAIM-FAILED` leaves it waiting for cron's next tick.
+
+    With checks.merge_only (designs/0067), a quick run of a merge-only
+    head (`merge_only_from`) runs only the steps it names, compared
+    with the head's first parent rather than its merge base."""
+    global STEPS
+    saved_steps = STEPS
     if warm:
         main, post, report = True, None, None
     os.makedirs(state_dir, exist_ok=True)
@@ -9617,11 +9690,30 @@ def run_worker(repo, state_dir, sha, pr, run=sh, out=print, clock=now_utc,
         if checked != sha:
             out("  merged with %s at %s as %s"
                 % (MAIN, merge["base"][:10], checked[:10]))
+        # designs/0067: a clean merge of the default branch onto a green
+        # head runs only checks.merge_only's steps, from its first parent.
+        merge_from = None
+        if MERGE_ONLY is not None and quick and not (ahead or main or warm):
+            with state_lock(state_dir):
+                known = load(state_dir)
+            if RERUN_LABEL and forced(known, sha):
+                why = "labels.rerun asks for a whole run"
+            else:
+                merge_from, why = merge_only_from(wt, sha, known, run)
+            if merge_from is not None:
+                STEPS = [s for s in STEPS if s[0] in MERGE_ONLY]
+                out("  merge-only: a clean merge onto %s, green here; "
+                    "running %s" % (merge_from[:10], ", ".join(
+                        s[0] for s in STEPS) or "no step"))
+            else:
+                out("  not merge-only: %s" % why)
         fresh = FRESH_WAIT is not None and DEPENDS and not main
         if fresh:
-            selection = choose_fresh(wt, checked, state_dir, run)
+            selection = choose_fresh(wt, checked, state_dir, run,
+                                     since=merge_from)
         else:
-            selection = choose(wt, checked, state_dir, run) \
+            selection = choose(wt, checked, state_dir, run,
+                               since=merge_from) \
                 if DEPENDS and not main else None
         if selection is not None:
             out("  every step: %s" % selection["every"]
@@ -9655,7 +9747,8 @@ def run_worker(repo, state_dir, sha, pr, run=sh, out=print, clock=now_utc,
                     known = load(state_dir)
                 labels = labels_within(wt, sha, known, run) if ahead else \
                     (known.get("scope_labels") or {}).get(sha, [])
-                scoped = scope_of(wt, sha, run, labels, names=scoped_names)
+                scoped = scope_of(wt, sha, run, labels, since=merge_from,
+                                  names=scoped_names)
             out("  scoped: %s" % ("; ".join(
                 "%s in (%s)" % (n, scoped[n]) if n in scoped else
                 "%s out of scope" % n for n in scoped_names) or "none apply"))
@@ -9742,6 +9835,12 @@ def run_worker(repo, state_dir, sha, pr, run=sh, out=print, clock=now_utc,
                 pending.join()
                 return first_post(*args, **kwargs)
         env = step_env(state_dir, slot=slot)
+        if merge_from is not None:
+            # A project's runner narrows from CHECK_BASE (designs/0065's
+            # units): here the first parent, which every chosen step
+            # gets, with or without checks.depends.
+            env = dict(env, CHECK_BASE=merge_from,
+                       CHECK_MERGE_ONLY=merge_from)
         steps, wrap, tracer, files = None, None, None, {}
         composed = None
         if stale_only is not None:
@@ -10103,6 +10202,14 @@ def run_worker(repo, state_dir, sha, pr, run=sh, out=print, clock=now_utc,
                 record["top"] = True
             if QUICK_CONTEXT is not None:
                 record["tier"] = "quick" if quick else "full"
+            # What a later merge-only head's first parent is judged by
+            # (designs/0067): the steps this verdict was taken with.
+            record.setdefault("steps", steps_digest())
+            if merge_from is not None:
+                # Still a quick verdict to every reader of `tier`: it
+                # stands for no train, and no full run takes it.
+                record["merge_only"] = {"from": merge_from,
+                                        "steps": [s[0] for s in STEPS]}
             if main:
                 record["main"] = True
                 if ok:
@@ -10168,7 +10275,8 @@ def run_worker(repo, state_dir, sha, pr, run=sh, out=print, clock=now_utc,
                    (started - parse(queued)).total_seconds(),
                    record["seconds"], " merger_weight"
                    if record.get("merger_weight") else "",
-                   tier_note(record), place_note(seen, queued, started)),
+                   merge_only_note(record) + tier_note(record),
+                   place_note(seen, queued, started)),
                 finished, out)
             if report is not None and not ok and not ahead:
                 report(sha, ok, [(r["name"], r.get("tail", ""))
@@ -10286,6 +10394,7 @@ def run_worker(repo, state_dir, sha, pr, run=sh, out=print, clock=now_utc,
                 # this could not.
                 out("CHAIN-FAILED: %s: %s" % (type(err).__name__, err))
         signal.signal(signal.SIGTERM, previous)
+        STEPS = saved_steps
 
 
 def main(argv=None, run=sh, spawn=spawn_worker, out=print, environ=None):
