@@ -352,6 +352,8 @@ head`): the check hands it back when it reaches it.
   [designs/0047](../designs/0047-fixed-trains-of-pull-requests-that-touch-different-files.md)):
   each batch is cut once from pull requests that touch different
   files, and then fixed (`TRAIN-CUT`, `TRAIN-LEFT`, `TRAIN-RECUT`).
+  A first train whose top is red when a member leaves it is searched
+  at once, rather than cut again with the red one in it (`TRAIN-RED`).
   `"dry-run"` only logs the trains it would cut (`TRAIN-DRY`,
   `trains-dry.json`).
 * **Trains an instance checks** (a gated instance's `tier: "train"`,

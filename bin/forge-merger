@@ -693,6 +693,9 @@ the members below it are kept with that top (ahead.json's `left_top`;
 tree held each of theirs as the new train does, and a prediction's run
 is never stopped, so once it is green they merge as one train
 (`TRAIN-UNDER-LEFT #a..#b`) without waiting for the new top's run. A
+first train whose top is red when a member leaves it is searched at
+once, its members left being the suspects, rather than cut again with
+the red one in it (`TRAIN-RED #a..#b`, agent-forge #683). A
 pull request that fixes a red default branch and is in no train cuts
 every train after the first again (one labelled urgent heads the next
 train cut, behind those already cut, 2026-11-13), and the default
@@ -7897,6 +7900,50 @@ def trains_before(last):
     return last["kept_trains"]
 
 
+def red_train_left(last, verdict, queued, open_heads):
+    """agent-forge #683: (train, gone) when the first train `last`
+    (ahead.json) cut has a red top and a member has left it since, else
+    None. `queued` and `open_heads` map numbers to heads: the queue's,
+    and every open pull request's (a layer held as stacked is open but
+    not queued). `train` is the train's entries, `gone` the numbers of
+    those no longer queued at the head it boarded with.
+
+    A member leaving cuts the trains again, so the red top's tree is
+    predicted no more and its verdict judges nothing: the rest of the
+    train, the red one among them, boarded a new train, which was red
+    too, and its search started only then (one project, 2026-11-30: a
+    train with a broken member went red at 16:19Z, a member left in the
+    same tick, the next train held the rest and went red at 16:48Z, and
+    the search began at 16:49Z). The members left are the suspects
+    instead, from this tick; those the search clears go back to the
+    queue as after any search."""
+    trains = last_trains(last)
+    if not trains:
+        return None
+    train = [e for carriage in trains[0] for e in carriage]
+    if not train or verdict(train[-1].get("tree")) is not False:
+        return None
+    gone = set()
+    for e in train:
+        if queued.get(e["pr"]) == e.get("head"):
+            continue
+        if e.get("on", -1) != -1 and open_heads.get(e["pr"]) == e.get("head"):
+            continue
+        gone.add(e["pr"])
+    if not gone or len(gone) == len(train):
+        return None
+    return train, gone
+
+
+def left_red_kept(last):
+    """The trains `last` cut, as `kept_trains` keeps them for a red
+    train's search (`trains_before`), when the search starts from a
+    red train a member has left (`red_train_left`)."""
+    return {key: last[key] for key in ("trains", "base", "entries", "batch",
+                                       "later", "urgent_cut")
+            if key in last}
+
+
 def dry_trains(state_dir, cut, main_tip, repo, record, out, when,
                note=None):
     """merge.test_ahead.trains "dry-run" (designs/0047): cut the trains
@@ -12053,6 +12100,33 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
             ahead_queue = acting + rest if acting else []
             last = load_json(os.path.join(state_dir, AHEAD_FILE), {})
             owed = None
+            left_kept = None
+            if not saved and TRAINS == "live" and AHEAD_BATCH > 1:
+                left_red = red_train_left(
+                    last, lambda tree: None if tree_base_red(
+                        check_state, tree, main_tip) else tree_verdict(
+                            check_state, tree),
+                    {pr["number"]: pr["headRefOid"] for pr in ahead_queue},
+                    {pr["number"]: pr["headRefOid"] for pr in prs})
+                if left_red is not None:
+                    # agent-forge #683: its members stay out of new
+                    # trains; the search starts now, not after a second
+                    # red train holding the same red member.
+                    train, gone = left_red
+                    saved = {"suspects": [
+                        {"pr": e["pr"], "head": e["head"]} for e in train
+                        if e["pr"] not in gone],
+                        "tree": train[-1]["tree"], "at": record["at"],
+                        "merged": [], "left": sorted(gone)}
+                    if BYPASS_SEARCH:
+                        saved.update(base=train_base, main=main_tip)
+                    left_kept = left_red_kept(last)
+                    out("TRAIN-RED #%d..#%d: its top was red when %s left "
+                        "it; its %d members left are the suspects, and "
+                        "none boards a new train" % (
+                            train[0]["pr"], train[-1]["pr"],
+                            ", ".join("#%d" % n for n in sorted(gone)),
+                            len(saved["suspects"])))
             if saved:
                 ahead_queue = with_suspects(ahead_queue, saved, [
                     pr for pr in prs if str(pr["number"]) not in reds])
@@ -12242,6 +12316,10 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
                 # A red train's search goes on: its trains are kept for
                 # when it ends.
                 said_ahead["kept_trains"] = last["kept_trains"]
+            if sizes is None and left_kept is not None and searching:
+                # A search started from a red train a member left
+                # (agent-forge #683) keeps the trains as a red top's does.
+                said_ahead["kept_trains"] = left_kept
             if sizes is not None:
                 said_ahead["trains"] = True
                 under = left_top(last, entries, sizes,
