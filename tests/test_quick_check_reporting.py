@@ -82,7 +82,10 @@ class Stats(unittest.TestCase):
         text = stats.report("widget", SINCE, UNTIL, check, queue, None, {})
         self.assertIn("  quick runs: 2, 1 red; 0.1 slot-hours; waited for "
                       "a slot:", text)
-        self.assertIn("  full runs: 3, 1 red; 0.6 slot-hours;", text)
+        # Without quick slots the quick tier has no busy share to show;
+        # the full tier's is over its own 2 slots (agent-forge #691).
+        self.assertIn("  full runs: 3, 1 red; 0.6 slot-hours (15% of its "
+                      "slots);", text)
         self.assertIn("  red train tops per merge: 0.25 (1 red)", text)
 
 
