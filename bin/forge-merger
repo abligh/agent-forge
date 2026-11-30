@@ -1241,6 +1241,11 @@ UNSTABLE_WINDOW = datetime.timedelta(hours=1)
 # pull request a layer pushed out of the batch is `owed` in ahead.json,
 # and no layer may push an owed one out again.
 AHEAD_STACKS = False
+# merge.test_ahead.blocked_by (designs/0035, first amendment, section
+# 2): a pull request held only by a `Blocked-by:` naming queued pull
+# requests is predicted straight after the last of them, as a stack's
+# layer is after its base, and stays held until they have merged.
+AHEAD_BLOCKED_BY = False
 # merge.test_ahead.trains (designs/0047): None (off), "dry-run" or
 # "live". Live, the batches are trains: each is cut once, of carriages
 # (a stack, or one pull request) that touch different files
@@ -1622,6 +1627,7 @@ def configure(project):
     global STACKS, STACK_MAX_RUN, STACK_WAIT, RESOLVE, HOLD_LABELS, BLOCKED_BY
     global UNION, RESOLVE_SLOTS, RESOLVE_SLOT_MINUTES, RESOLVE_SLOT_ON
     global SAID_AUTHOR, SAID_APPROVALS, UPDATE_ONCE, CI_NEVER_STARTED
+    global AHEAD_BLOCKED_BY
     global QUEUED_STALL_AFTER, READ_AS, AHEAD_STACKS, AHEAD_BATCHES, \
         SEARCH_CUTS, WINDOW, WAIT_RUNS
     global AGE_FIRST, PREDICT_RESTACKED, ONCE_PER_HEAD, ROW_WHILE_ELIGIBLE
@@ -1771,6 +1777,8 @@ def configure(project):
     STACK_WAIT = datetime.timedelta(hours=wait) if wait else None
     AHEAD_STACKS = (STACKS and AHEAD_BATCH > 1
                     and (ahead or {}).get("stacks") is True)
+    AHEAD_BLOCKED_BY = (AHEAD_BATCH > 1
+                        and (ahead or {}).get("blocked_by") is True)
     PREDICT_RESTACKED = (STACKS and TEST_AHEAD
                          and stacks.get("predict_restacked") is True)
     UNION = union.globs(merge)
@@ -5074,7 +5082,9 @@ def ready_layer(repo, layer, below, open_numbers, numbers, when, said,
                 run=sh, regenerated=None, rules=None, green=None,
                 gated=None):
     """`ready_layers`' test of one `layer` on `below`: its approval when
-    it is ready, else None. `numbers` are the layers under it."""
+    it is ready, else None. `numbers` are the layers under it, or the
+    pull requests it is blocked by (`below` None: merge.test_ahead's
+    `blocked_by`), which don't hold it here."""
     approval, _ = eligible(layer, open_numbers - numbers, when,
                            any_base=True)
     oid = ((approval or {}).get("commit") or {}).get("oid")
@@ -5084,7 +5094,7 @@ def ready_layer(repo, layer, below, open_numbers, numbers, when, said,
     if git(repo, "cat-file", "-e", oid + "^{commit}",
            run=run).returncode != 0 or not covers_head(
             repo, oid, layer["headRefOid"], "refs/remotes/origin/" + MAIN,
-            run, (below["headRefOid"],), regenerated)[0]:
+            run, (below["headRefOid"],) if below else (), regenerated)[0]:
         return None
     if rules and code_owner_wait(repo, layer, rules,
                                  "refs/remotes/origin/" + MAIN, run,
@@ -5100,7 +5110,69 @@ def ready_layer(repo, layer, below, open_numbers, numbers, when, said,
     return approval
 
 
-def with_layers(queue, layers_of, last, size):
+def blocked_waiting(prs, held, open_numbers, when):
+    """merge.test_ahead.blocked_by (designs/0035, first amendment,
+    section 2): {number: (pull request, the numbers it names)} for each
+    pull request on the default branch held only by its `Blocked-by:`,
+    where every open number it names is an open pull request (an issue
+    keeps it held), and which is otherwise eligible."""
+    numbers = {pr["number"] for pr in prs}
+    found = {}
+    for pr in prs:
+        why = held.get(str(pr["number"])) or ""
+        if not why.startswith("Blocked-by: #") \
+                or pr.get("baseRefName") != MAIN:
+            continue
+        named = blockers_of(pr) & set(open_numbers)
+        if not named or not named <= numbers:
+            continue
+        if eligible(pr, set(open_numbers) - named, when)[0] is None:
+            continue
+        found[pr["number"]] = (pr, named)
+    return found
+
+
+def blocked_followers(queue, layers_of, ready):
+    """`layers_of` (`ready_layers`, or nothing) with the pull requests
+    that queue behind their blockers (merge.test_ahead.blocked_by) added:
+    a function giving, for each pull request of `queue`, what goes
+    straight after it, as [(pull request, approval)]. `ready` maps each
+    such pull request's number to (pull request, approval, the numbers
+    it names). One goes after the last of its blockers, in the order of
+    `queue` with each one's layers after it: in the group of the
+    pull request whose layers or followers hold that blocker, after the
+    group's layers. One whose blockers aren't all in `queue`, among
+    their layers or among those already placed, isn't predicted and
+    stays held."""
+    groups, placed = {}, set()
+    pending = dict(ready)
+    for pr in queue:
+        if pr["number"] in placed:
+            continue
+        group = [(pr, None)] + list(layers_of(pr) if layers_of else ())
+        here = {p["number"] for p, _ in group}
+        added = True
+        while added:
+            added = False
+            for number in sorted(pending):
+                follower, approval, named = pending[number]
+                if number in here or number in placed:
+                    del pending[number]
+                    added = True
+                    break
+                if named & here and named <= here | placed:
+                    group.append((follower, approval))
+                    here.add(number)
+                    del pending[number]
+                    added = True
+                    break
+        placed |= here
+        groups[pr["number"]] = group[1:]
+    return lambda pr: groups.get(pr["number"]) if pr["number"] in groups \
+        else list(layers_of(pr) if layers_of else ())
+
+
+def with_layers(queue, layers_of, last, size, defer=frozenset()):
     """(queue, owed): `queue` with each pull request's ready layers
     (`layers_of(pr)`, from `ready_layers`) straight after it
     (designs/0035), and the numbers owed a place. `last` is the last
@@ -5108,7 +5180,10 @@ def with_layers(queue, layers_of, last, size):
     already being run, which its prediction would change, unless it was
     predicted there already; and it may not push a pull request that is
     owed out of the first `size`. A pull request a layer pushes out of
-    the first `size` is owed until a batch includes it."""
+    the first `size` is owed until a batch includes it. One in `defer`
+    (merge.test_ahead.blocked_by) that can't join a batch already being
+    run goes first in the next batch instead, with those in `defer`
+    after it."""
     last = last if isinstance(last, dict) else {}
     entries = [e for e in last.get("entries") or () if isinstance(e, dict)]
     before = {e.get("pr"): e.get("head") for e in entries}
@@ -5117,16 +5192,24 @@ def with_layers(queue, layers_of, last, size):
     numbers = [pr["number"] for pr in queue]
     plain = numbers[:size]
     owed = [n for n in last.get("owed") or () if n in numbers]
-    out, placed = [], set()
+    out, placed, deferred = [], set(), []
     for pr in queue:
         if pr["number"] in placed:
             continue
         out.append(pr)
         placed.add(pr["number"])
-        for layer, _ in layers_of(pr):
-            if layer["number"] in placed or (
-                    pr["number"] in running
-                    and before.get(layer["number"]) != layer["headRefOid"]):
+        following = list(layers_of(pr))
+        for k, (layer, _) in enumerate(following):
+            if layer["number"] in placed:
+                break
+            if pr["number"] in running \
+                    and before.get(layer["number"]) != layer["headRefOid"]:
+                if layer["number"] in defer:
+                    later = [f for f, _ in following[k:]
+                             if f["number"] in defer
+                             and f["number"] not in placed]
+                    deferred += later
+                    placed.update(f["number"] for f in later)
                 break
             batch = ([p["number"] for p in out] + [layer["number"]]
                      + [n for n in numbers if n not in placed])[:size]
@@ -5134,6 +5217,10 @@ def with_layers(queue, layers_of, last, size):
                 break
             out.append(layer)
             placed.add(layer["number"])
+    if deferred:
+        at = max([k for k, p in enumerate(out) if p["number"] in running],
+                 default=-1) + 1
+        out[at:at] = deferred
     batch = {p["number"] for p in out[:size]}
     return out, [n for n in numbers
                  if n not in batch and (n in owed or n in plain)]
@@ -10886,6 +10973,13 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
                     and str(pr["number"]) in held
                     and eligible(pr, open_numbers - layers_below(pr, prs),
                                  when, any_base=True)[0] is not None]
+    if AHEAD_BLOCKED_BY:
+        # designs/0035, first amendment: one queued behind its blockers
+        # is held as blocked until they merge; its batch holds while it
+        # still would be eligible but for them.
+        batch_layers += [pr for pr, _ in
+                         blocked_waiting(prs, held, open_numbers,
+                                         when).values()]
     # merge.test_ahead.train_merge: a green train goes in as one. Every
     # ready member merges this tick, not one a tick.
     trained, train_failed, last_ahead = None, False, None
@@ -11607,6 +11701,28 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
                 (lambda layer: instance_wait(repo, layer, main_tip, github,
                                              gated_files, run))
                 if GATED else None, conflicted)) if AHEAD_STACKS else None
+            blocked_ready = {}
+            if AHEAD_BLOCKED_BY:
+                # designs/0035, first amendment, section 2: each held
+                # only by queued pull requests, ready as a layer is.
+                for number, (pr, named) in sorted(blocked_waiting(
+                        prs, held, open_numbers, when).items()):
+                    if str(number) in reds:
+                        continue
+                    approval = ready_layer(
+                        repo, pr, None, open_numbers, named, when, said,
+                        run, regenerated, rules,
+                        (lambda layer, approval: own_green_wait(
+                            layer, approval, github, greens, repo, main_tip,
+                            run)) if OWN_HEAD_GREEN else None,
+                        (lambda layer: instance_wait(
+                            repo, layer, main_tip, github, gated_files, run))
+                        if GATED else None)
+                    if approval is not None:
+                        blocked_ready[number] = (pr, approval, named)
+            followers = (lambda queue: blocked_followers(
+                queue, layers_of, blocked_ready)) if blocked_ready \
+                else (lambda queue: layers_of)
             # merge.test_ahead.own_green_to_board false: those held only
             # for their own green board too, behind the candidates; the
             # train's top tests them (amendment of 2026-11-12, ninth).
@@ -11633,7 +11749,8 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
                     out("TRAIN-WAIT #%d: %s; it boards once an approval "
                         "covers its head" % (number, why))
             cut = lambda before: cut_trains(
-                repo, train_base, train_carriages(boarding, layers_of),
+                repo, train_base, train_carriages(boarding,
+                                                  followers(boarding)),
                 before, {pr["number"]: pr["headRefOid"] for pr in prs},
                 open_numbers, red={pr["number"] for pr in boarding
                                    if red_head(pr)},
@@ -11680,9 +11797,10 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
                     # the suspects, in the next batch.
                     owed = [n for n in (last or {}).get("owed") or ()
                             if n in {pr["number"] for pr in ahead_queue}]
-                elif AHEAD_STACKS and ahead_queue:
+                elif (AHEAD_STACKS or blocked_ready) and ahead_queue:
                     ahead_queue, owed = with_layers(
-                        ahead_queue, layers_of, last, AHEAD_BATCH)
+                        ahead_queue, followers(ahead_queue), last,
+                        AHEAD_BATCH, frozenset(blocked_ready))
                 # A red train's search stays on the trains' base while
                 # labels.keep_trains keeps it (agent-forge #444): its
                 # predictions, and the runs on them, go on.
