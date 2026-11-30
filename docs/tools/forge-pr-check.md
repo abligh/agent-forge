@@ -393,6 +393,26 @@ least every `renew_minutes` (`RECORD-PENDING` when refused). A write's
 commit date is GitHub's time: a clock more than 60 s from it is
 `CLOCK-SKEW`, and the helper claims nothing until it agrees.
 
+**The home host reads the helpers' records** each tick, from each
+`hosts` entry's ref (a host taken out is ignored). A record goes into
+its `results` only when the poster's App's newest final status on the
+head, in the record's context, agrees with it (`success` for green),
+and its `tree` is the head's here (merged with the record's `base`,
+with `merge_default`), the head fetched if it must be; it is logged
+`RECORD #<pr> <sha> from <host>` and the head leaves the queue.
+Otherwise it is `RECORD-REFUSED`, with why, and not asked about again.
+A helper's running heads are marked `claimed` here until their lease
+lapses, from the ref's commit date, and kept as `helper_running` in
+`state.json`, which the Merger counts as running. Such a verdict is
+reused for another head's tree only under `toolchain`'s rule above.
+
+**Getting started with a helper:** give the poster's App *Contents:
+write*, put the App's key on the helper, add the host to
+`checks.helpers.hosts` (with `toolchain`, if its verdicts should be
+reused here), and add the same cron line as the home host's on it,
+with its own cron checkout. To take it out, set `drain`, wait for its
+runs to post, then remove its block and its cron line.
+
 ## State and logs
 
 In the state directory (`--state-dir`):

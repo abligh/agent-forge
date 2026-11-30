@@ -410,6 +410,20 @@ nothing new (`DRAINING`). A records write whose commit date is more
 than CLOCK_SKEW_S from this host's clock is `CLOCK-SKEW`, and nothing
 is claimed until a later write agrees.
 
+**The home host reads the helpers' records** (designs/0066, step 4;
+`merge_helpers`) at the start of each posting tick, from each ref of a
+host `hosts` still names, when it has moved. A record is taken into
+`results` (posted, since the helper posted it) only when POSTER's
+newest final status on the head in its context agrees with it, and
+its `tree` is the head's in this object store (with `base`, the merge
+`merge_default` makes), the head fetched if missing: `RECORD #<pr>
+<sha> from <host>`, and the head leaves the queue. Otherwise
+`RECORD-REFUSED`, remembered per ref so it isn't asked again. A
+helper's running heads are marked `claimed` until the ref's commit
+date plus a lease, and kept as `helper_running`, which the Merger's
+`load_check_state` adds to `running`; a red hand-back takes a helper's
+failed steps from its record's `tails`.
+
 When a head of the Merger's own pull request is held for its batch's
 top (below), that top goes first instead, before every other waiting
 head: its run is the one the next merge waits on.
@@ -1404,6 +1418,8 @@ HELPERS = None
 # this host's role: None at home, else the helper's name.
 HOME_HOST = ""
 HELPER = None
+# POSTER's App's login, whose statuses count.
+POSTER_LOGIN = ""
 # A helper skips a published queue older than this many leases.
 QUEUE_STALE_LEASES = 2
 # How far a helper's clock may be from GitHub's before it claims nothing.
@@ -1497,7 +1513,7 @@ def configure(project, instance=None):
     global ARMED_LABEL, REVIEWED_HEADS, EARLY_LABEL
     global SCOPED, SCOPED_S, TIER, TOPS_BRANCH
     global QUICK_CONTEXT, QUICK_SLOTS, TIERS, ALL_STEPS
-    global HELPERS, TOOLCHAIN, HOME_HOST, HELPER
+    global HELPERS, TOOLCHAIN, HOME_HOST, HELPER, POSTER_LOGIN
     INSTANCE = instance
     HELPER = None
     if instance is None:
@@ -1517,6 +1533,10 @@ def configure(project, instance=None):
     _TOOLCHAIN_DIGESTS.clear()
     POSTER = checks.get("poster",
                         project.section("merge").get("merger", "Merger"))
+    try:
+        POSTER_LOGIN = project.bot_login(POSTER)
+    except (AttributeError, KeyError):
+        POSTER_LOGIN = ""
     STEPS = [(s["name"], list(s["run"]), s.get("only_if"))
              for s in checks["steps"]] if "steps" in checks else DEFAULT_STEPS
     ALL_STEPS = STEPS
@@ -4226,6 +4246,16 @@ class Refs:
         return check_refs.write(tok, REPO_SLUG, claim_host(), name, data,
                                 self.call)
 
+    def statuses(self, sha):
+        """The newest page of sha's statuses, or None."""
+        tok = self.token()
+        if not tok:
+            return None
+        status, got = github.rest(
+            tok, "GET", "/repos/%s/commits/%s/statuses?per_page=%d"
+            % (REPO_SLUG, sha, claiming.PAGE), None, self.call)
+        return got if status == 200 and isinstance(got, list) else None
+
     def read(self, host, name, known=None):
         """(commit, data, written) of `host`'s ref, (known, None, None)
         when it hasn't moved from `known`, or None when it can't be
@@ -4243,6 +4273,158 @@ class Refs:
         if data is None:
             return None
         return commit, data, written
+
+
+def final_on(statuses, context):
+    """The newest final status (success, failure or error) in `context`
+    among `statuses` (a commit's, newest first) that POSTER's App
+    posted, or None."""
+    login = POSTER_LOGIN.lower()
+    for got in statuses or ():
+        if isinstance(got, dict) and got.get("context") == context \
+                and got.get("state") in claiming.FINAL_STATES \
+                and ((got.get("creator") or {}).get("login") or "").lower() \
+                == login:
+            return got
+    return None
+
+
+def expected_tree(checkout, sha, record, run=sh):
+    """The tree a helper's `record` of head sha must name (designs/0066):
+    the head's own, or with checks.merge_default its merge with the
+    record's `base`, as `merge_default` makes it. The head (and base)
+    are fetched when the object store hasn't them. None when git can't
+    say."""
+    def have(commit):
+        return run(["git", "-C", checkout, "cat-file", "-e",
+                    commit + "^{commit}"]).returncode == 0
+    if not have(sha):
+        run(["git", "-C", checkout, "fetch", "-q", "origin",
+             "refs/pull/%d/head" % record.get("pr", 0)])
+    base = record.get("base")
+    if base and not have(base):
+        run(["git", "-C", checkout, "fetch", "-q", "origin", base])
+    if not base or record.get("merged") in (None, sha) or run(
+            ["git", "-C", checkout, "merge-base", "--is-ancestor", base,
+             sha]).returncode == 0:
+        return tree_of(checkout, sha, run)
+    got = run(["git", "-C", checkout, "merge-tree", "--write-tree",
+               "--name-only", "--no-messages", base, sha])
+    lines = [line for line in (got.stdout or "").splitlines() if line]
+    return lines[0] if got.returncode == 0 and lines else None
+
+
+def merge_helpers(state_dir, refs, checkout, when, run=sh, out=print,
+                  busy=()):
+    """designs/0066: read each helper's records (`refs/forge/check/<h>`,
+    for each h in checks.helpers.hosts; a host taken out is ignored)
+    into this host's `results`, and its running heads into `claimed`
+    marks and `helper_running` (which the Merger reads). A record is
+    taken only when the poster's App's final status on its head, in its
+    context, agrees with it, and its `tree` is the head's here
+    (`expected_tree`); otherwise `RECORD-REFUSED`, and it isn't asked
+    about again. A taken record is logged `RECORD #<pr> <sha> from <h>`
+    and its head leaves the queue."""
+    hosts = sorted(((HELPERS or {}).get("hosts") or {}))
+    with state_lock(state_dir):
+        known = dict(load(state_dir).get("helper_refs") or {})
+    taken, refused, running_ = {}, {}, []
+    for host in hosts:
+        last = known.get(host) or {}
+        got = refs.read(host, RECORDS_FILE, last.get("commit"))
+        if got is None:
+            continue
+        commit, data, written = got
+        if data is None:
+            # Unmoved: its running heads stand as last read.
+            running_ += [dict(r, host=host) for r in last.get("running", ())]
+            continue
+        if not isinstance(data, dict):
+            continue
+        until = iso((written or when) + lease_every())
+        heads = [{"pr": r.get("pr"), "sha": r.get("sha"),
+                  "started": r.get("started"), "until": until}
+                 for r in data.get("running") or ()
+                 if isinstance(r, dict) and isinstance(r.get("sha"), str)]
+        running_ += [dict(r, host=host) for r in heads]
+        with state_lock(state_dir):
+            results = load(state_dir)["results"]
+        old_refused = set(last.get("refused") or ())
+        mine = set()
+        for sha, record in sorted((data.get("records") or {}).items()):
+            if not isinstance(record, dict) or sha in results \
+                    or sha in old_refused or sha in taken:
+                continue
+            why = judge_record(sha, record, host, refs, checkout, run)
+            if why:
+                mine.add(sha)
+                log(state_dir, "RECORD-REFUSED #%s %s from %s: %s"
+                    % (record.get("pr"), sha[:10], host, why), when, out)
+            else:
+                taken[sha] = dict(record, posted=True)
+        refused[host] = {"commit": commit, "running": heads,
+                         "refused": sorted(
+                             (old_refused | mine)
+                             & set(data.get("records") or {}))}
+    with state_lock(state_dir):
+        state = load(state_dir)
+        for sha, record in taken.items():
+            state["results"].setdefault(sha, record)
+            state["waiting"].pop(sha, None)
+        refs_known = {h: v for h, v in known.items() if h in hosts}
+        refs_known.update(refused)
+        state["helper_refs"] = refs_known
+        live = []
+        for r in running_:
+            try:
+                if parse(r["until"]) <= when:
+                    continue
+            except (KeyError, TypeError, ValueError):
+                continue
+            live.append(r)
+            entry = state["waiting"].get(r["sha"])
+            if entry is not None and r["sha"] not in busy:
+                entry["claimed"] = {"host": r["host"], "until": r["until"]}
+                entry.pop("started", None)
+        state["helper_running"] = [
+            {k: r.get(k) for k in ("pr", "sha", "started", "host", "until")}
+            for r in live]
+        save(state_dir, state)
+    for sha, record in sorted(taken.items()):
+        log(state_dir, "RECORD #%s %s from %s: %s" % (
+            record.get("pr"), sha[:10], record.get("host"),
+            "green" if record.get("ok") else "red"), when, out)
+    return len(taken)
+
+
+def judge_record(sha, record, host, refs, checkout, run=sh):
+    """Why a helper's record of head sha can't be taken, or "" when it
+    can (`merge_helpers`)."""
+    if record.get("host") != host:
+        return "it says it is from %r" % record.get("host")
+    if not isinstance(record.get("ok"), bool):
+        return "it has no verdict"
+    context = QUICK_CONTEXT if record.get("tier") == "quick" \
+        and QUICK_CONTEXT else STATUS_CONTEXT
+    statuses = refs.statuses(sha)
+    if statuses is None:
+        return "its statuses can't be read"
+    final = final_on(statuses, context)
+    if final is None:
+        return "no final status from %s in %s" % (POSTER, context)
+    if (final.get("state") == "success") is not record["ok"]:
+        return "its status is %s" % final.get("state")
+    if record.get("conflicts") is not None:
+        return ""
+    if not record.get("tree"):
+        return "it names no tree"
+    tree = expected_tree(checkout, sha, record, run)
+    if tree is None:
+        return "its head can't be read here"
+    if tree != record["tree"]:
+        return "its tree is %s, not the head's %s" % (
+            record["tree"][:10], tree[:10])
+    return ""
 
 
 def make_refs(project, call=None, timer=time.monotonic):
@@ -6017,7 +6199,7 @@ def worker_scope(slot, sha, environ=None, which=shutil.which,
 
 def tick(state_dir, token, run=sh, spawn=spawn_worker, out=print, when=None,
          post=None, slots=None, checkout=None, merger_dir=None,
-         stop=stop_worker, suspects_dir=None, claims=None):
+         stop=stop_worker, suspects_dir=None, claims=None, refs=None):
     """Queue the open heads and start the next one in a free slot. With
     `merger_dir` (only with MERGER_FIRST), the Merger's pull request goes
     first; with TEST_AHEAD too, its predictions come next (see the
@@ -6063,6 +6245,9 @@ def tick(state_dir, token, run=sh, spawn=spawn_worker, out=print, when=None,
     # labels.rerun: who put the label on each head it would act on, read
     # outside the lock. Only a posting tick writes to GitHub.
     labelled = rerun_labelled(heads) if post is not None else []
+    if refs is not None and checkout and (HELPERS or {}).get("hosts"):
+        # designs/0066: the helpers' verdicts and running heads.
+        merge_helpers(state_dir, refs, checkout, when, run, out, busy)
     seen = load(state_dir)
     # designs/0066: heads another host's live claim holds are as good
     # as running here.
@@ -10120,7 +10305,8 @@ def main(argv=None, run=sh, spawn=spawn_worker, out=print, environ=None):
     done = tick(state_dir, token, run, spawn, out, post=post,
                 slots=slots_from_env(environ), checkout=repo,
                 merger_dir=merger_dir, suspects_dir=suspects_dir,
-                claims=claims)
+                claims=claims, refs=make_refs(project)
+                if HELPERS is not None and args.post else None)
     if STEP_ALERT is not None and args.post:
         alert_steps(state_dir, repo, make_writer(project, out), out, run)
     if args.post and HELPERS is not None and (HELPERS.get("hosts") or {}):

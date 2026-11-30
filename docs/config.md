@@ -1701,9 +1701,12 @@ it takes heads from that queue, posts their verdicts, and writes its
 records to its own ref (see
 [forge-pr-check](tools/forge-pr-check.md#helper-hosts)). The poster's
 App then needs *Contents: write* for those refs, on every host, and a
-helper needs the App's key. The home host reads the helpers' records
-only from the next step on, so leave `hosts` empty until that lands.
-Without `checks.helpers`, nothing changes. Refused in an instance's
+helper needs the App's key. Each tick, the home host reads every
+helper's records into its own state, once it has checked each against
+the head's status and tree, so the Merger, stall detection and red
+hand-backs see them as its own. Taking a host out of `hosts` makes the
+home host ignore its claims and records from then on. Without
+`checks.helpers`, nothing changes. Refused in an instance's
 block.
 
 ```json
