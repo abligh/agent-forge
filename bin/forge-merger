@@ -334,7 +334,10 @@ request would only be refused every tick.
 
 **A `Defer-until:` holds it too**: the newest such line anywhere on the
 pull request, `Not-a-review` comments included. A time in the future,
-or a value that is not a time, holds it.
+or a value that is not a time, holds it. An approved pull request held
+by one that is not a time is told so once per head and value, with
+`Blocked-by: #N` as the way to wait for another (agent-forge #622;
+`held-undated.json` in the state directory remembers what was said).
 
 **The gate, on a head that contains `main`'s tip:**
 
@@ -1393,6 +1396,9 @@ PAIRS_FILE = "conflict-pairs.json"
 HOLD_FILE = "held-conflicting.json"
 # Which holds for a remark after the approval were said, per pull request.
 HELD_FILE = "held-said.json"
+# agent-forge #622: approved pull requests held by a `Defer-until:` that
+# isn't a time, each head and value said once.
+UNDATED_FILE = "held-undated.json"
 # merge.yield_after_hand_back: places a lately handed-back pull request
 # yields per hand-back (0: off), counting at most YIELD_CAP of them
 # within YIELD_WINDOW.
@@ -2062,6 +2068,9 @@ def parse_defer(value):
         return when if when.tzinfo else when.replace(
             tzinfo=datetime.timezone.utc)
     return None
+
+
+UNDATED_RE = re.compile(r"Defer-until: (.*) is not a time$", re.S)
 
 
 def deferral_of(pr, now):
@@ -6068,6 +6077,47 @@ def tell_spoken(state_dir, github, prs, spoken, live):
                     "POST", "repos/%s/issues/%d/comments" % (REPO_SLUG,
                                                            number),
                     body=spoken_text(approval, remark))
+                entry["result"] = "done" if ok else "refused: " + why
+                if ok:
+                    said[str(number)] = key
+        told.append(entry)
+    if live:
+        save_json(path, said)
+    return told
+
+
+def undated_text(value):
+    """What the Merger says on an approved pull request held because its
+    newest `Defer-until:` line, `value`, isn't a time (agent-forge #622)."""
+    return ("Not-a-review\n\nHolding this: its newest `Defer-until: %s` "
+            "is not a time, so the Merger holds it until that line goes. "
+            "To wait for another pull request, use `Blocked-by: #N`, which "
+            "lifts when #N closes. To hold it yourself, keep the line. A "
+            "time such as `Defer-until: 2026-01-01T12:00:00Z` lifts by "
+            "itself.\n\n%s" % (value, SIGNATURE))
+
+
+def tell_undated(state_dir, github, prs, undated, live):
+    """[{pr, head, value, result}] for each approved pull request held by
+    a `Defer-until:` that isn't a time (`undated` maps its number to the
+    value). When `live`, each head and value is said once, UNDATED_FILE
+    remembering it; pull requests no longer open are forgotten."""
+    path = os.path.join(state_dir, UNDATED_FILE)
+    heads = {pr["number"]: pr["headRefOid"] for pr in prs}
+    said = {k: v for k, v in load_json(path, {}).items()
+            if k.isdigit() and int(k) in heads}
+    told = []
+    for number, value in sorted(undated.items()):
+        key = {"head": heads[number], "value": value}
+        entry = dict(key, pr=number)
+        if live:
+            if said.get(str(number)) == key:
+                entry["result"] = "already said"
+            else:
+                ok, why = github.write(
+                    "POST", "repos/%s/issues/%d/comments" % (REPO_SLUG,
+                                                           number),
+                    body=undated_text(value))
                 entry["result"] = "done" if ok else "refused: " + why
                 if ok:
                     said[str(number)] = key
@@ -10661,6 +10711,7 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
         MAIN_RED_FIXES = MAIN_RED_FIXES | red_fixes_of(
             prs, instance_red_issues(github))
     candidates, approvals, held, spoken = [], {}, {}, []
+    undated = {}
     when = now()
     heads = {pr["headRefName"]: pr["number"] for pr in prs
              if pr.get("headRefName")}
@@ -10671,6 +10722,9 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
             approvals[pr["number"]] = approval
         elif approval_of(pr) is not None:
             held[str(pr["number"])] = why
+            m = UNDATED_RE.match(why or "")
+            if m and not pr.get("isDraft"):
+                undated[pr["number"]] = m.group(1)
             said_after = said_since(pr, approval_of(pr))
             if said_after and not pr.get("isDraft"):
                 spoken.append((pr, approval_of(pr), said_after[0]))
@@ -11055,6 +11109,9 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
         record["main_conflicts"] = told_conflicts
     if spoken or os.path.exists(os.path.join(state_dir, HELD_FILE)):
         record["spoken"] = tell_spoken(state_dir, github, prs, spoken, live)
+    if undated or os.path.exists(os.path.join(state_dir, UNDATED_FILE)):
+        record["undated"] = tell_undated(state_dir, github, prs, undated,
+                                         live)
     if HOLD_CONFLICTING or RIGHT_OF_WAY:
         record["holds"] = tell_holds(state_dir, github, prs,
                                      {**held_by, **row_held}, live,
