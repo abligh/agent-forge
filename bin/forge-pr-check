@@ -710,6 +710,15 @@ itself, at most `quiet.max_minutes` after it was taken. $FORGE_QUIET_DIR,
 which `forge-quiet` reads too, names another directory on a host where
 `quiet.dir` can't exist, such as a Mac's.
 
+**With `quiet.untimed.enabled`, a tick also thaws untimed work** when no
+hold is live (designs/0020's safety net): work a hold froze through
+`forge-untimed` would otherwise stay frozen if the holder died and its
+thaw timer never ran. Each queueing tick (not a worker) thaws every
+frozen scope in `quiet.untimed.slice` and unpauses their containers,
+as `forge-quiet thaw` does, and logs `untimed: thawed ...` for each.
+With nothing frozen it says nothing; without systemd or docker it does
+nothing.
+
 **Each step's whole output is kept, a time on every line**, in
 `logs/<head>/<step>.log.gz` in the state directory, written as the
 step runs: each line is `<seconds since the step started> <1 or 2,
@@ -864,7 +873,7 @@ import urllib.parse
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
 from agent_forge import (config, github, locks, nightly, quiet,  # noqa: E402
-                         trace)
+                         trace, untimed)
 from agent_forge.checkout import store as git_store  # noqa: E402
 
 BIN = os.path.dirname(os.path.realpath(__file__))
@@ -1342,6 +1351,24 @@ def quiet_dir(project, environ):
     folder = environ.get("FORGE_QUIET_DIR") \
         or project.section("quiet").get("dir")
     return os.path.expanduser(folder) if folder else None
+
+
+def thaw_untimed(quiet_section, environ, when, run=None, out=print):
+    """designs/0020: thaw untimed work when no quiet hold is live on
+    this host, with quiet.untimed.enabled; the number thawed. The
+    holder's thaw timer and `forge-quiet release` thaw too; this is the
+    safety net for a holder that died. A host without systemctl or
+    docker thaws nothing."""
+    run = run or sh
+    keys = untimed.settings(quiet_section)
+    if not (QUIET_DIR and keys["enabled"]) or quiet.live(QUIET_DIR, when):
+        return 0
+    try:
+        return untimed.thaw(run, environ, keys["slice"], out)
+    except OSError:
+        # No such program here (pr-check's `sh` doesn't turn that into
+        # an exit status, as agent_forge.proc's does).
+        return 0
 
 
 def configure(project, instance=None):
@@ -9385,6 +9412,7 @@ def main(argv=None, run=sh, spawn=spawn_worker, out=print, environ=None):
     if QUICK_CONTEXT is not None and RERUN_LABEL:
         suspects_dir = args.merger_dir or locks.state_dir(
             project.name, "merger", environ)
+    thaw_untimed(project.section("quiet"), environ, now_utc(), run, out)
     done = tick(state_dir, token, run, spawn, out, post=post,
                 slots=slots_from_env(environ), checkout=repo,
                 merger_dir=merger_dir, suspects_dir=suspects_dir)

@@ -136,7 +136,8 @@ holder may have taken one meanwhile.
   the renewed end. A timer that finds a hold still live (the hold was
   taken again, or someone else's is) starts another for when the last
   live hold ends, while anything is frozen.
-* As a safety net: `status` thaws whenever it finds no live hold.
+* As a safety net: `status` thaws whenever it finds no live hold, and
+  so does each [forge-pr-check](forge-pr-check.md) tick on the host.
 
 Thawing thaws every frozen scope in the slice and unpauses each paused
 container labelled with one of them, or with a scope that is gone. A
