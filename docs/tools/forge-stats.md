@@ -66,8 +66,11 @@ lane's slot is not counted) and whether there is a `nightly` section
   and the default branch; verdicts posted without a run (`MATCHED`);
   reds by step; runs red at once for a conflict;
 * the predictions: how many were used, by a later head matched to one
-  (`MATCHED`) or by a batch whose top's green covered its merges
-  (`COVERED`), and the slot-hours of those never used;
+  (`MATCHED`), by a batch whose top's green covered its merges
+  (`COVERED`), or by a train the Merger merged on its top's green (a
+  green line with a merge in the Merger's `batches.jsonl`, whose top
+  tree the check's `state.json` maps to the prediction's run), and the
+  slot-hours of those never used;
 * with `merge.test_ahead.retry_red`, the red predictions whose red
   steps ran once more (`RETRIED`) and how many of those were green the
   second time; with `stop_spent`, the predictions stopped once the
@@ -87,8 +90,10 @@ lane's slot is not counted) and whether there is a `nightly` section
   selected everything counts as 100%; a run with no such line, such as
   a train's, isn't counted;
 * with `checks.quick`, the two tiers apart (`tiers`): runs, reds, slot
-  time, waits and the spread of run times (`ran`) of the quick runs and
-  of the full ones, from the `tier=` each verdict line ends with
+  time, waits, the spread of run times (`ran`) and the busy share
+  (`busy_share`: the tier's run time over its own slots times the
+  window) of the quick runs and of the full ones, from the `tier=` each
+  verdict line carries
   ([designs/0055](../designs/0055-a-quick-check-on-heads-the-full-check-on-trains.md)),
   and each quick run's CPU seconds over its steps (`quick_cpu`, from
   `state.json`'s `step_cpu`). With `stats.part_line`, each step's parts

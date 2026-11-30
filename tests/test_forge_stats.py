@@ -96,6 +96,57 @@ class Check(unittest.TestCase):
         self.assertEqual(got, {"run": 2, "used": 1, "seconds": 320,
                                "unused_seconds": 120})
 
+    def test_a_train_merged_on_its_top_s_green_used_it(self):
+        # agent-forge #691: a train merges on its top's green with no
+        # COVERED line; batches.jsonl names the top tree, and the
+        # check's state.json maps that tree to the prediction's run.
+        lines = VERDICTS + [
+            "2026-10-12T01:20:00Z VERDICT AHEAD #9 5555555555: green "
+            "waited=0s ran=200s tier=full"]
+        batches = [
+            json.dumps({"members": [7, 9], "top": "tree9", "green": True,
+                        "merged": 2}),
+            json.dumps({"members": [3], "top": "tree3", "green": False,
+                        "merged": 0}),
+            "not json"]
+        results = {
+            "5555555555aaaa": {"ahead": True, "ok": True, "tree": "tree9",
+                               "pr": 9},
+            "cccccccccc0000": {"ahead": True, "ok": False, "tree": "tree3",
+                               "pr": 3},
+            "7777777777bbbb": {"ok": True, "tree": "tree9", "pr": 9,
+                               "tier": "quick"}}
+        used = tool.train_used(batches, results)
+        self.assertEqual(used, {("9", "5555555555")})
+        got = tool.check_stats(lines, SINCE, UNTIL, 2, used=used)
+        self.assertEqual(got["predictions"], {
+            "run": 2, "used": 1, "seconds": 320, "unused_seconds": 120})
+        self.assertEqual(tool.check_stats(lines, SINCE, UNTIL, 2)
+                         ["predictions"]["used"], 0)
+
+    def test_a_tier_note_need_not_end_the_line(self):
+        # agent-forge #691: a `place=` note may follow `tier=`; the run
+        # still counts in its tier.
+        lines = [
+            "2026-10-12T00:10:00Z VERDICT #2 bbbbbbbbbb: green waited=60s "
+            "ran=1800s tier=quick place=66995s",
+            "2026-10-12T00:20:00Z VERDICT #4 4444444444: red(vet) "
+            "waited=30s ran=1800s tier=quick",
+            "2026-10-12T00:40:00Z VERDICT AHEAD #5 5555555555: green "
+            "waited=10s ran=3600s merger_weight tier=full"]
+        got = tool.check_stats(lines, SINCE, UNTIL, 2, 1)["tiers"]
+        self.assertEqual((got["quick"]["runs"], got["quick"]["seconds"]),
+                         (2, 3600))
+        # Each tier over its own slots: quick 3,600 s over 1 slot for 2 h,
+        # full 3,600 s over 2 slots.
+        self.assertEqual(got["quick"]["busy_share"], 0.5)
+        self.assertEqual(got["full"]["busy_share"], 0.25)
+        text = "\n".join(tool.tiers_text(got))
+        self.assertIn("quick runs: 2, 1 red; 1.0 slot-hours (50% of its "
+                      "slots)", text)
+        self.assertIn("full runs: 1, 0 red; 1.0 slot-hours (25% of its "
+                      "slots)", text)
+
     def test_retried_and_spent_predictions(self):
         # agent-forge #281: retry_red's and stop_spent's lines.
         lines = VERDICTS + [
@@ -736,6 +787,27 @@ class Main(unittest.TestCase):
         self.assertEqual(self.main("--no-github"), 0)
         self.assertIn("default branch's runs, CPU: median 200 s",
                       self.out[0])
+
+    def test_a_train_s_prediction_counts_as_used(self):
+        # agent-forge #691, end to end: batches.jsonl and state.json.
+        self.write()
+        root = os.path.join(self.dir.name, "widget")
+        with open(os.path.join(root, "pr-check", "verdicts.log"), "a") as f:
+            f.write("2026-10-12T01:20:00Z VERDICT AHEAD #9 5555555555: "
+                    "green waited=0s ran=200s\n")
+        with open(os.path.join(root, "merger", "batches.jsonl"), "w") as f:
+            f.write(json.dumps({"members": [7, 9], "top": "tree9",
+                                "green": True, "merged": 2}) + "\n")
+        with open(os.path.join(root, "pr-check", "state.json"), "w") as f:
+            json.dump({"results": {"5555555555aaaa": {
+                "ahead": True, "ok": True, "tree": "tree9", "pr": 9}}}, f)
+        self.assertEqual(self.main("--no-github", "--json"), 0)
+        got = json.loads(self.out[0])["check"]["predictions"]
+        self.assertEqual((got["run"], got["used"]), (2, 1))
+        self.out.clear()
+        self.assertEqual(self.main("--no-github"), 0)
+        self.assertIn("predictions: 2 run, 1 used (by a later head, a batch "
+                      "or a train)", self.out[0])
 
     def test_json(self):
         self.write()

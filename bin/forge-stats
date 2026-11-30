@@ -14,9 +14,11 @@ defaults to the last `--hours` (24) up to now.
   the default branch;
 - verdicts posted without a run (MATCHED);
 - the Merger's predictions: how many were used, by a later head
-  matched to one (so posted without running) or by a batch whose top's
-  green covered its merges (COVERED), and the run time of those that
-  were not;
+  matched to one (so posted without running), by a batch whose top's
+  green covered its merges (COVERED), or by a train the Merger merged
+  on its top's green (a green line in the Merger's `batches.jsonl` with
+  a merge, whose top tree the check's `state.json` maps to the
+  prediction's run), and the run time of those that were not;
 - red predictions whose red steps ran once more (RETRIED, with
   `merge.test_ahead.retry_red`), and how many were green the second
   time; and predictions stopped once the Merger no longer predicted
@@ -47,8 +49,11 @@ defaults to the last `--hours` (24) up to now.
 - with `checks.quick` (designs/0055), the two tiers apart (`tiers`):
   for the quick runs on heads and the full runs (trains and the default
   branch), the runs, their slot time, the reds and the waits for a
-  slot, from the `tier=` each verdict line ends with, and the spread
-  of their run times (`ran`). Shown only when some line has one; and
+  slot, from the `tier=` each verdict line carries, and the spread
+  of their run times (`ran`), and each tier's busy share: its run time
+  over its own slots (`checks.slots` for the full tier,
+  `checks.quick.slots` for the quick one) times the window. Shown only
+  when some line has one; and
   each quick run's CPU time over its steps (`quick_cpu`), from the
   same `step_cpu` as `cpu_all`, and, with `stats.part_line`, each
   step's parts as its log says them (`steps_parts`, agent-forge #548);
@@ -133,8 +138,9 @@ COVERED_RE = re.compile(r"batch #\d+\.\.#(\d+) tested green as "
 RETRIED_RE = re.compile(r"^(\S+) RETRIED AHEAD \S+ ([0-9a-f]{10}): .*: "
                         r"(green|red again)")
 SPENT_RE = re.compile(r"^(\S+) STOPPED-SPENT ")
-# designs/0055: with checks.quick, a verdict line ends with its run's tier.
-TIER_RE = re.compile(r" tier=(quick|full)\s*$")
+# designs/0055: with checks.quick, a verdict line carries its run's tier
+# (other notes, such as `place=`, may follow it).
+TIER_RE = re.compile(r" tier=(quick|full)(?=\s|$)")
 TIER_NAMES = ("quick", "full")
 DEFAULT_SLOTS = 2
 # forge-pr-check's default for checks.quick.slots.
@@ -195,17 +201,19 @@ def read_lines(path):
         return []
 
 
-def check_stats(lines, since, until, slots, quick_slots=0):
+def check_stats(lines, since, until, slots, quick_slots=0, used=()):
     """The build check's figures from verdicts.log's lines. `slots` is
     checks.slots, `quick_slots` checks.quick.slots (0 without the quick
-    tier): both are the capacity the busy share is over."""
+    tier): both are the capacity the busy share is over. `used` holds
+    more predictions, as (pull request, sha[:10]), that were used
+    (`train_used`)."""
     runs = collections.Counter()
     red = collections.Counter()
     waited, ran, pr_total = [], [], []
     matched = 0
     busy = 0
     predictions = {}
-    used = set()
+    used = set(used)
     retried, retried_green, spent = 0, 0, 0
     tiers = {}
     for line in lines:
@@ -280,8 +288,45 @@ def check_stats(lines, since, until, slots, quick_slots=0):
             "busy_seconds": busy,
             "busy_share": round(busy / capacity, 3) if capacity else None,
             "tiers": {name: dict(got, waited=summary(got["waited"]),
-                                 ran=summary(got["ran"]))
+                                 ran=summary(got["ran"]),
+                                 busy_share=tier_busy(
+                                     got["seconds"],
+                                     quick_slots if name == "quick"
+                                     else slots, since, until))
                       for name, got in sorted(tiers.items())} or None}
+
+
+def tier_busy(seconds, tier_slots, since, until):
+    """A tier's run time over its own slots times the window; None
+    without slots or a window."""
+    capacity = tier_slots * (until - since).total_seconds()
+    return round(seconds / capacity, 3) if capacity > 0 else None
+
+
+def train_used(batch_lines, results):
+    """The predictions a train or batch merged on, as (pull request,
+    sha[:10]): for each line of the Merger's batches.jsonl whose top
+    was green and which merged something, the build check's runs of
+    that top tree that were predictions (`ahead`) and green. A train
+    merges on its top's green without a COVERED line, so verdicts.log
+    alone can't tell those runs were used."""
+    tops = set()
+    for line in batch_lines:
+        try:
+            got = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(got, dict) and got.get("green") is True \
+                and isinstance(got.get("merged"), int) \
+                and got["merged"] > 0 and isinstance(got.get("top"), str):
+            tops.add(got["top"])
+    used = set()
+    for sha, run in (results or {}).items():
+        if isinstance(run, dict) and run.get("ahead") \
+                and run.get("ok") is True and run.get("tree") in tops \
+                and run.get("pr") is not None:
+            used.add((str(run["pr"]), sha[:10]))
+    return used
 
 
 def red_train_tops_per_merge(check, queue):
@@ -300,10 +345,13 @@ def tiers_text(tiers):
         got = (tiers or {}).get(name)
         if not got:
             continue
-        lines.append("  %s runs: %d, %d red; %.1f slot-hours; waited for a "
-                     "slot: %s" % (name, got["runs"], got["red"],
-                                   got["seconds"] / 3600,
-                                   spread(got["waited"])))
+        busy = got.get("busy_share")
+        lines.append("  %s runs: %d, %d red; %.1f slot-hours%s; waited for "
+                     "a slot: %s" % (name, got["runs"], got["red"],
+                                     got["seconds"] / 3600,
+                                     "" if busy is None else
+                                     " (%.0f%% of its slots)" % (100 * busy),
+                                     spread(got["waited"])))
     return lines
 
 
@@ -982,8 +1030,9 @@ def report(name, since, until, check, queue, approval, authors,
                  + spread(check["pull_request_seen_to_verdict"]))
     pred = check["predictions"]
     if pred["run"]:
-        lines.append("  predictions: %d run, %d used by a later head; "
-                     "%.1f slot-hours, %.1f of them on ones never used"
+        lines.append("  predictions: %d run, %d used (by a later head, a "
+                     "batch or a train); %.1f slot-hours, %.1f of them on "
+                     "ones never used"
                      % (pred["run"], pred["used"], pred["seconds"] / 3600,
                         pred["unused_seconds"] / 3600))
     again = check.get("retried") or {}
@@ -1147,8 +1196,10 @@ def main(argv=None, out=print, environ=None, now=None,
     if not verdicts and not records and not want_actions:
         out("NO-RECORDS: nothing in %s or %s" % (pr_dir, merger_dir))
         return 2
-    check = check_stats(verdicts, since, until, slots, quick_slots)
     results = read_results(pr_dir)
+    check = check_stats(verdicts, since, until, slots, quick_slots,
+                        train_used(read_lines(os.path.join(
+                            merger_dir, "batches.jsonl")), results))
     check["main_cpu"] = main_cpu_stats(results, since, until)
     check["cpu_all"] = all_cpu_stats(results, since, until)
     check["quick_cpu"] = quick_cpu_stats(
