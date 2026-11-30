@@ -228,7 +228,8 @@ CHECKS = {"context": str, "poster": str, "steps": list, "caches": dict,
           "approved_first": bool, "scoped_minutes": int,
           "gate": bool, "flake_issue": dict, "order": str, "quick": dict,
           "main_paths": bool, "reviewed_heads": (bool, dict),
-          "tier": str, "train_wait_minutes": int, "helpers": dict}
+          "tier": str, "train_wait_minutes": int, "helpers": dict,
+          "merge_only": dict}
 # checks.helpers (designs/0066): helper hosts that run heads from the
 # home host's queue. `hosts` maps a hostname to its own resources.
 HELPERS = {"lease_minutes": int, "renew_minutes": int, "toolchain": list,
@@ -276,7 +277,8 @@ INSTANCE_BLOCK_ONLY = ("depends", "tracer", "depends_minutes", "fast_lane",
                        "reuse", "fresh", "main", "main_red_issue")
 INSTANCE_CHECKS_ONLY = ("first_authors", "merger_first",
                         "merger_cpu_weight", "main_cpu_weight",
-                        "docker_slices", "flake_issue", "quick")
+                        "docker_slices", "flake_issue", "quick",
+                        "merge_only")
 # And from the block alone, never `checks`: a context the Merger requires
 # can't leave heads unrun (designs/0034). `gate`: the Merger also waits
 # for the instance's context on the pull requests it applies to.
@@ -311,6 +313,9 @@ FAST_LANE = {"max_seconds": int}
 # head, its own context and slots; checks.steps[].tier says which runs
 # run each step.
 QUICK = {"context": str, "slots": int}
+# checks.merge_only (designs/0067): the steps a clean merge of the
+# default branch onto a green head runs.
+MERGE_ONLY = {"steps": list}
 STEP_TIERS = ("head", "train", "both")
 # checks.warm: an idle slot builds the default branch's head again when
 # its caches were built at a head older by changes to these paths.
@@ -1382,6 +1387,8 @@ def _check_checks(checks, data, problems, where="checks"):
         _check_fast_lane(checks, problems, where)
     if isinstance(checks.get("quick"), dict) and where == "checks":
         _check_quick(checks, data, problems)
+    if isinstance(checks.get("merge_only"), dict) and where == "checks":
+        _check_merge_only(checks, problems)
     if isinstance(checks.get("helpers"), dict) and where == "checks":
         _check_helpers(checks["helpers"], data, problems)
     if isinstance(checks.get("warm"), dict):
@@ -2113,6 +2120,41 @@ def _check_quick(checks, data, problems):
             isinstance(s, dict) and s.get("tier") == "train" for s in steps):
         problems.append("checks.quick: every step's tier is \"train\", so "
                         "a quick run would run nothing")
+
+
+def _check_merge_only(checks, problems):
+    """checks.merge_only (designs/0067): `steps`, a list naming steps of
+    checks.steps that a quick run runs (tier "head" or "both"). It needs
+    checks.quick, since a merge-only run is a quick run, and trains run
+    the full check after it."""
+    merge_only = checks["merge_only"]
+    _fields("checks.merge_only", merge_only, MERGE_ONLY, problems)
+    if "steps" not in merge_only:
+        problems.append("checks.merge_only.steps is required")
+    if not isinstance(checks.get("quick"), dict):
+        problems.append("checks.merge_only needs checks.quick: a merge-only "
+                        "run is a quick run, and only trains' full runs "
+                        "stand behind it")
+    names = merge_only.get("steps")
+    if not isinstance(names, list):
+        return
+    if not names:
+        problems.append("checks.merge_only.steps must name at least one "
+                        "step")
+    steps = {s.get("name"): s for s in checks.get("steps") or ()
+             if isinstance(s, dict)}
+    for name in names:
+        if not isinstance(name, str):
+            problems.append("checks.merge_only.steps: %r is not a step's "
+                            "name" % (name,))
+        elif name not in steps:
+            problems.append("checks.merge_only.steps: %r is not one of "
+                            "checks.steps" % name)
+        elif steps[name].get("tier") == "train":
+            problems.append("checks.merge_only.steps: %r has tier \"train\", "
+                            "so a quick run never runs it" % name)
+    if len(set(n for n in names if isinstance(n, str))) != len(names):
+        problems.append("checks.merge_only.steps names a step twice")
 
 
 def _check_instance_tier(block, data, problems, where):

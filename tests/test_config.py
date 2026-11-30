@@ -1319,6 +1319,49 @@ class Check(unittest.TestCase):
             "checks.quick needs merge.gate_tier \"train\": a head gets no "
             "full run of its own, so only a train can merge it"])
 
+    def test_merge_only(self):
+        # designs/0067.
+        steps = [{"name": "build", "run": ["make"], "tier": "head"},
+                 {"name": "test", "run": ["make", "test"], "tier": "train"},
+                 {"name": "lint", "run": ["make", "lint"]}]
+        self.assertEqual(self.quick_problems({
+            "steps": steps, "quick": {},
+            "merge_only": {"steps": ["build", "lint"]}}), [])
+        self.assertEqual(self.quick_problems({
+            "steps": steps, "quick": {},
+            "merge_only": {"steps": ["test", "nope", 3, "build", "build"],
+                           "skip": True}}), [
+            "checks.merge_only: unknown key 'skip'",
+            "checks.merge_only.steps: 'test' has tier \"train\", so a "
+            "quick run never runs it",
+            "checks.merge_only.steps: 'nope' is not one of checks.steps",
+            "checks.merge_only.steps: 3 is not a step's name",
+            "checks.merge_only.steps names a step twice"])
+        self.assertEqual(self.quick_problems({
+            "steps": steps, "quick": {}, "merge_only": {"steps": []}}), [
+            "checks.merge_only.steps must name at least one step"])
+        self.assertEqual(self.quick_problems({
+            "steps": steps, "quick": {}, "merge_only": {}}), [
+            "checks.merge_only.steps is required"])
+        self.assertEqual(self.problems(checks={"merge_only": 1}), [
+            "checks.merge_only must be an object"])
+
+    def test_merge_only_needs_quick(self):
+        self.assertEqual(self.problems(checks={
+            "steps": [{"name": "build", "run": ["make"]}],
+            "merge_only": {"steps": ["build"]}}), [
+            "checks.merge_only needs checks.quick: a merge-only run is a "
+            "quick run, and only trains' full runs stand behind it"])
+
+    def test_merge_only_is_the_first_contexts_only(self):
+        data = example()
+        data["checks"]["instances"] = {"mac": {
+            "context": "mac/build", "merge_only": {"steps": ["m"]},
+            "steps": [{"name": "m", "run": ["m"]}]}}
+        self.assertEqual(config.check(data), [
+            "checks.instances.mac.merge_only: only checks may set it, "
+            "since it belongs to the context the Merger requires"])
+
     def test_fast_lane_without_depends(self):
         # agent-forge #261: a head's chosen steps are then every step
         # that applies, scoped ones by their scope.

@@ -99,6 +99,7 @@ every `FORGE_` variable and `checks.drop_env`, plus the variables in
   [Pruning the build caches](../config.md#pruning-the-build-caches),
   [Warming a slot's caches](../config.md#warming-a-slots-caches),
   [A quick check on heads](../config.md#a-quick-check-on-heads),
+  [A merge-only head](../config.md#a-merge-only-head),
   [Checking the merge with the default branch](../config.md#checking-the-merge-with-the-default-branch),
   [Reusing a step's verdict](../config.md#reusing-a-steps-verdict) and
   [Keeping the records fresh](../config.md#keeping-the-records-fresh).
@@ -234,11 +235,16 @@ less `keep_ignored`), merged with the default branch's tip under
   reused; with `side_by_side`, steps run in parallel; with scoped
   steps (`steps[].pull_requests`), slow steps run only on the pull
   requests that can break them, last and within `scoped_minutes`.
+* With `merge_only`, a quick run of a head that only merges the
+  default branch cleanly onto a head already green here runs only the
+  steps `merge_only.steps` names, compared with that first parent
+  ([A merge-only head](../config.md#a-merge-only-head)).
 * With `cache_limit`, the slot's caches are pruned as the run ends
   (`CACHE-PRUNED`, `CACHE-OVER-LIMIT`).
 
 The verdict is recorded in `state.json`, logged in `verdicts.log` as
-`VERDICT #N <sha>: green` or `red(<steps>)` (`MAIN-GREEN`/`MAIN-RED`
+`VERDICT #N <sha>: green` or `red(<steps>)`, with `merge-only from
+<sha>` before its tier for a merge-only run (`MAIN-GREEN`/`MAIN-RED`
 for the default branch, `VERDICT AHEAD` for a prediction), and posted:
 `success`, or `failure` naming the first failed step. The description
 says `green on <host>`, how many steps ran and why, what was matched,

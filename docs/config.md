@@ -153,7 +153,7 @@ project's own test runner can narrow further:
 
 | Variable | What it is |
 | --- | --- |
-| `CHECK_BASE` | The merge base the head was compared with. |
+| `CHECK_BASE` | The merge base the head was compared with; for a merge-only head, its first parent. |
 | `CHECK_DEPENDS` | The record's path. |
 
 Neither is set when every step runs because nothing could be selected:
@@ -1619,6 +1619,7 @@ state directory, records each agent's lists told and today's count.
 | `fast_lane` | none | `{"max_seconds": 60}`: one more slot, for heads whose chosen steps are cheap (designs/0006; see below). Without `depends`, a head's chosen steps are every step that applies, scoped steps (`pull_requests`) by their scope (agent-forge #261). |
 | `fast_lane.max_seconds` | `60` | The most a head's chosen steps may together have taken here for it to be cheap. At least 1. |
 | `quick` | none: off | `{"context": name, "slots": n}`: a quick check on every pull request's head, and the full check only where the Merger asks for it ([designs/0055](designs/0055-a-quick-check-on-heads-the-full-check-on-trains.md), step 1; see "A quick check on heads"). Refused without `merge.test_ahead` and `merge.gate_tier: "train"`, in an instance's block, and when every step's `tier` is `"train"`. |
+| `merge_only` | none: off | `{"steps": [names]}`: a quick run of a head that only merges the default branch cleanly onto a head already green here runs only these steps, compared with that first parent ([designs/0067](designs/0067-a-clean-merge-onto-a-green-head-runs-what-the-merge-changed.md); see "A merge-only head"). Each name must be one of `steps`, not of tier `"train"`. Refused without `checks.quick`, and in an instance's block. |
 | `quick.context` | `<context>/quick` | The status a quick run posts, by `poster`. Not `context` nor an instance's. |
 | `quick.slots` | `1` | Quick slots beside the full ones, each counted in `CHECK_CPUS` like the fast lane. At least 1. |
 | `merge_default` | `false` | Check a pull request's head merged with the default branch's tip, the tree GitHub's update makes, instead of the head alone (designs/0007; see below). |
@@ -1697,6 +1698,39 @@ their top's full green (see "`merge.gate_tier`").
   `quick_tier_cpu` are the same two figures for the whole tier, with no
   `step`, so a project that budgets one step can still watch the
   tier's total.
+
+### A merge-only head
+
+`checks.merge_only` ([designs/0067](designs/0067-a-clean-merge-onto-a-green-head-runs-what-the-merge-changed.md))
+narrows the quick run of a head that only merged the default branch
+into a pull request that was already green. A head is merge-only when
+all of these hold, checked in this order, the first that fails
+meaning a normal quick run:
+
+1. it has exactly two parents;
+2. its second parent is on the default branch (an ancestor of the
+   remote's default branch);
+3. `git merge-tree --write-tree` of its parents succeeds and gives the
+   head's own tree, so no conflict was resolved by hand;
+4. its first parent has a green verdict here, at any tier, taken with
+   the same step list (its steps digest is today's).
+
+Such a head runs only the steps `merge_only.steps` names, and every
+step's narrowing measures the change from the first parent, not the
+merge base: `depends`' choice of steps, the scoped steps' paths, and
+`CHECK_BASE`, which is the first parent (set even without `depends`,
+for a runner that narrows itself, as designs/0065's units do). The
+steps also get `CHECK_MERGE_ONLY`, the first parent. A head that
+`labels.rerun` forces runs as any other.
+
+Its verdict is a quick one (`tier` "quick") with `merge_only`
+(`from`, the first parent, and `steps`, the steps it allowed); its
+`verdicts.log` line says `merge-only from <sha>` before its tier, and
+its status `green on <host> merge-only from <sha>`. It is posted on
+the quick context as any quick verdict, stands for no train, and is
+never matched to another head by its tree. The Merger's trains and
+the default branch still run the full check, so a red it lets through
+costs a train cut and a hand-back, not a red default branch.
 * **The Router and forge-receiver read the head's context.** Under
   `"train"` a pull request's head gets only the quick context, so the
   default rules' 4 and 5 read it there (a head with none of it, a
@@ -1762,7 +1796,7 @@ platform. Without an instance, `forge-pr-check` runs as before.
 | `slots`, `memory_max`, `cpu_weight`, `cpu_quota`, `step_timeout_minutes`, `caches`, `cache_limit`, `cache_prune_minutes`, `results_max`, `keep_ignored`, `drop_env`, `merge_default`, `red_comment`, `max_wait_minutes`, `host_fault_text`, `cache_fault_text`, `step_alert`, `cpu_share`, `side_by_side`, `warm`, `approved_first` | The block, else `checks`, else the default. |
 | `depends`, `tracer`, `depends_minutes`, `fast_lane`, `reuse`, `fresh`, `main` | The block only, else the default: they describe the first host's tracer. |
 | `main_red_issue` | The block only, never inherited: the instance's own issue while its newest default-branch verdict is red (designs/0034), titled by default `The default branch is red for <context> at <sha>`. Its `poster`'s App then needs `issues: write`. While such an issue is open (an open issue with the block's labels, by its `poster`, titled as above), `forge-merger` puts the pull requests whose title or body closes it first, as it does the main context's fixes; it reads them from GitHub, since the instance's state is on its own host (agent-forge #154). |
-| `first_authors`, `merger_first`, `merger_cpu_weight`, `main_cpu_weight`, `docker_slices`, `flake_issue`, `quick` | `checks` only, and refused in a block: they belong to the context the Merger requires. `merge.test_ahead` doesn't apply to an instance either. |
+| `first_authors`, `merger_first`, `merger_cpu_weight`, `main_cpu_weight`, `docker_slices`, `flake_issue`, `quick`, `merge_only` | `checks` only, and refused in a block: they belong to the context the Merger requires. `merge.test_ahead` doesn't apply to an instance either. |
 | `pull_requests` | The block only, and refused in `checks`, whose context the Merger requires on every head: `{"paths": [glob, ...], "label": name}`, either left out but not both. See below. |
 | `main_paths` | The block only, and refused in `checks`: `true` scopes the default branch's heads by `pull_requests.paths` too (default `false`; see below). Needs `paths` and `main` `every` or `newest`. |
 | `gate` | The block only, and refused in `checks`: `true` makes the Merger wait for this instance's context too, on each pull request the instance applies to (default `false`; see below). |
