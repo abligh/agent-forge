@@ -111,3 +111,20 @@ class MainConflicts(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Configured(unittest.TestCase):
+    """configure() must set the module's MAIN_CONFLICTS, not a local of
+    the same name: v0.4.257 shipped with it missing from the global list,
+    so `merge.main_conflicts: true` never took effect."""
+
+    def tearDown(self):
+        m.configure(tfm.project())
+
+    def test_the_setting_reaches_the_tick(self):
+        m.configure(tfm.project(main_conflicts=True))
+        self.assertIs(m.MAIN_CONFLICTS, True)
+
+    def test_it_is_off_by_default(self):
+        m.configure(tfm.project())
+        self.assertIs(m.MAIN_CONFLICTS, False)
