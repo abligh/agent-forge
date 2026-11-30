@@ -2016,6 +2016,24 @@ def tier_steps(quick, steps=None):
     return [s for s in steps if TIERS.get(s[0], "both") in keep]
 
 
+def red_at(results, began, took):
+    """A red run's first failed step and when (agent-forge #687):
+    {"step", "before", "after"}, the step that failed first, the
+    seconds from the run's first step starting to its failure, and the
+    seconds the run went on after it; None for a green run, or when no
+    failed step says when it ended (`ended`, on the monotonic clock of
+    `began`). What forge-stats' red_steps shows, to say how much of a
+    red run's time came after it was already red."""
+    failed = [r for r in results
+              if r.get("rc") and isinstance(r.get("ended"), (int, float))]
+    if not failed:
+        return None
+    first = min(failed, key=lambda r: r["ended"])
+    before = max(0.0, first["ended"] - began)
+    return {"step": first["name"], "before": round(before, 1),
+            "after": round(max(0.0, took - before), 1)}
+
+
 def tier_note(record):
     """What a verdicts.log line adds to say the run's tier (designs/0055):
     nothing without checks.quick."""
@@ -8022,6 +8040,7 @@ def check(wt, env, run=sh, steps=None, prefix=(), wrap=None, kept=None,
                 on_start=None):
         if name in refused:
             return {"name": name, "rc": 1, "seconds": 0, "wall": 0.0,
+                    "ended": time.monotonic(),
                     "tail": "not run: " + refused[name]}
         started = time.monotonic()
         timeout, budget = STEP_TIMEOUTS.get(name, STEP_TIMEOUT_S), False
@@ -8029,6 +8048,7 @@ def check(wt, env, run=sh, steps=None, prefix=(), wrap=None, kept=None,
             left = deadline - started
             if left <= 0:
                 return {"name": name, "rc": 124, "seconds": 0, "wall": 0.0,
+                        "ended": started,
                         "tail": "not started: over the scoped budget of "
                         "%d minutes" % (SCOPED_S // 60),
                         "over_budget": True}
@@ -8047,6 +8067,9 @@ def check(wt, env, run=sh, steps=None, prefix=(), wrap=None, kept=None,
         wall = time.monotonic() - started
         result = {"name": name, "rc": got.returncode,
                   "seconds": int(wall), "wall": round(wall, 2),
+                  # When it ended, on the monotonic clock: red_at's
+                  # (agent-forge #687) offset into the run.
+                  "ended": started + wall,
                   "tail": tail((got.stdout or "") + (got.stderr or ""))}
         left = stop_scope(unit, step_env_, run) if unit else None
         if left is not None:
@@ -10208,6 +10231,7 @@ def run_worker(repo, state_dir, sha, pr, run=sh, out=print, clock=now_utc,
                                  deadline=time.monotonic() + SCOPED_S, **how)
                 results = results + more
             steps_took = time.monotonic() - steps_began
+            red_at_ = red_at(results, steps_began, steps_took)
             phases.mark("steps")
             for r in results:
                 out("  %-20s rc=%-3d %4ds" % (r["name"], r["rc"],
@@ -10376,6 +10400,7 @@ def run_worker(repo, state_dir, sha, pr, run=sh, out=print, clock=now_utc,
                 "failed": [r["name"] for r in results if r["rc"] != 0],
                 **({"not_run": not_run} if not_run else {}),
                 **({"retried": retried} if retried else {}),
+                **({"red_at": red_at_} if red_at_ else {}),
                 # Side by side, the steps' own walls overlap: the run's
                 # is how long they took together.
                 "seconds": sum(r["seconds"] for r in results)

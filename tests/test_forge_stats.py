@@ -197,6 +197,56 @@ class Scoped(unittest.TestCase):
                                                              UNTIL)))
 
 
+class RedSteps(unittest.TestCase):
+    # agent-forge #687: where red runs went red, from each verdict's
+    # red_at.
+
+    RESULTS = {
+        "a": {"finished": "2026-10-12T01:00:00Z", "ok": False,
+              "tier": "quick",
+              "red_at": {"step": "clippy", "before": 100, "after": 500}},
+        "b": {"finished": "2026-10-12T01:10:00Z", "ok": False,
+              "tier": "quick",
+              "red_at": {"step": "clippy", "before": 120, "after": 520}},
+        "c": {"finished": "2026-10-12T01:20:00Z", "ok": False,
+              "tier": "quick",
+              "red_at": {"step": "tests", "before": 600, "after": 10}},
+        "d": {"finished": "2026-10-12T01:20:00Z", "ok": False,
+              "red_at": {"step": "tests", "before": 900, "after": 0}},
+        # Green, outside the window, or saying nothing.
+        "e": {"finished": "2026-10-12T01:20:00Z", "ok": True,
+              "tier": "quick"},
+        "f": {"finished": "2026-10-11T23:00:00Z", "ok": False,
+              "tier": "quick",
+              "red_at": {"step": "tests", "before": 1, "after": 1}},
+        "g": {"finished": "2026-10-12T01:20:00Z", "ok": False,
+              "tier": "quick"},
+    }
+
+    def test_by_tier_and_step(self):
+        got = tool.red_steps_stats(self.RESULTS, SINCE, UNTIL)
+        self.assertEqual(sorted(got), ["full", "quick"])
+        quick = got["quick"]
+        self.assertEqual(quick["runs"], 3)
+        self.assertEqual(list(quick["steps"]), ["clippy", "tests"])
+        self.assertEqual(quick["steps"]["clippy"]["runs"], 2)
+        self.assertEqual(got["full"]["steps"]["tests"]["before"]["median"],
+                         900)
+
+    def test_the_report_lines(self):
+        lines = tool.red_steps_text(
+            tool.red_steps_stats(self.RESULTS, SINCE, UNTIL))
+        self.assertEqual(len(lines), 2)
+        self.assertTrue(lines[0].startswith(
+            "  quick reds' first failed step: 3 runs, failed median "))
+        self.assertIn("clippy 2 (median ", lines[0])
+        self.assertTrue(lines[1].startswith("  full reds' "))
+
+    def test_none_when_no_red_run_says(self):
+        self.assertIsNone(tool.red_steps_stats({}, SINCE, UNTIL))
+        self.assertEqual(tool.red_steps_text(None), [])
+
+
 class UnitsSelected(unittest.TestCase):
     # designs/0065 step 3: the share of test units `forge-units select
     # --why` chose, from the line it leaves in a step's log.
