@@ -3002,8 +3002,13 @@ def local_update(repo, decision, branch, main_tip, github, run=sh):
     if RESOLVE_IDENTITY is None:
         return "failed: identity: the Merger's commit identity is unknown"
     head = decision["head"]
+    # The head first, as the commit's parents go: `covers_head` checks
+    # the merge as `merge-tree` of its parents in their order, and a
+    # union-merged file (merge=union in .gitattributes) keeps each
+    # side's added lines in that order, so main first would make a tree
+    # the Merger's own check then refuses.
     merged = git(repo, "merge-tree", "--write-tree", "--no-messages",
-                 main_tip, head, run=run)
+                 head, main_tip, run=run)
     if merged.returncode == 1:
         return "conflict"
     if merged.returncode != 0:
