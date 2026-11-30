@@ -228,7 +228,15 @@ CHECKS = {"context": str, "poster": str, "steps": list, "caches": dict,
           "approved_first": bool, "scoped_minutes": int,
           "gate": bool, "flake_issue": dict, "order": str, "quick": dict,
           "main_paths": bool, "reviewed_heads": (bool, dict),
-          "tier": str, "train_wait_minutes": int}
+          "tier": str, "train_wait_minutes": int, "helpers": dict}
+# checks.helpers (designs/0066): helper hosts that run heads from the
+# home host's queue. `hosts` maps a hostname to its own resources.
+HELPERS = {"lease_minutes": int, "renew_minutes": int, "toolchain": list,
+           "hosts": dict}
+HELPER_HOST = {"slots": int, "caches": dict, "cache_limit": str,
+               "memory_max": (str, type(None)), "drain": bool}
+DEFAULT_LEASE_MINUTES = 20
+DEFAULT_RENEW_MINUTES = 8
 # checks.flake_issue (agent-forge #287): an issue for each step a
 # prediction's retry (merge.test_ahead.retry_red) turned green.
 FLAKE_ISSUE = {"labels": list, "owner": str}
@@ -1374,6 +1382,8 @@ def _check_checks(checks, data, problems, where="checks"):
         _check_fast_lane(checks, problems, where)
     if isinstance(checks.get("quick"), dict) and where == "checks":
         _check_quick(checks, data, problems)
+    if isinstance(checks.get("helpers"), dict) and where == "checks":
+        _check_helpers(checks["helpers"], data, problems)
     if isinstance(checks.get("warm"), dict):
         _check_warm(checks, problems, where)
     if isinstance(checks.get("reuse"), dict):
@@ -2027,6 +2037,52 @@ def _check_fast_lane(checks, problems, section="checks"):
     _fields(where, lane, FAST_LANE, problems)
     if _is(lane.get("max_seconds"), int) and lane["max_seconds"] < 1:
         problems.append("%s.max_seconds must be at least 1" % where)
+
+
+def _check_helpers(helpers, data, problems):
+    """checks.helpers (designs/0066): the lease and its renewal, the
+    toolchain commands, and each helper host's block, whose keys are
+    the same as `checks`' own. A helper can't be the home host, and a
+    lease must outlast its renewal, or every claim would lapse between
+    two renewals."""
+    where = "checks.helpers"
+    if not _fields(where, helpers, HELPERS, problems):
+        return
+    for key in ("lease_minutes", "renew_minutes"):
+        if _is(helpers.get(key), int) and helpers[key] < 1:
+            problems.append("%s.%s must be at least 1" % (where, key))
+    lease, renew = helper_lease(helpers)
+    if _is(lease, int) and _is(renew, int) and 1 <= renew and lease <= renew:
+        problems.append("%s.lease_minutes (%d) must be more than "
+                        "renew_minutes (%d)" % (where, lease, renew))
+    if isinstance(helpers.get("toolchain"), list):
+        for i, argv in enumerate(helpers["toolchain"]):
+            if not (isinstance(argv, list) and argv and all(
+                    isinstance(a, str) and a for a in argv)):
+                problems.append("%s.toolchain[%d] must be a command, a "
+                                "list of non-empty strings" % (where, i))
+    home = data.get("host", "")
+    for name, block in sorted((helpers.get("hosts") or {}).items()
+                              if isinstance(helpers.get("hosts"), dict)
+                              else ()):
+        at = "%s.hosts.%s" % (where, name)
+        if not name.strip() or name != name.strip():
+            problems.append("%s: a helper is named by its hostname" % at)
+        if name == home:
+            problems.append("%s: the home host (host) can't be its own "
+                            "helper" % at)
+        if not _fields(at, block, HELPER_HOST, problems):
+            continue
+        own = {k: v for k, v in block.items() if k != "drain"}
+        _check_checks(own, data, problems, at)
+
+
+def helper_lease(helpers):
+    """(lease_minutes, renew_minutes) of checks.helpers, with the
+    defaults (designs/0066)."""
+    helpers = helpers if isinstance(helpers, dict) else {}
+    return (helpers.get("lease_minutes", DEFAULT_LEASE_MINUTES),
+            helpers.get("renew_minutes", DEFAULT_RENEW_MINUTES))
 
 
 def _check_quick(checks, data, problems):

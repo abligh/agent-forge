@@ -335,6 +335,18 @@ is posted on the top, and given to any later top with the same tree
 without a run (`TOP-MATCHED`). A run of a tree no top has any more is
 stopped (`STOPPED-TOP`).
 
+### Helper hosts
+
+[`checks.helpers`](../config.md#checkshelpers)
+([designs/0066](../designs/0066-more-hosts-run-one-check-queue.md))
+lets more hosts run heads from this host's queue. So far only its
+`toolchain` changes anything: each verdict records the digest of what
+those commands print here (`toolchain`), and a verdict recorded on
+another host counts for a match here (`tested`, and what `foreign`
+trusts) when its step digest and toolchain digest are this host's.
+Without `toolchain`, a verdict counts only on the host that recorded
+it, as before.
+
 ## State and logs
 
 In the state directory (`--state-dir`):

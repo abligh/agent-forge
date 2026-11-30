@@ -1615,6 +1615,7 @@ state directory, records each agent's lists told and today's count.
 | `fresh` | none | `{"wait_minutes": 15}`: every green run writes a dependency record, each step is chosen from its own freshest record, and a head that runs a step only because its record is stale waits for a fresh one (designs/0010; see below). Refused without `depends`. |
 | `fresh.wait_minutes` | `15` | The longest a head waits for a fresh record before it runs as it would without `fresh`. At least 1. |
 | `instances` | none | `{name: block}`: more instances of the check, each on its own host with its own context (designs/0021; see below). |
+| `helpers` | none: off | Helper hosts that run heads from this host's queue and post the same context ([designs/0066](designs/0066-more-hosts-run-one-check-queue.md); see below). |
 
 Only these keys are checked; the section may hold others, for tools
 not here yet.
@@ -1685,6 +1686,35 @@ their top's full green (see "`merge.gate_tier`").
   train's own pull request, is read by `checks.context`), and a
   `status` event for it is routed and ticks the Merger like one for
   `checks.context`.
+
+### `checks.helpers`
+
+Helper hosts run heads from the home host's queue (the top-level
+`host`) and post the same context, as the same App
+([designs/0066](designs/0066-more-hosts-run-one-check-queue.md)). It
+is built in steps; until the later ones land, only `toolchain` changes
+anything. Without `checks.helpers`, nothing changes. Refused in an
+instance's block.
+
+```json
+"helpers": {
+  "lease_minutes": 20,
+  "renew_minutes": 8,
+  "toolchain": [["rustc", "-vV"], ["cargo", "-V"]],
+  "hosts": {
+    "build-2": {"slots": 4, "cache_limit": "300G"},
+    "build-3": {"slots": 4, "drain": true}
+  }
+}
+```
+
+| Key | Default | What it is |
+| --- | --- | --- |
+| `lease_minutes` | `20` | How long a claim on a head lasts, by GitHub's clock, unless renewed. Must be more than `renew_minutes`. |
+| `renew_minutes` | `8` | How old a running head's newest claim may get before it is posted again. |
+| `toolchain` | none | Commands whose output is hashed into a toolchain digest, which every verdict records (`toolchain`). A verdict recorded on another host is taken for a match only when its step digest and toolchain digest are this host's. Without it, only this host's verdicts count, as before. The commands run in the cron checkout, so a toolchain file there counts; one that fails gives no digest, and nothing from another host is taken. |
+| `hosts` | none | `{hostname: block}`: the helper hosts, by the name `socket.gethostname()` gives there. A block may set `slots`, `caches`, `cache_limit` and `memory_max`, as `checks` does, and `drain`; a key it leaves out comes from `checks`. Steps, context and poster always come from `checks`. A helper can't be the home host. |
+| `drain` | `false` | In a helper's block: it makes no new claims, and its running heads finish and post. |
 
 ### `checks.instances`
 

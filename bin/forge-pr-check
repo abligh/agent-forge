@@ -355,6 +355,14 @@ toolchain, `forge-pr-check --relabel-host OLD` on the new host makes
 every verdict recorded on OLD count as this host's (agent-forge #197).
 The steps digest and the age limit still apply.
 
+**With `checks.helpers.toolchain`, another host's verdict can count**
+(designs/0066, step 1). Each verdict records `toolchain`, a digest of
+what those commands print here, run in the cron checkout, once a
+process. `tested` and `foreign` then take a verdict recorded on
+another host when its step digest and toolchain digest are both this
+host's; a command that fails gives no digest, and nothing from
+another host is taken. Without `toolchain`, only this host's count.
+
 When a head of the Merger's own pull request is held for its batch's
 top (below), that top goes first instead, before every other waiting
 head: its run is the one the next merge waits on.
@@ -1339,6 +1347,14 @@ INSTANCE_RED_TITLE = "The default branch is red for {context} at {sha}"
 # many of the newest records a step may be chosen from.
 FRESH_KEEP = 20
 FRESH_CANDIDATES = 20
+# checks.helpers (designs/0066): helper hosts that run heads from this
+# host's queue. TOOLCHAIN, its `toolchain` commands, whose output every
+# record's `toolchain` digest is of; TOOLCHAIN_CWD, where they run (the
+# cron checkout, so a toolchain file there counts).
+HELPERS = None
+TOOLCHAIN = ()
+TOOLCHAIN_CWD = None
+_TOOLCHAIN_DIGESTS = {}
 MERGE_DATE = "2000-01-01T00:00:00Z"
 MERGE_IDENTITY = ("forge-pr-check", "pr-check@agent-forge.invalid")
 
@@ -1416,6 +1432,7 @@ def configure(project, instance=None):
     global ARMED_LABEL, REVIEWED_HEADS, EARLY_LABEL
     global SCOPED, SCOPED_S, TIER, TOPS_BRANCH
     global QUICK_CONTEXT, QUICK_SLOTS, TIERS, ALL_STEPS
+    global HELPERS, TOOLCHAIN
     INSTANCE = instance
     if instance is None:
         checks, HOST = project.section("checks"), project.host
@@ -1425,6 +1442,12 @@ def configure(project, instance=None):
     REPO_SLUG, MAIN = project.repo, project.default_branch
     CONFIG_PATH = project.path
     STATUS_CONTEXT = checks.get("context", DEFAULT_CONTEXT)
+    # designs/0066; the configuration refuses it in an instance's block.
+    HELPERS = checks.get("helpers") if instance is None \
+        and isinstance(checks.get("helpers"), dict) else None
+    TOOLCHAIN = tuple(tuple(argv) for argv in (HELPERS or {}).get(
+        "toolchain", ()))
+    _TOOLCHAIN_DIGESTS.clear()
     POSTER = checks.get("poster",
                         project.section("merge").get("merger", "Merger"))
     STEPS = [(s["name"], list(s["run"]), s.get("only_if"))
@@ -3904,6 +3927,54 @@ def steps_digest(steps=None, always=None):
     return hashlib.sha256(json.dumps(listed).encode()).hexdigest()[:16]
 
 
+def toolchain_digest(run=sh, cwd=None):
+    """designs/0066: a short digest of what checks.helpers.toolchain's
+    commands print here (each command's argv and output), so a verdict
+    recorded on another host counts here only while both hosts' tools
+    print the same. Worked out once a process, in TOOLCHAIN_CWD; None
+    without the commands, or when one of them can't be run or fails, so
+    that nothing from another host is taken."""
+    if not TOOLCHAIN:
+        return None
+    cwd = cwd or TOOLCHAIN_CWD
+    if cwd in _TOOLCHAIN_DIGESTS:
+        return _TOOLCHAIN_DIGESTS[cwd]
+    h = hashlib.sha256()
+    digest = None
+    for argv in TOOLCHAIN:
+        try:
+            got = run(list(argv), cwd=cwd, timeout=VERSION_TIMEOUT_S)
+        except (OSError, subprocess.SubprocessError):
+            break
+        if got.returncode != 0:
+            break
+        h.update(json.dumps([list(argv), got.stdout]).encode())
+    else:
+        digest = h.hexdigest()[:16]
+    _TOOLCHAIN_DIGESTS[cwd] = digest
+    return digest
+
+
+def with_toolchain(record, run=sh):
+    """`record` with this host's toolchain digest (designs/0066), when
+    checks.helpers.toolchain gives one; unchanged otherwise."""
+    digest = toolchain_digest(run)
+    if digest is not None:
+        record["toolchain"] = digest
+    return record
+
+
+def same_host(record):
+    """Whether `tested` and `foreign` may take `record`, by its host: one
+    recorded here, or, with checks.helpers.toolchain (designs/0066), on
+    another host whose toolchain digest is this host's. The steps digest
+    is checked apart. Without `toolchain`, only this host's."""
+    if record.get("host") == socket.gethostname():
+        return True
+    theirs = record.get("toolchain")
+    return bool(theirs) and theirs == toolchain_digest()
+
+
 def verdict_age(record, when):
     """How long before `when` a verdict finished, or None if its stamp
     can't be read."""
@@ -3923,7 +3994,7 @@ def foreign(record, when):
     (agent-forge #197, after a host move)."""
     host = record.get("host")
     steps = record.get("steps")
-    if host is not None and host != socket.gethostname():
+    if host is not None and not same_host(record):
         return True
     if steps is not None and steps != steps_digest():
         return True
@@ -3960,12 +4031,14 @@ def tested(state, tree, when, ok=None, accept=None, quick=False):
     a toolchain upgrade. Nor does a batch's cover (designs/0032): no
     run checked that tree. Reuse is per tier (designs/0055): a quick
     run's verdict counts only for another `quick` one, which may take
-    a full run's too."""
-    host, steps = socket.gethostname(), steps_digest()
+    a full run's too. With checks.helpers.toolchain (designs/0066), a
+    verdict from another host counts when its toolchain digest is this
+    host's (`same_host`)."""
+    steps = steps_digest()
     best = None
     for sha, r in state["results"].items():
         age = verdict_age(r, when)
-        if (tree and r.get("tree") == tree and r.get("host") == host
+        if (tree and r.get("tree") == tree and same_host(r)
                 and r.get("steps") == steps and not r.get("covered")
                 and (quick or r.get("tier") != "quick")
                 and (ok is None or r.get("ok") is ok)
@@ -4160,6 +4233,7 @@ def post_tops(state_dir, tops, busy, when, post, out=print):
                 if source.get("top") else "#%s" % source.get("pr")}
             if source.get("selection"):
                 record["selection"] = source["selection"]
+            with_toolchain(record)
             state["results"][sha] = record
             save(state_dir, state)
         log(state_dir, "TOP-MATCHED #%d %s: %s%s, its tree %s as %s" % (
@@ -6208,6 +6282,7 @@ def matched(state_dir, sha, pr, same, tree, started, post, out=print,
             # A head matched to a full verdict has the full check's
             # green, and the quick context with it (designs/0055).
             record["tier"] = run_tier(source)
+        with_toolchain(record)
         mark_rerun(state, sha, record)
         state["results"][sha] = record
         save(state_dir, state)
@@ -9052,6 +9127,7 @@ def run_worker(repo, state_dir, sha, pr, run=sh, out=print, clock=now_utc,
                 # default branch once its train has merged (designs/0057).
                 record.update(tree=tree, host=socket.gethostname(),
                               steps=steps_digest())
+                with_toolchain(record, run)
             if digests:
                 # What a later head's steps are reused by (`reusable`).
                 record.update(digests=digests, host=socket.gethostname(),
@@ -9348,7 +9424,8 @@ def main(argv=None, run=sh, spawn=spawn_worker, out=print, environ=None):
             % (args.instance, ", ".join(names) or "none"))
         return 2
     configure(project, args.instance)
-    global MERGER_DIR_ARG, NIGHTLY_FIXES
+    global MERGER_DIR_ARG, NIGHTLY_FIXES, TOOLCHAIN_CWD
+    TOOLCHAIN_CWD = repo
     MERGER_DIR_ARG = args.merger_dir
     NIGHTLY_FIXES = nightly.fixes(project, environ)
     state_dir = args.state_dir or locks.state_dir(
