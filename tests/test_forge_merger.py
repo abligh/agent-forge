@@ -1883,6 +1883,42 @@ class Tick(Decide):
                          [SLUG + "/issues/5/comments"])
         self.assertIn("no review is needed again", comments[0][2]["body"])
 
+    def test_a_pushed_update_with_a_union_file_covers_the_head(self):
+        # A union-merged file keeps each side's added lines in the order
+        # of the merge's sides. The Merger's own merge must be the one
+        # `covers_head` makes of its parents, head first, or it refuses
+        # its own update as "not the clean merge of its parents".
+        m.RESOLVE_IDENTITY = IDENTITY
+        self.addCleanup(setattr, m, "RESOLVE_IDENTITY", None)
+        self.repo.branch("main")
+        self.repo.commit(".gitattributes", "u.txt merge=union\n", "attrs")
+        self.repo.commit("u.txt", "a\nz\n", "u")
+        self.repo.push("main")
+        self.repo.branch("feature", "origin/main")
+        self.approved = self.repo.commit("u.txt", "a\nfeature\nz\n",
+                                         "feature adds")
+        run_git(self.repo.path, "push", "-q", "-f", "origin",
+                "%s:refs/heads/b5" % self.approved)
+        self.repo.branch("main")
+        self.repo.commit("u.txt", "a\nmain\nz\n", "main adds")
+        self.repo.push("main")
+        self.repo.branch("feature", "feature")
+        tip = self.repo.main_tip()
+
+        def run(args, cwd=None, env=None):
+            if "push" in args:
+                args = [self.repo.origin if a.startswith("https://github.com/")
+                        else a for a in args]
+            return tools_run()(args, cwd, env)
+        got = m.local_update(self.repo.path, {"head": self.approved, "pr": 5},
+                             "b5", tip, FakeGitHub(answers()), run)
+        self.assertEqual(got, "done")
+        run_git(self.repo.path, "fetch", "-q", "origin")
+        pushed = run_git(self.repo.origin, "rev-parse", "refs/heads/b5")
+        self.assertEqual(run_git(self.repo.origin, "show", pushed + ":u.txt"),
+                         "a\nfeature\nmain\nz")
+        self.assertEqual(self.covers(pushed), (True, None))
+
     def test_a_refused_update_whose_push_fails_is_handed_back(self):
         # The lease fails (the branch isn't where the Merger judged it),
         # so it is the old backstop: back to the author, once.
