@@ -314,6 +314,32 @@ class Check(unittest.TestCase):
         self.assertEqual(config.check(data),
                          ["checks.cache_fault_text must be a list"])
 
+    def test_cache_fault_crash_takes_signals_and_patterns(self):
+        data = example()
+        data["checks"]["cache_fault_crash"] = {
+            "signals": ["SIGSEGV", "SIGBUS"],
+            "patterns": [r"FAILED (?P<crate>\S+)/\S+ "
+                         r"\(killed by (?P<signal>SIG\w+)\)"]}
+        self.assertEqual(config.check(data), [])
+        data["checks"]["cache_fault_crash"] = {"signals": ["11"],
+                                               "patterns": ["(?P<crate>x)",
+                                                            "("],
+                                               "match": "x"}
+        problems = config.check(data)
+        self.assertEqual(len(problems), 4, problems)
+        self.assertIn("checks.cache_fault_crash: unknown key 'match'",
+                      problems)
+        self.assertIn("checks.cache_fault_crash.patterns: '(?P<crate>x)' is "
+                      "not a regular expression with groups (?P<crate>...) "
+                      "and (?P<signal>...)", problems)
+        data["checks"]["cache_fault_crash"] = {}
+        self.assertEqual(config.check(data), [
+            "checks.cache_fault_crash.signals: None is not a non-empty list "
+            "of signal names like \"SIGSEGV\""])
+        data["checks"]["cache_fault_crash"] = ["SIGSEGV"]
+        self.assertEqual(config.check(data),
+                         ["checks.cache_fault_crash must be an object"])
+
     def test_the_example_is_good(self):
         self.assertEqual(config.check(example()), [])
 
