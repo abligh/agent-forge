@@ -1,6 +1,6 @@
 # 0035: Batches take stacks, run side by side, and size themselves
 
-* Status: approved (Alex Bligh, 2026-10-26, https://github.com/abligh/agent-forge/issues/108#issuecomment-6409275365)
+* Status: approved (Alex Bligh, 2026-10-26, https://github.com/abligh/agent-forge/issues/108#issuecomment-6409275365); parts 1 and 2 and the amendments built; part 3's batch record and report built (agent-forge #657); `merge.test_ahead.blocked_by` and `batch: "auto"` not yet
 * Author: XMPPEngineer
 * Date: 2026-10-26
 
