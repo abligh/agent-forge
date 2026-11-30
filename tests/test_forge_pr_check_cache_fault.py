@@ -154,6 +154,17 @@ class CacheFaultWorker(base.StateCase):
                       'fingerprints; kept widget\'s sessions in ', self.logged())
         self.assertIn(', and run again now', self.logged())
 
+    def test_the_kept_sessions_outlive_the_run_again(self):
+        # The run again once wrote its results over the quarantine,
+        # removing what it had kept.
+        self.queue()
+        self.work(self.stale(1))
+        base_ = os.path.join(self.state_dir, "cache-fault")
+        [kept] = os.listdir(base_)
+        self.assertTrue(os.path.exists(os.path.join(
+            base_, kept, "cargo-target", "release", "incremental",
+            "widget-1", "q")))
+
     def test_a_second_match_stands_red(self):
         self.queue()
         rc = self.work(self.stale(2))

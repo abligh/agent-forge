@@ -265,6 +265,15 @@ logs `FLAKE`.
   second match stands. The failing crates' sessions are moved to
   `cache-fault/` in the state directory, for comparison; the newest
   three are kept.
+* **A crash in a crate the tree leaves alone** (`cache_fault_crash`,
+  agent-forge #688). A failed step whose unit died by one of its
+  `signals`, in a crate that neither the tree nor any member of a
+  prediction changes, nor any crate it depends on by path, is taken
+  the same way: that crate's and its path dependencies' `.fingerprint`
+  directories go with the `incremental` ones, and the head runs again
+  at once; a second crash stands. A change to a `Cargo.lock`, a
+  workspace's `Cargo.toml`, `.cargo/` or the toolchain pin counts as
+  a change to every crate. Not for the default branch's heads.
 * **A run cut short by a container restart** (agent-forge #623). A
   pull request's head's run is stamped `running` on its waiting entry
   while it runs. A tick that finds the stamp with the slot's lock no

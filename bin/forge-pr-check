@@ -141,6 +141,22 @@ are kept. The head then runs again at once in the same slot. That
 isn't `labels.rerun`'s rerun, nor a host fault. If it matches again,
 the red stands.
 
+**A crash in a crate the tree doesn't change is a stale cache too**
+(`checks.cache_fault_crash`, agent-forge #688). A failed step whose
+tail says a unit died by one of its `signals` (cargo's own `process
+didn't exit successfully: `...` (signal: 11, SIGSEGV...`, or one of its
+`patterns`, with groups `crate` and `signal`) is taken as a corrupt
+build of that crate when the tree, since its merge base with the
+default branch, changes nothing in that crate's package directory, nor
+in any package it depends on by path, nor a `Cargo.lock`, a
+workspace's `Cargo.toml`, `.cargo/` or the toolchain pin. A plain text
+match would hide a real crash: this one only fires where no change
+could have caused it. It is handled as a `cache_fault_text` match, and
+the fingerprints of that crate and its path dependencies go too,
+whether or not they had incremental state. Not for the default
+branch's heads, and only when what changed and the packages can be
+read.
+
 **A run of a head that is no longer its pull request's is stopped.**
 When a tick finds a slot running a head that no open pull request has
 any more (a new push, an update from `main`, or a closed pull request),
@@ -1525,7 +1541,7 @@ def configure(project, instance=None):
     global MAIN_NEWEST, MAIN_PATHS
     global RED_COMMENT, RERUN_LABEL, HOST_FAULT_EXTRA, STEP_ALERT
     global OTHER_CONTEXTS
-    global CACHE_FAULT_TEXT
+    global CACHE_FAULT_TEXT, CACHE_FAULT_CRASH
     global DROP_NAMES, DROP_PREFIXES, KEEP_IGNORED, QUIET_DIR, INSTANCE
     global PULL_REQUESTS, HOST_LOCK, APPROVED_FIRST, REVIEWER_LOGINS, ORDER
     global OWNER_LOGINS
@@ -1657,6 +1673,11 @@ def configure(project, instance=None):
         if instance is not None and checks.get("lock") else None
     CACHE_FAULT_TEXT = tuple(tuple(entry) for entry
                              in checks.get("cache_fault_text", ()))
+    crash = checks.get("cache_fault_crash")
+    CACHE_FAULT_CRASH = {
+        "signals": tuple(crash.get("signals") or ()),
+        "patterns": tuple(re.compile(p) for p in crash.get("patterns", ()))
+    } if isinstance(crash, dict) and crash.get("signals") else None
     MAIN_EVERY = checks.get("main", "needed") in ("every", "newest")
     MAIN_NEWEST = checks.get("main") == "newest"
     MAIN_RED_ISSUE = dict(checks["main_red_issue"]) \
@@ -6160,6 +6181,218 @@ def faulting_crates(tail):
             for name in re.findall(r"could not compile `([^`]+)`", tail)}
 
 
+# checks.cache_fault_crash (agent-forge #688): a step that dies by one of
+# `signals` in a crate the tree changes nothing of, nor of any crate it
+# depends on by path, is taken for a corrupt build of that crate in the
+# slot's caches: cleaned, and run again once, like a cache_fault_text
+# match. None: off.
+CACHE_FAULT_CRASH = None
+
+# cargo's own report of a unit that died by a signal: a compiler run
+# (`--crate-name <crate>`) or a test binary (`deps/<crate>-<hash>`).
+CARGO_CRASH = re.compile(
+    r"process didn't exit successfully: `(?P<command>[^`]*)` "
+    r"\(signal: \d+, (?P<signal>SIG[A-Z0-9]+)")
+
+
+def cargo_everywhere(path):
+    """Whether a change to `path` reaches every crate: a lock file,
+    cargo's own settings, the toolchain's pin. (A workspace's manifest
+    does too; cargo_packages tells those.)"""
+    parts = path.split("/")
+    return parts[-1] == "Cargo.lock" or ".cargo" in parts[:-1] \
+        or parts[-1].startswith("rust-toolchain")
+
+
+def crash_units(tail):
+    """[(crate, signal)] of the units `tail` says died by a signal: by
+    cargo's own report, and by each of checks.cache_fault_crash's
+    `patterns` (named groups `crate` and `signal`). Crates are read with
+    `-` as `_`; a unit whose crate can't be read is left out."""
+    found = []
+    for m in CARGO_CRASH.finditer(tail):
+        command = m.group("command")
+        named = re.search(r"--crate-name (\S+)", command)
+        if named:
+            crate = named.group(1)
+        else:
+            first = command.split()[0] if command.split() else ""
+            crate = re.sub(r"-[0-9a-f]{16}$", "",
+                           os.path.basename(first))
+        if crate and crate != "___":
+            found.append((crate.replace("-", "_"), m.group("signal")))
+    for pattern in (CACHE_FAULT_CRASH or {}).get("patterns", ()):
+        for m in re.finditer(pattern, tail):
+            found.append((m.group("crate").replace("-", "_"),
+                          m.group("signal")))
+    return found
+
+
+def cargo_packages(wt, run=sh):
+    """{directory: package} of every cargo package in checkout wt, the
+    directory relative to its top ("" at the top), each package
+    {"names": the package's, its lib's and its targets' names with `-`
+    as `_`, "deps": the directories of its path dependencies,
+    "workspace": whether the manifest declares a workspace}; None when
+    git can't list them. Read from the manifests, so that no cargo is
+    needed; a manifest that can't be read counts as a workspace, which
+    any change to it touches."""
+    import tomllib
+    got = run(["git", "-C", wt, "ls-files", "-z"])
+    if got.returncode != 0:
+        return None
+    files = [f for f in (got.stdout or "").split("\0") if f]
+    manifests = [f for f in files
+                 if f == "Cargo.toml" or f.endswith("/Cargo.toml")]
+    parsed = {}
+    for path in manifests:
+        top = os.path.dirname(path)
+        try:
+            with open(os.path.join(wt, path), "rb") as handle:
+                parsed[top] = tomllib.load(handle)
+        except (OSError, ValueError):
+            parsed[top] = None
+
+    def workspace_deps(top):
+        # The nearest manifest at or above `top` that declares a workspace.
+        here = top
+        while True:
+            data = parsed.get(here)
+            if isinstance(data, dict) and "workspace" in data:
+                return here, (data["workspace"] or {}).get(
+                    "dependencies") or {}
+            if not here:
+                return None, {}
+            here = os.path.dirname(here)
+
+    def dep_tables(data):
+        for key in ("dependencies", "dev-dependencies",
+                    "build-dependencies"):
+            yield data.get(key) or {}
+        for target in (data.get("target") or {}).values():
+            if isinstance(target, dict):
+                for key in ("dependencies", "dev-dependencies",
+                            "build-dependencies"):
+                    yield target.get(key) or {}
+
+    packages = {}
+    for top, data in parsed.items():
+        if data is None:
+            packages[top] = {"names": set(), "deps": set(),
+                             "workspace": True}
+            continue
+        package = data.get("package")
+        entry = {"names": set(), "deps": set(),
+                 "workspace": "workspace" in data}
+        packages[top] = entry
+        if not isinstance(package, dict):
+            continue
+        names = {str(package.get("name", ""))}
+        names.add(str((data.get("lib") or {}).get("name", "")))
+        for kind in ("bin", "test", "bench", "example"):
+            for target in data.get(kind) or ():
+                if isinstance(target, dict):
+                    names.add(str(target.get("name", "")))
+        prefix = top + "/" if top else ""
+        for f in files:
+            if not f.startswith(prefix) or not f.endswith(".rs"):
+                continue
+            parts = f[len(prefix):].split("/")
+            if len(parts) == 2 and parts[0] in ("tests", "benches",
+                                                "examples"):
+                names.add(parts[1][:-3])
+            elif len(parts) == 3 and parts[:2] == ["src", "bin"]:
+                names.add(parts[2][:-3])
+            elif len(parts) == 3 and parts[0] in ("tests", "benches",
+                                                  "examples") \
+                    and parts[2] == "main.rs":
+                names.add(parts[1])
+        entry["names"] = {n.replace("-", "_") for n in names if n}
+        root, shared = workspace_deps(top)
+        for table in dep_tables(data):
+            for name, spec in table.items():
+                if not isinstance(spec, dict):
+                    continue
+                base, where = top, spec.get("path")
+                if spec.get("workspace") is True and root is not None:
+                    inherited = shared.get(name)
+                    if isinstance(inherited, dict):
+                        base, where = root, inherited.get("path")
+                if isinstance(where, str):
+                    joined = os.path.normpath(os.path.join(base, where))
+                    entry["deps"].add("" if joined == "." else joined)
+    return packages
+
+
+def untouched_crash(results, wt, sha, run=sh, since=None):
+    """(step, entry, crates) for the first failed step that died by one
+    of checks.cache_fault_crash's signals in a crate the tree at sha
+    changes nothing of, nor of any crate that crate depends on by path
+    (agent-forge #688); None otherwise, or when what changed, or the
+    crate, can't be told. What changed is read since `since`, by
+    default sha's merge base with the default branch. `crates` are the
+    names of that crate and what it depends on, whose caches go."""
+    if not CACHE_FAULT_CRASH:
+        return None
+    signals = set(CACHE_FAULT_CRASH["signals"])
+    for r in results:
+        if r["rc"] == 0:
+            continue
+        units = [(c, s) for c, s in crash_units(r["tail"]) if s in signals]
+        if not units:
+            continue
+        paths = tree_changes(wt, sha, run, since)
+        packages = cargo_packages(wt, run)
+        if paths is None or packages is None:
+            return None
+        workspaces = {top for top, p in packages.items() if p["workspace"]}
+        crates = set()
+        for crate, sig in units:
+            homes = [top for top, p in packages.items()
+                     if crate in p["names"]]
+            if not homes:
+                return None
+            closure, todo = set(), list(homes)
+            while todo:
+                top = todo.pop()
+                if top in closure or top not in packages:
+                    continue
+                closure.add(top)
+                todo.extend(packages[top]["deps"])
+            for path in paths:
+                if cargo_everywhere(path) or (
+                        os.path.basename(path) == "Cargo.toml"
+                        and os.path.dirname(path) in workspaces):
+                    return None
+                if any(not top or path.startswith(top + "/")
+                       for top in closure):
+                    return None
+            for top in closure:
+                crates |= packages[top]["names"]
+        return r["name"], tuple(
+            "%s killed by %s, in a crate the tree doesn't change"
+            % unit for unit in units), crates
+    return None
+
+
+def tree_changes(wt, sha, run=sh, since=None):
+    """The paths the tree at sha changes since `since`, by default its
+    merge base with the default branch's remote ref, in checkout wt; a
+    rename counts by both names. None when git can't say."""
+    if since is None:
+        got = run(["git", "-C", wt, "merge-base", sha,
+                   "refs/remotes/origin/" + MAIN])
+        base = (got.stdout or "").strip()
+        if got.returncode != 0 or len(base) != 40:
+            return None
+        since = base
+    got = run(["git", "-C", wt, "diff", "--name-only", "--no-renames",
+               since, sha])
+    if got.returncode != 0:
+        return None
+    return [line for line in (got.stdout or "").splitlines() if line]
+
+
 def quarantine_sessions(state_dir, slot, crates, label, when):
     """Move the slot's incremental sessions of `crates` to
     <state_dir>/cache-fault/<when>-<label>/, so that a faulty cache can
@@ -9984,17 +10217,29 @@ def run_worker(repo, state_dir, sha, pr, run=sh, out=print, clock=now_utc,
                         out("    | " + line)
             stale = cache_fault(results) \
                 if not ok and host_fault(results) is None else None
+            crashed = None
+            if stale is None and not ok and not (main or warm) \
+                    and host_fault(results) is None:
+                # agent-forge #688: a crash in a crate the tree doesn't
+                # change is the slot's corrupt build of it.
+                crashed = untouched_crash(results, wt, sha, run,
+                                          since=merge_from)
+                stale = crashed[:2] if crashed else None
             if stale is None or cleared is not None:
                 break
             # No verdict: the slot's incremental state goes while its
             # lock is held, and the head runs again now, in this slot.
             # Not labels.rerun's rerun, and not a host fault.
-            failing = faulting_crates(next(
+            failing = crashed[2] if crashed else faulting_crates(next(
                 (r["tail"] for r in results if r["name"] == stale[0]), ""))
-            kept, moved = quarantine_sessions(state_dir, slot, failing,
-                                       "%s-%s" % (sha[:10], slot),
-                                       now_utc())
-            crates = set(failing) if kept else set()
+            # Not `kept`, the run's results directory, which the run
+            # again writes to.
+            moved_to, moved = quarantine_sessions(
+                state_dir, slot, failing, "%s-%s" % (sha[:10], slot),
+                now_utc())
+            # A crash's crates go whether or not they had sessions: the
+            # corrupt build may be an object, not incremental state.
+            crates = set(failing) if moved_to or crashed else set()
             cleared = moved + clear_incremental(state_dir, slot, crates)
             prints = clear_fingerprints(state_dir, slot, crates)
             for path in files.values():
@@ -10011,7 +10256,8 @@ def run_worker(repo, state_dir, sha, pr, run=sh, out=print, clock=now_utc,
                    json.dumps(list(stale[1]), ensure_ascii=False),
                    cleared, prints,
                    "; kept %s's sessions in %s" % (", ".join(sorted(failing)),
-                                                    kept) if kept else ""),
+                                                    moved_to)
+                   if moved_to else ""),
                 now_utc(), out)
         if stale is not None:
             log(state_dir, "CACHE-FAULT%s %s %s in %s: %s: its tail has %s "
