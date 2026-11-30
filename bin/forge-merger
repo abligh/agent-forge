@@ -1127,6 +1127,13 @@ KEEP_LABEL = None
 # check instance on another host knows it too. None: off.
 MERGER_NEXT_LABEL = None
 KEEP_FILE = "keep.json"
+# labels.keep_trains (agent-forge #677): the default branch's tip while
+# the trains are kept on their own chain, or None. The chain and the
+# tip often have the same tree but not the same history, and a head
+# that merged the default branch since shares an old merge base with
+# the chain: merged onto it from there, it conflicts, though onto the
+# tip it merges cleanly. Set each tick by `set_main_twin`.
+MAIN_TWIN = None
 # At most this many such commits under one set of trains; more, and
 # they are cut again as before.
 KEEP_MOST = 10
@@ -6306,6 +6313,33 @@ def predict_ahead(repo, main_tip, queue, run=sh, depth=None,
     return entries
 
 
+def set_main_twin(sha):
+    """agent-forge #677: say which commit `predict_one` may take a merge
+    base from when it predicts onto a kept chain (None: none)."""
+    global MAIN_TWIN
+    MAIN_TWIN = sha
+
+
+def twin_merge(repo, graph, head, run=sh):
+    """agent-forge #677: `head` merged onto `graph` from the merge base
+    it has with MAIN_TWIN, when `graph`'s tree is MAIN_TWIN's; or None.
+    The trees being equal, the result is the tree the head's merge onto
+    the default branch's tip gives, which is what will land."""
+    if not MAIN_TWIN or MAIN_TWIN == graph:
+        return None
+    trees = git(repo, "rev-parse", graph + "^{tree}", MAIN_TWIN + "^{tree}",
+                run=run)
+    pair = trees.stdout.split() if trees.returncode == 0 else []
+    if len(pair) != 2 or pair[0] != pair[1]:
+        return None
+    base = git(repo, "merge-base", MAIN_TWIN, head, run=run)
+    if base.returncode != 0 or not base.stdout.strip():
+        return None
+    merged = git(repo, "merge-tree", "--write-tree", "--no-messages",
+                 "--merge-base", base.stdout.strip(), graph, head, run=run)
+    return merged if merged.returncode == 0 else None
+
+
 def predict_one(repo, parent, pr, restacks=None, run=sh, graph=None):
     """(entry, None) for `pr`'s head merged onto `parent`, as one of
     `predict_ahead`'s entries, its commit made (but no ref written); or
@@ -6327,6 +6361,10 @@ def predict_one(repo, parent, pr, restacks=None, run=sh, graph=None):
     graph = graph or parent
     merged = git(repo, "merge-tree", "--write-tree", "--no-messages",
                  graph, head, run=run)
+    if merged.returncode == 1:
+        # agent-forge #677: kept on the trains' chain, from the merge
+        # base the head has with the default branch.
+        merged = twin_merge(repo, graph, head, run) or merged
     restacked = None
     if merged.returncode == 1 and pr["number"] in (restacks or {}):
         # A layer still holds the lower layer's own commits, which
@@ -11173,6 +11211,7 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
                                        {}), main_tip, github, run, out)
         if train_base != main_tip:
             record["train_base"] = train_base
+    set_main_twin(main_tip if train_base != main_tip else None)
     if TRAIN_MERGE and retarget is None and AHEAD_BATCH > 1:
         last_ahead = load_json(os.path.join(state_dir, AHEAD_FILE), {})
     if TRAIN_MERGE and live and retarget is None and AHEAD_BATCH > 1:
