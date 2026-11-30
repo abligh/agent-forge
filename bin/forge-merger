@@ -9676,7 +9676,16 @@ def red_result(check_state, sha, tree=None):
 
 def step_log_tail(check_state, result, step):
     """The end of step's log for result, its stamps taken off, or ""
-    when the log can't be read."""
+    when the log can't be read. A helper host's verdict (designs/0066)
+    carries its tails itself, since its logs are on that host."""
+    tails = result.get("tails")
+    if isinstance(tails, dict):
+        text = tails.get(step)
+        if not isinstance(text, str):
+            return ""
+        text = "\n".join(text.splitlines()[-RED_TAIL_LINES:]).rstrip()
+        return "[…]\n" + text[-RED_TAIL_CHARS:] \
+            if len(text) > RED_TAIL_CHARS else text
     top, logs = (check_state or {}).get("dir"), result.get("logs")
     if not top or not logs:
         return ""
@@ -12487,7 +12496,9 @@ def load_check_state(state_dir):
     be read: every wait is then judged as without it. Its `running` is
     added here, not read from the file: [{pr, sha, started}] for each
     slot whose worker lock is held now, from the lock's line
-    (`#<pr> <sha> <started> ...`)."""
+    (`#<pr> <sha> <started> ...`), and for each head a helper host runs
+    (checks.helpers, designs/0066) whose claim hasn't lapsed, from the
+    check's `helper_running`, {pr, sha, started, host}."""
     try:
         with open(os.path.join(state_dir, "state.json")) as handle:
             got = json.load(handle)
@@ -12507,6 +12518,21 @@ def load_check_state(state_dir):
         if len(parts) >= 3 and parts[0][:1] == "#" and parts[0][1:].isdigit():
             running.append({"pr": int(parts[0][1:]), "sha": parts[1],
                             "started": parts[2]})
+    now = datetime.datetime.now(datetime.timezone.utc)
+    for entry in got.get("helper_running") or ():
+        if not isinstance(entry, dict) or not isinstance(entry.get("sha"),
+                                                         str):
+            continue
+        try:
+            until = datetime.datetime.strptime(
+                entry.get("until", ""), "%Y-%m-%dT%H:%M:%SZ").replace(
+                tzinfo=datetime.timezone.utc)
+        except (TypeError, ValueError):
+            continue
+        if until > now and isinstance(entry.get("pr"), int):
+            running.append({"pr": entry["pr"], "sha": entry["sha"],
+                            "started": entry.get("started"),
+                            "host": entry.get("host")})
     got["running"] = running
     # Where the logs that the results name live (red_steps_note).
     got["dir"] = state_dir

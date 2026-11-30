@@ -509,7 +509,12 @@ In the state directory (`--state-dir`, default
 | `stall-alert.json` | The open stall issue. |
 
 It also reads the build check's `state.json` (`--check-state`) and
-`forge-nightly`'s state. Its output goes to the log `forge-cron-run`
+`forge-nightly`'s state. With
+[`checks.helpers`](../config.md#checkshelpers), the heads helper
+hosts run count as running (the check's `helper_running`, while their
+claims' leases last), and a red hand-back quotes a helper's failed
+steps from the `tails` its verdict carries, since its logs are on
+that host. Its output goes to the log `forge-cron-run`
 keeps, `~/cron-logs/forge-merger.log` by default.
 
 ## Exit status
