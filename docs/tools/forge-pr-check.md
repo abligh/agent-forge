@@ -164,7 +164,10 @@ start oldest first. The full order, as each setting adds to it:
 4. with `max_wait_minutes`, heads that have waited that long;
 5. with `first_authors`, those agents' heads;
 6. with `merger_first` (or `test_ahead`), a head of the pull request in
-   the Merger's `next.json`;
+   the Merger's `next.json`; with no fresh `next.json`, as on an
+   instance's own host, the one open pull request carrying
+   [`labels.merger_next`](../config.md#keys), if exactly one does
+   ([designs/0043](../designs/0043-tell-every-check-instance-which-pull-request-is-first.md));
 7. with `test_ahead`, the Merger's predictions in `ahead.json`, then
    later batches' tops in spare slots;
 8. the rest, oldest first.

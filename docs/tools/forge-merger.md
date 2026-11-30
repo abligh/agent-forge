@@ -400,7 +400,12 @@ settings apply,
 `later`, `trains` and `stalled`. Every live tick writes `next.json`
 (`{"at", "pr"}`, plus `action` with `test_ahead`), naming the pull
 request it stopped at, which `forge-pr-check` reads for
-[`checks.merger_first`](../config.md#checks).
+[`checks.merger_first`](../config.md#checks). With
+[`labels.merger_next`](../config.md#keys) set, a live tick also keeps that
+label on the pull request `next.json` names and on no other open one
+(none at all when it names none or merged it), logging `MERGER-NEXT`:
+an instance of the build check on another host reads it instead
+([designs/0043](../designs/0043-tell-every-check-instance-which-pull-request-is-first.md)).
 
 Other lines worth knowing: `BUSY` (another tick holds the lock),
 `HAND-BACK-CLEARED` (a hand-back forgotten after a green rerun, or a
@@ -414,7 +419,8 @@ merges, pushes of its own merge commits (`UNION`, `RESOLVE`,
 `STACK-UPDATE`, with a lease on the head it judged), the train tops
 an instance with `tier: "train"` checks (`TRAIN-TOPS`), base changes
 (`RETARGET`, `RESYNC`), CI re-runs, comments (hand-backs, holds,
-updates), issue closes, and the stall issue and its label. It never
+updates), issue closes, the stall issue and its label, and
+`labels.merger_next` on its front pull request. It never
 approves and never posts the build check's status.
 
 ## State and logs
