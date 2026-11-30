@@ -52,6 +52,11 @@ defaults to the last `--hours` (24) up to now.
   each quick run's CPU time over its steps (`quick_cpu`), from the
   same `step_cpu` as `cpu_all`, and, with `stats.part_line`, each
   step's parts as its log says them (`steps_parts`, agent-forge #548);
+- where red runs went red (`red_steps`, agent-forge #687): over the
+  red runs of each tier that finished in the window, from each
+  verdict's `red_at`, the seconds into the run its first failed step
+  failed and the seconds the run went on after that, overall and by
+  that step. Shown only when some red run has one;
 - red train tops per merge (`red_train_tops_per_merge`, designs/0055):
   the Merger's predictions (a train's or batch's top) whose run went
   red, over the merges in the window. Each is a red no head's own check
@@ -897,6 +902,75 @@ def scoped_stats(results, since, until):
     return {"runs": summary(took), "seconds": sum(took)}
 
 
+def red_steps_stats(results, since, until):
+    """agent-forge #687: by tier ("quick", "full"), the red runs that
+    finished in the window and say where they went red (`red_at`):
+    `runs`, `before` and `after` (summaries of the seconds into the run
+    its first failed step failed, and the seconds it went on after
+    that), and `steps`, the same by that step. None when no red run
+    says."""
+    got = {}
+    for result in (results or {}).values():
+        if not isinstance(result, dict) or result.get("ok"):
+            continue
+        red = result.get("red_at")
+        if not isinstance(red, dict) or not isinstance(
+                red.get("step"), str):
+            continue
+        before, after = red.get("before"), red.get("after")
+        if not all(isinstance(v, (int, float)) and not isinstance(v, bool)
+                   for v in (before, after)):
+            continue
+        try:
+            when = parse_time(result["finished"])
+        except (KeyError, TypeError, ValueError, AttributeError):
+            continue
+        if not since <= when < until:
+            continue
+        tier = "quick" if result.get("tier") == "quick" else "full"
+        into = got.setdefault(tier, {"before": [], "after": [],
+                                     "steps": {}})
+        into["before"].append(before)
+        into["after"].append(after)
+        step = into["steps"].setdefault(red["step"],
+                                        {"before": [], "after": []})
+        step["before"].append(before)
+        step["after"].append(after)
+    if not got:
+        return None
+    return {tier: {"runs": len(v["before"]), "before": summary(v["before"]),
+                   "after": summary(v["after"]),
+                   "steps": {name: {"runs": len(s["before"]),
+                                    "before": summary(s["before"]),
+                                    "after": summary(s["after"])}
+                             for name, s in sorted(
+                                 v["steps"].items(),
+                                 key=lambda kv: (-len(kv[1]["before"]),
+                                                 kv[0]))}}
+            for tier, v in sorted(got.items())}
+
+
+def red_steps_text(red_steps, top=6):
+    """The report's lines for where red runs went red (agent-forge
+    #687), a tier a line, its most frequent first failed steps first."""
+    lines = []
+    for tier in TIER_NAMES:
+        got = (red_steps or {}).get(tier)
+        if not got:
+            continue
+        steps = ", ".join(
+            "%s %d (median %s in, %s after)" % (
+                name, s["runs"], seconds_text(s["before"]["median"]),
+                seconds_text(s["after"]["median"]))
+            for name, s in list(got["steps"].items())[:top])
+        lines.append("  %s reds' first failed step: %d runs, failed "
+                     "median %s in, then median %s after it; %s" % (
+                         tier, got["runs"],
+                         seconds_text(got["before"]["median"]),
+                         seconds_text(got["after"]["median"]), steps))
+    return lines
+
+
 def scoped_text(scoped):
     """The report's line for the scoped steps, or None when none ran."""
     runs = scoped["runs"]
@@ -1013,6 +1087,7 @@ def report(name, since, until, check, queue, approval, authors,
     if units_selected_text(check.get("units_selected")):
         lines.append(units_selected_text(check["units_selected"]))
     lines += tiers_text(check.get("tiers"))
+    lines += red_steps_text(check.get("red_steps"))
     if check.get("red_train_tops_per_merge") is not None:
         lines.append("  red train tops per merge: %.2f (%d red)" % (
             check["red_train_tops_per_merge"],
@@ -1155,6 +1230,7 @@ def main(argv=None, out=print, environ=None, now=None,
         results, since, until, pr_dir,
         project.section("stats").get("part_line"))
     check["scoped"] = scoped_stats(results, since, until)
+    check["red_steps"] = red_steps_stats(results, since, until)
     check["units_selected"] = units_selected_stats(
         results, since, until, pr_dir)
     queue = queue_stats(records, since, until)

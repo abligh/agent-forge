@@ -1636,6 +1636,21 @@ class Worker(StateCase):
         self.assertIn("    | it broke", self.lines)
         self.assertEqual(self.lines.count("    | it broke"), 2)
 
+    def test_red_records_its_first_failed_step_and_when(self):
+        # agent-forge #687: which step a red run failed at, how far in,
+        # and how long it went on after.
+        self.queue()
+        self.assertEqual(self.work(self.run_for(failing=("vet", "test"))), 1)
+        red = self.state()["results"][SHA_A]["red_at"]
+        self.assertEqual(red["step"], "vet")
+        self.assertGreaterEqual(red["before"], 0)
+        self.assertGreaterEqual(red["after"], 0)
+
+    def test_green_records_no_red_at(self):
+        self.queue()
+        self.assertEqual(self.work(self.run_for()), 0)
+        self.assertNotIn("red_at", self.state()["results"][SHA_A])
+
     def test_the_steps_run_in_the_worktree_without_a_token(self):
         self.queue()
         run = self.run_for()
@@ -4599,3 +4614,21 @@ class ApprovedFirst(StateCase):
         self.assertEqual(self.spawned[0][1], SHA_B)
         self.assertTrue(self.lines[-1].endswith(", first: it is approved"),
                         self.lines[-1])
+
+
+class RedAt(unittest.TestCase):
+    # agent-forge #687: the first failed step, by when it ended.
+
+    def test_the_step_that_failed_first(self):
+        results = [{"name": "build", "rc": 0, "ended": 110.0},
+                   {"name": "tests", "rc": 1, "ended": 160.0},
+                   {"name": "clippy", "rc": 1, "ended": 130.0}]
+        self.assertEqual(pc.red_at(results, 100.0, 90.0),
+                         {"step": "clippy", "before": 30.0, "after": 60.0})
+
+    def test_none_for_a_green_run(self):
+        self.assertIsNone(pc.red_at(
+            [{"name": "build", "rc": 0, "ended": 110.0}], 100.0, 10.0))
+
+    def test_none_when_no_failed_step_says_when(self):
+        self.assertIsNone(pc.red_at([{"name": "tests", "rc": 1}], 0.0, 5.0))
