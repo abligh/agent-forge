@@ -15,6 +15,8 @@ It never merges on its own judgment: it merges what reviewers approved.
     forge-merger [--dry-run] [--state-dir DIR] [--checkout DIR]
                  [--check-state DIR]
     forge-merger --ready PR [--checkout DIR]
+    forge-merger --batch-report [--hours H] [--state-dir DIR]
+                 [--checkout DIR]
 
 It is normally run in two ways at once, both through
 [forge-cron-run](forge-cron-run.md), which keeps the cron checkout at
@@ -54,6 +56,8 @@ It needs `git` (2.38 or later, for `git merge-tree --write-tree`),
 | `--checkout DIR` | `$FORGE_CRON_CHECKOUT` | The cron checkout, kept at the default branch. Its configuration is the one used, and gate tools run there. With neither, it prints `NO-REPO` and exits 2. |
 | `--ready PR` | off | Say whether pull request PR may be merged by hand now ([`merge.mode`](../config.md#mergemode) `manual`), and do nothing else: `READY #N` and exit 0, or `NOT READY #N: <why>; <why>` and exit 1, from what holds it: not open, a draft, `checks.context` not green by its poster on the head, the CI workflow not passed, the default branch's tip not in its history, a `Blocked-by:` item still open, a code owner's word missing (with `merge.code_owners`), an area's reviewer's approval missing (with `merge.area_reviewers`). Reads GitHub as `GH_TOKEN`, else as `merge.read_as` or the Merger's App. |
 | `--check-state DIR` | `~/.local/state/agent-forge/<project>/pr-check` | The build check's state directory. Read only with [`merge.queued_stall_minutes`](../config.md#mergequeued_stall_minutes) or `merge.test_ahead.batch` above 1. |
+| `--batch-report` | off | Print the batch report (see [The batch report](#the-batch-report)) from `batches.jsonl` and do nothing else: no lock, no token, nothing written. Exit 0. |
+| `--hours H` | `24` | With `--batch-report`, how many hours of batches it reads. Above 0, else `BAD-HOURS` and exit 2. |
 
 ## Environment
 
@@ -362,6 +366,52 @@ head`): the check hands it back when it reaches it.
   the instance answers anything, and goes on without them
   (`INSTANCE-LATE`, `instance-late.json`).
 
+### The batch report
+
+With `batch` above 1, each live tick follows the batches
+([designs/0035](../designs/0035-batches-take-stacks-run-side-by-side-and-size-themselves.md)
+part 3) and appends one line to `batches.jsonl` when one ends,
+logging `BATCH-DONE #a..#b: N tried, top green|red, M merged in R
+runs; handed back #n`. A batch is followed from the first tick its
+top has a verdict. It ends when none of its members is still queued,
+or when the batch in `ahead.json` is no longer made of its members
+alone: a green batch once its members have merged, a red one once its
+search ends. The line says `at` (when it ended), `started`, `size`,
+`members`, `top` (its top's tree), `green` (its top's verdict),
+`merged`, `runs` (its top's and its search's cut points' with a
+verdict), `handed_back`, `left` (members neither merged nor handed
+back), `main_red` (the default branch's own check was red meanwhile)
+and `flake` (a run of it was green and red both, a red step turned
+green on its retry, or every member of a red batch merged). Nothing
+reads it but the report, so it changes no order. `batch-track.json`
+holds the batch being followed.
+
+`forge-merger --batch-report` reads the last `--hours` of those lines
+and prints:
+
+* how many ended, and how many it leaves out because the default
+  branch was red or a run flaked, since then every pull request looks
+  red at once;
+* each size tried, with how many of its batches were green;
+* the red rate q per pull request, fitted by maximum likelihood: a
+  batch of N is green with probability (1 - q)^N;
+* for batch sizes 2, 3, 4, 5, 6, 8, 12, 16 and the configured `batch`,
+  a simulation of 100,000 pull requests through the queue at that q,
+  under the Merger's rules (the top runs; a red one's prefixes are
+  searched `search_cuts` at a time, merging the longest green prefix as
+  it goes, and the one red on its own is handed back), as a table:
+  runs per pull request (retests included: what the hosts spend), the
+  wait in runs from a pull request's first run to its merge or
+  hand-back, mean and 90th percentile (what its author sees), and how
+  many runs each pull request was in (a flaky test catches one tested
+  more often);
+* the best size: the fewest runs per pull request among the sizes
+  whose 90th-percentile wait is within
+  [`merge.test_ahead.wait_runs`](../config.md#mergetest_ahead) (default
+  6), and the configured `batch` beside it.
+
+It only reports. The Merger doesn't choose its size from it.
+
 The pull requests that fix a red default branch, and whether a red is
 only the default branch's, come from the build check's state. That is
 read only with `merge.queued_stall_minutes` or `test_ahead.batch`
@@ -443,6 +493,7 @@ In the state directory (`--state-dir`, default
 | `waiting.json` | Since when it has waited on which head. |
 | `greens.json` | Commits found green (`own_head_green`). |
 | `checked.json`, `suspects.json`, `red-suspects.json`, `trains-dry.json` | Batch checks, suspects and dry-run trains. |
+| `batches.jsonl`, `batch-track.json` | One line per batch as it ends, and the batch being followed ([The batch report](#the-batch-report)). |
 | `stacks.json`, `merged-elsewhere.json`, `restacked.json`, `stack-updated.json` | Stacks. |
 | `waiting-since.json`, `right-of-way.json` | `age_first` and `right_of_way` (with a `dry-run-` prefix for a dry run). |
 | `resolved.json`, `resolve-checked.json`, `unioned.json` | `merge.resolve` and its `union`. |
