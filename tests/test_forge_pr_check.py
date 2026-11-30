@@ -2436,6 +2436,27 @@ class Main(StateCase):
         self.assertEqual(self.spawned, [
             (self.state_dir, SHA_A, 7, False, 1, self.checkout)])
 
+    def test_a_tick_thaws_untimed_work_first(self):
+        # designs/0020's safety net; thaw_untimed: test_forge_pr_check_thaw.
+        data = example()
+        data["quiet"] = {"dir": os.path.join(self._tmp.name, "quiet"),
+                         "untimed": {"enabled": True}}
+        self.write_config(data)
+        order = []
+        with mock.patch.object(pc, "thaw_untimed", side_effect=lambda *a:
+                               order.append("thaw")) as thaw, \
+                mock.patch.object(pc, "tick", side_effect=lambda *a, **k:
+                                  order.append("tick") or 0):
+            self.main()
+        self.assertEqual(order, ["thaw", "tick"])
+        self.assertEqual(thaw.call_args.args[0], data["quiet"])
+
+    def test_a_worker_thaws_nothing(self):
+        with mock.patch.object(pc, "thaw_untimed") as thaw, \
+                mock.patch.object(pc, "worker", return_value=0):
+            self.main("--worker", SHA_A, "--pr", "7")
+        thaw.assert_not_called()
+
     def test_the_slots_come_from_the_environment(self):
         with mock.patch.object(pc, "tick", return_value=0) as tick:
             self.main(environ={"FORGE_PR_CHECK_SLOTS": "4"})
