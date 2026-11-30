@@ -823,6 +823,23 @@ class IssueRules(unittest.TestCase):
         self.assertTurn(d, "LeadDev", 10, T2)
         self.assertEqual(d["line"], "#22 example-owner answered (comment 6088707208)")
 
+    def test_10_issue_637_another_agents_newer_ask_is_unanswered(self):
+        # The owner answered an earlier ask; another agent then asked
+        # again on LeadDev's issue. That answer isn't to this ask.
+        d = decide_issue(issue_node(
+            labels=["Status:waiting-owner", "Owner:LeadDev"],
+            comments=[comment(LEADDEV, T1, "v1?", 1),
+                      comment(OWNER, T2, "Approved", 2),
+                      comment(REVIEWER, T3, "v2?", 3)]))
+        self.assertNotEqual(d["rule"], 10, d)
+        d = decide_issue(issue_node(
+            labels=["Status:waiting-owner", "Owner:LeadDev"],
+            comments=[comment(LEADDEV, T1, "v1?", 1),
+                      comment(OWNER, T2, "Approved", 2),
+                      comment(REVIEWER, T3, "v2?", 3),
+                      comment(OWNER, "2026-10-09T13:30:00Z", "v2 approved", 4)]))
+        self.assertTurn(d, "LeadDev", 10, "2026-10-09T13:30:00Z")
+
     def test_10_the_owner_label_wins_over_the_author(self):
         d = decide_issue(issue_node(
             author=REVIEWER, labels=["Status:waiting-owner", "Owner:LeadDev"],
