@@ -65,6 +65,17 @@ class Check(unittest.TestCase):
         data["merge"]["test_ahead"] = {"later_first": -1}
         self.assertEqual(len(config.check(data)), 1)
 
+    def test_test_ahead_wait_runs_is_at_least_1(self):
+        # designs/0035 part 3: forge-merger --batch-report's limit.
+        data = example()
+        data.setdefault("merge", {})["test_ahead"] = {"wait_runs": 4}
+        self.assertEqual(config.check(data), [])
+        data["merge"]["test_ahead"]["wait_runs"] = 0
+        self.assertEqual(config.check(data), [
+            "merge.test_ahead.wait_runs must be at least 1"])
+        data["merge"]["test_ahead"]["wait_runs"] = "4"
+        self.assertEqual(len(config.check(data)), 1)
+
     def test_test_ahead_search_cuts_is_1_to_8_and_not_bound_by_batch(self):
         # agent-forge #454: batches 2 x batch 16 fills depth 31, yet a
         # search may still run 3 cut points.

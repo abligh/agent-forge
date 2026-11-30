@@ -589,6 +589,15 @@ suspects are left and every one merged, the first red was flaky:
 `BATCH-FLAKE #a..#b: every suspect merged green; the red top's tree
 <tree> was a flake`.
 
+**Each batch's outcome is recorded** (designs/0035 part 3). A live tick
+follows the batch from the first tick its top has a verdict and, when
+it ends, appends one line to batches.jsonl (size, top's verdict,
+merged, runs, handed back, whether the default branch was red or a run
+flaked) and logs `BATCH-DONE #a..#b: ...`. `--batch-report` fits the
+pull requests' red rate to the last `--hours` of them, simulates the
+queue for each batch size and names the best within
+`merge.test_ahead.wait_runs`; it only reports.
+
 **A red that is only the base's names no suspect** (designs/0011,
 amendment). When every step a batch top's tree failed also failed in
 the default branch's own run of the base it was predicted on, the top
@@ -887,6 +896,7 @@ import importlib.util
 import json
 import math
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -1178,6 +1188,9 @@ AHEAD_BATCHES = 1
 # bound by `batches` x `batch`, so a project with big trains can still
 # search with several cut points in its spare slots.
 SEARCH_CUTS = None
+# merge.test_ahead.wait_runs (designs/0035 part 3): `--batch-report`'s
+# limit on a pull request's 90th-percentile wait, in runs.
+WAIT_RUNS = 6
 # merge.test_ahead.bypass_search (designs/0060): while a red train's
 # search runs, one train of pull requests that are not suspects, nor
 # stacked on one, is cut on the default branch's tip, said in
@@ -1610,7 +1623,7 @@ def configure(project):
     global UNION, RESOLVE_SLOTS, RESOLVE_SLOT_MINUTES, RESOLVE_SLOT_ON
     global SAID_AUTHOR, SAID_APPROVALS, UPDATE_ONCE, CI_NEVER_STARTED
     global QUEUED_STALL_AFTER, READ_AS, AHEAD_STACKS, AHEAD_BATCHES, \
-        SEARCH_CUTS, WINDOW
+        SEARCH_CUTS, WINDOW, WAIT_RUNS
     global AGE_FIRST, PREDICT_RESTACKED, ONCE_PER_HEAD, ROW_WHILE_ELIGIBLE
     global FIXED_ORDER, GREEN_BATCH_FIRST, RED_SUSPECT_OUT, UNSTABLE_AFTER
     global UNSTABLE_BATCHES, TELL_BOARDED, AREAS, AREA_IGNORE, AREA_TELL
@@ -1689,6 +1702,7 @@ def configure(project):
     AHEAD_BATCH = (ahead or {}).get("batch", 1)
     AHEAD_BATCHES = (ahead or {}).get("batches", 1)
     SEARCH_CUTS = (ahead or {}).get("search_cuts")
+    WAIT_RUNS = (ahead or {}).get("wait_runs", DEFAULT_WAIT_RUNS)
     WINDOW = (ahead or {}).get("window")
     WINDOW = WINDOW if isinstance(WINDOW, dict) \
         and isinstance(WINDOW.get("floor"), int) else None
@@ -11943,6 +11957,10 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
                     if TRAIN_GATED and sizes and not searching else [])
                     + ([probe] if probe else []), github, out, run)
             save_json(os.path.join(state_dir, AHEAD_FILE), said_ahead)
+    if live and TEST_AHEAD and AHEAD_BATCH > 1:
+        # designs/0035 part 3: each batch's outcome.
+        note_batches(state_dir, record, check_state, open_numbers, main_tip,
+                     out)
     with open(os.path.join(state_dir, name), "a") as handle:
         handle.write(json.dumps(record, sort_keys=True) + "\n")
     out("%s %d eligible, %d approved but held; %s" % (
@@ -11970,6 +11988,342 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
         tell_stall(state_dir, github, stalled, record["decisions"], when,
                    send, out, (waiting or {}).get("reason"))
     return record
+
+
+# designs/0035 part 3: each batch's outcome, one JSON line per batch
+# in the state directory, for `--batch-report`.
+BATCHES_FILE = "batches.jsonl"
+# The batch being followed, the last tick's batch, and the tops of the
+# batches already written (so none is written twice).
+BATCH_TRACK_FILE = "batch-track.json"
+BATCH_TRACK_CLOSED = 20
+# `--batch-report`: the hours of outcomes read, the batch sizes
+# simulated, and how many pull requests each simulation takes through
+# the queue.
+DEFAULT_REPORT_HOURS = 24
+DEFAULT_WAIT_RUNS = 6
+REPORT_SIZES = (2, 3, 4, 5, 6, 8, 12, 16)
+REPORT_PRS = 100000
+
+
+def ahead_batch(ahead):
+    """(members, top, searching, tops) for `ahead.json`'s current
+    batch: its pull requests in order, its top's tree, whether it is a
+    red batch's search (`suspects`), and the tops of it and of its
+    `later` batches (a search's cut points). ([], None, False, []) when
+    it names none."""
+    batch = (ahead or {}).get("batch")
+    if not isinstance(batch, dict) or not batch.get("trees"):
+        return [], None, False, []
+    entries = [e for e in (ahead.get("entries") or ())
+               if isinstance(e, dict)]
+    size = batch.get("size") or len(batch["trees"])
+    tops = [batch["trees"][-1]] + [
+        b["trees"][-1] for b in ahead.get("later") or ()
+        if isinstance(b, dict) and b.get("trees")]
+    return ([e["pr"] for e in entries[:size]], batch["trees"][-1],
+            batch.get("suspects") is True, tops)
+
+
+def flaky_tree(check_state, tree):
+    """Whether the build check's runs of `tree` were flaky: green and
+    red both (logged `FLAKE`), or a red step run again
+    (`merge.test_ahead.retry_red`)."""
+    results = [r for r in ((check_state or {}).get("results") or {}).values()
+               if isinstance(r, dict) and r.get("tree") == tree
+               and not r.get("covered")]
+    return len({r.get("ok") is True for r in results}) > 1 \
+        or any(r.get("retried") for r in results)
+
+
+def track_batch(track, ahead, decisions, open_numbers, verdict, main_red,
+                flaky, at):
+    """One tick's step in following batches (designs/0035 part 3, item
+    2). `track` is batch-track.json's content, `ahead` the tick's
+    ahead.json, `decisions` the tick's, `verdict(tree)` the build
+    check's (True, False or None), `main_red` whether the default
+    branch's own check is red now and `flaky(tree)` whether a run of a
+    tree flaked. Returns (track, done): `done` the lines of the batches
+    that ended this tick.
+
+    A batch is followed from the first tick its top has a verdict: the
+    last tick's batch if its top has one now, else this tick's. Its
+    runs are its top's and, while it is searched, each cut point's
+    whose tree has a verdict, then or on a later tick. It ends once none of its members is left
+    queued, or when the batch ahead.json names is no longer made of
+    them alone (a green batch merging, or a red one's search): what is
+    left of it is then `left`."""
+    track = track if isinstance(track, dict) else {}
+    members, top, searching, tops = ahead_batch(ahead)
+    merged = {d.get("pr") for d in decisions
+              if d.get("action") == "MERGE" and d.get("result") == "done"}
+    handed = {d.get("pr") for d in decisions
+              if d.get("action") == "HAND-BACK"
+              and not str(d.get("result") or "").startswith("refused")}
+    closed = list(track.get("closed") or ())
+    batch = track.get("open")
+    if not isinstance(batch, dict):
+        batch = None
+        seen = track.get("seen")
+        here = {"members": members, "top": top} \
+            if top and not searching else None
+        for was in (seen, here):
+            if not isinstance(was, dict) or not was.get("top") \
+                    or not was.get("members") or was["top"] in closed:
+                continue
+            green = verdict(was["top"])
+            if green is None:
+                continue
+            batch = {"started": at, "members": list(was["members"]),
+                     "top": was["top"], "green": green,
+                     "runs": [was["top"]], "merged": [], "handed_back": [],
+                     "main_red": False}
+            break
+    done = []
+    if batch is not None:
+        mine = set(batch["members"])
+        batch["merged"] += sorted(n for n in merged & mine
+                                  if n not in batch["merged"])
+        batch["handed_back"] += sorted(
+            n for n in handed & mine
+            if n not in batch["handed_back"] and n not in batch["merged"])
+        batch["main_red"] = bool(batch["main_red"] or main_red)
+        if searching:
+            # A cut point's verdict lands on a later tick, when the
+            # search has moved on: each is kept until it has one.
+            batch["probes"] = list(batch.get("probes") or ()) + [
+                t for t in tops if t not in (batch.get("probes") or ())]
+        batch["runs"] += [t for t in batch.get("probes") or ()
+                          if t not in batch["runs"]
+                          and verdict(t) is not None]
+        left = [n for n in batch["members"] if n not in batch["merged"]
+                and n not in batch["handed_back"]]
+        queued = [n for n in left if n in open_numbers]
+        now = [n for n in members if n not in batch["merged"]]
+        if not (queued and now and set(now) <= set(queued)
+                and searching == (batch["green"] is False)):
+            flake = any(flaky(t) for t in batch["runs"]) or (
+                batch["green"] is False and not batch["handed_back"]
+                and len(batch["merged"]) == len(batch["members"]))
+            done.append({
+                "at": at, "started": batch["started"],
+                "size": len(batch["members"]),
+                "members": batch["members"], "top": batch["top"],
+                "green": batch["green"], "merged": len(batch["merged"]),
+                "runs": len(batch["runs"]),
+                "handed_back": batch["handed_back"], "left": left,
+                "main_red": batch["main_red"], "flake": flake})
+            closed = (closed + [batch["top"]])[-BATCH_TRACK_CLOSED:]
+            batch = None
+    return {"open": batch,
+            "seen": {"members": members, "top": top}
+            if top and not searching else None,
+            "closed": closed}, done
+
+
+def note_batches(state_dir, record, check_state, open_numbers, main_tip,
+                 out=print):
+    """Follow the batches a live tick sees (`track_batch`) and append
+    each that ended to batches.jsonl, logging `BATCH-DONE`."""
+    path = os.path.join(state_dir, BATCH_TRACK_FILE)
+    track, done = track_batch(
+        load_json(path, {}), load_json(os.path.join(state_dir, AHEAD_FILE),
+                                       {}),
+        [d for d in record.get("decisions") or () if isinstance(d, dict)],
+        open_numbers,
+        lambda tree: None if tree_base_red(check_state, tree, main_tip)
+        else tree_verdict(check_state, tree),
+        bool(((check_state or {}).get("main_red") or {}).get("issue")),
+        lambda tree: flaky_tree(check_state, tree), record["at"])
+    save_json(path, track)
+    if done:
+        with open(os.path.join(state_dir, BATCHES_FILE), "a") as handle:
+            for line in done:
+                handle.write(json.dumps(line, sort_keys=True) + "\n")
+    for line in done:
+        out("BATCH-DONE #%s..#%s: %d tried, top %s, %d merged in %d run%s%s"
+            % (line["members"][0], line["members"][-1], line["size"],
+               "green" if line["green"] else "red", line["merged"],
+               line["runs"], "" if line["runs"] == 1 else "s",
+               "; handed back " + " ".join(
+                   "#%d" % n for n in line["handed_back"])
+               if line["handed_back"] else ""))
+    return done
+
+
+def counted_batches(lines):
+    """(counted, main_red, flaky): batches.jsonl's lines split into
+    those the red rate is fitted to and those left out because the
+    default branch was red, or a run flaked (designs/0035 part 3, item
+    3)."""
+    counted, red, flaky = [], [], []
+    for line in lines:
+        size = line.get("size")
+        if not isinstance(size, int) or isinstance(size, bool) or size < 1 \
+                or not isinstance(line.get("green"), bool):
+            continue
+        if line.get("main_red"):
+            red.append(line)
+        elif line.get("flake"):
+            flaky.append(line)
+        else:
+            counted.append(line)
+    return counted, red, flaky
+
+
+def fit_red_rate(batches):
+    """The maximum-likelihood q, the chance that one pull request is
+    red, from batches of (size, green): a batch of N is green with
+    probability (1 - q)^N. 0.0 when none was red; None when there are
+    none. The log-likelihood is concave in q, so a ternary search
+    finds it."""
+    batches = [(n, g) for n, g in batches if n >= 1]
+    if not batches:
+        return None
+    if all(g for _, g in batches):
+        return 0.0
+
+    def loglik(q):
+        total = 0.0
+        for n, green in batches:
+            if green:
+                total += n * math.log(1 - q)
+            else:
+                total += math.log(1 - (1 - q) ** n)
+        return total
+
+    low, high = 1e-9, 1 - 1e-9
+    for _ in range(200):
+        a, b = low + (high - low) / 3, high - (high - low) / 3
+        if loglik(a) < loglik(b):
+            low = a
+        else:
+            high = b
+    return (low + high) / 2
+
+
+def simulate_batches(q, size, cuts=1, prs=REPORT_PRS, seed=0):
+    """The queue under the Merger's rules, for pull requests each red
+    with probability `q`, in batches of `size` (designs/0035 part 3,
+    item 4): a batch's top runs; green, every member merges; red, its
+    members are suspects whose prefixes are tested `cuts` at a time
+    (`suspect_cuts`, as the search does), the longest green prefix
+    merging as it goes, those past the shortest red prefix going back
+    to the front of the queue, until one is red on its own and is
+    handed back. A round is one run, or `cuts` side by side. Returns
+    {"runs_per_pr", "wait_mean", "wait_p90", "in_mean"} over the first
+    `prs` pull requests to leave: the runs spent per pull request, the
+    rounds from a pull request's first run to its merge or hand-back
+    (counting both), and how many runs it was in."""
+    rng = random.Random(seed)
+    red, first, runs_in = [], {}, {}
+    queue, waits, ins = [], [], []
+    rounds = runs = 0
+
+    def leave(number):
+        waits.append(rounds - first[number] + 1)
+        ins.append(runs_in[number])
+
+    def run_prefix(batch, k):
+        for number in batch[:k]:
+            first.setdefault(number, rounds)
+            runs_in[number] = runs_in.get(number, 0) + 1
+        return not any(red[n] for n in batch[:k])
+
+    while len(waits) < prs:
+        while len(queue) < size:
+            queue.append(len(red))
+            red.append(rng.random() < q)
+        batch, queue = queue[:size], queue[size:]
+        rounds += 1
+        runs += 1
+        if run_prefix(batch, len(batch)):
+            for number in batch:
+                leave(number)
+            continue
+        known = {len(batch): False}
+        while True:
+            trees = list(range(len(batch)))
+            green, bad, todo = suspect_cuts(
+                trees, lambda t: known.get(t + 1), 2, runs=cuts)
+            for number in batch[:green]:
+                leave(number)
+            queue = batch[bad:] + queue
+            batch = batch[green:bad]
+            if len(batch) == 1:
+                leave(batch[0])
+                break
+            known = {len(batch): False}
+            rounds += 1
+            for k in todo:
+                runs += 1
+                known[k - green] = run_prefix(batch, k - green)
+    waits.sort()
+    return {"runs_per_pr": runs / len(waits),
+            "wait_mean": sum(waits) / len(waits),
+            "wait_p90": waits[int(0.9 * len(waits)) - 1],
+            "in_mean": sum(ins) / len(ins)}
+
+
+def best_size(figures, wait_runs):
+    """The size with the fewest runs per pull request whose
+    90th-percentile wait is within `wait_runs`, the smaller on a tie;
+    None when no size's is (designs/0035 part 3, item 5)."""
+    fit = [(f["runs_per_pr"], size) for size, f in figures.items()
+           if f["wait_p90"] <= wait_runs]
+    return min(fit)[1] if fit else None
+
+
+def batch_report(state_dir, now, hours=DEFAULT_REPORT_HOURS, out=print,
+                 prs=REPORT_PRS):
+    """`--batch-report`: the red rate fitted to the last `hours` of
+    batches.jsonl and, for each size, the simulated runs per pull
+    request, wait and runs each pull request was in, then the best
+    size (designs/0035 part 3). Reads only; returns the exit status."""
+    lines = recent_records(os.path.join(state_dir, BATCHES_FILE),
+                           now - datetime.timedelta(hours=hours))
+    counted, red, flaky = counted_batches(lines)
+    out("BATCH-REPORT: %d batch%s ended in the last %g hours; %d counted, "
+        "%d left out while %s was red, %d with a flaky run" % (
+            len(lines), "" if len(lines) == 1 else "es", hours,
+            len(counted), len(red), MAIN, len(flaky)))
+    sizes = {}
+    for line in counted:
+        tried = sizes.setdefault(line["size"], [0, 0])
+        tried[0] += 1
+        tried[1] += line["green"] is True
+    for size in sorted(sizes):
+        out("  tried %d: %d batch%s, %d green" % (
+            size, sizes[size][0], "" if sizes[size][0] == 1 else "es",
+            sizes[size][1]))
+    q = fit_red_rate([(line["size"], line["green"]) for line in counted])
+    if q is None:
+        out("No batch to fit the red rate to; nothing to simulate.")
+        return 0
+    out("Red rate per pull request (maximum likelihood): %.1f%%%s" % (
+        100 * q, "" if any(line["green"] for line in counted)
+        else " (every batch was red)"))
+    cuts = search_runs()
+    figures = {}
+    out("| batch | runs per pull request | wait in runs, mean (p90) | "
+        "runs each pull request was in |")
+    out("| --- | --- | --- | --- |")
+    for size in sorted(set(REPORT_SIZES) | {max(AHEAD_BATCH, 2)}):
+        f = figures[size] = simulate_batches(q, size, cuts, prs)
+        out("| %d | %.2f | %.1f (%d) | %.2f |" % (
+            size, f["runs_per_pr"], f["wait_mean"], f["wait_p90"],
+            f["in_mean"]))
+    best = best_size(figures, WAIT_RUNS)
+    if best is None:
+        out("No size keeps the 90th-percentile wait within %d runs "
+            "(merge.test_ahead.wait_runs)." % WAIT_RUNS)
+    else:
+        f = figures[best]
+        out("Best size: %d (%.2f runs per pull request, wait %.1f (%d) "
+            "within %d runs); merge.test_ahead.batch is %d." % (
+                best, f["runs_per_pr"], f["wait_mean"], f["wait_p90"],
+                WAIT_RUNS, AHEAD_BATCH))
+    return 0
 
 
 def mint(project, agent):
@@ -12041,6 +12395,13 @@ def main(argv=None, run=sh, out=print, environ=None, mint=mint,
                         help="the build check's state directory, read for "
                         "merge.queued_stall_minutes (default "
                         "~/.local/state/agent-forge/<project>/pr-check)")
+    parser.add_argument("--batch-report", action="store_true",
+                        help="fit the red rate to the batches recorded in "
+                        "batches.jsonl, simulate each batch size, print the "
+                        "best, and change nothing (designs/0035 part 3)")
+    parser.add_argument("--hours", type=float, default=DEFAULT_REPORT_HOURS,
+                        help="with --batch-report, the hours of batches "
+                        "read (default %d)" % DEFAULT_REPORT_HOURS)
     args = parser.parse_args(argv)
     if not args.checkout:
         out("NO-REPO: no --checkout, and FORGE_CRON_CHECKOUT is not set")
@@ -12074,6 +12435,11 @@ def main(argv=None, run=sh, out=print, environ=None, mint=mint,
     NIGHTLY_FIXES = nightly.fixes(project, environ)
     state_dir = args.state_dir or locks.state_dir(project.name, "merger",
                                                   environ)
+    if args.batch_report:
+        if args.hours <= 0:
+            out("BAD-HOURS: --hours must be above 0")
+            return 2
+        return batch_report(state_dir, now_utc(), args.hours, out)
     os.makedirs(state_dir, exist_ok=True)
     lock = locks.try_lock(os.path.join(state_dir, "lock"), str(os.getpid()))
     if lock is None:
