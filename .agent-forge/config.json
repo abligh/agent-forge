@@ -83,5 +83,48 @@
       "slug": "xmppengineeramonagent",
       "key": "XMPPEngineer.pem"
     }
+  },
+  "receiver": {
+    "address": "0.0.0.0",
+    "port": 8790,
+    "path": "/agent-forge-hook",
+    "secret_file": "~/.config/agent-forge/agent-forge/receiver-secret",
+    "ticks": {
+      "pull_request": [
+        [
+          "forge-pr-check",
+          "--post"
+        ],
+        [
+          "forge-merger"
+        ]
+      ],
+      "pull_request_review": [
+        [
+          "forge-merger"
+        ]
+      ],
+      "status": [
+        [
+          "forge-merger"
+        ]
+      ],
+      "check_suite": [
+        [
+          "forge-merger"
+        ]
+      ],
+      "push": [
+        [
+          "forge-merger"
+        ]
+      ]
+    },
+    "route": [
+      "forge-router",
+      "--send",
+      "--only",
+      "{items}"
+    ]
   }
 }
