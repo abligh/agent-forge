@@ -9318,7 +9318,8 @@ def merged_only_known_main(pr, entry, repo, main_tip, run=sh):
     """Whether `pr`'s head is the red suspect `entry`'s head brought up
     to date (`update_walk`) with nothing of the default branch newer
     than the tip it was found red with (`entry["main"]`): each merge's
-    second parent is that tip or an ancestor of it. An entry without
+    second parent is that tip or an ancestor of it, and each merge is
+    the clean merge of its parents (`clean_merge`). An entry without
     `main` only needs the walk, as before agent-forge #638."""
     walk = update_walk(pr, repo, main_tip, run)
     if entry["head"] not in walk[1:]:
@@ -9333,7 +9334,23 @@ def merged_only_known_main(pr, entry, repo, main_tip, run=sh):
                 repo, "merge-base", "--is-ancestor", parents[2], red_main,
                 run=run).returncode != 0:
             return False
+        if not clean_merge(repo, merge, parents[1:], run):
+            return False
     return True
+
+
+def clean_merge(repo, merge, parents, run=sh):
+    """Whether `merge`'s tree is what `git merge-tree` makes of its
+    `parents`, in their order: a merge that also changes something, or
+    resolves a conflict, carries the author's own work, which is new
+    evidence. On one project on 2026-11-30 an author merged the very
+    tip a suspect was found red with and fixed the red in the same
+    merge commit; the Merger, reading only the parents, handed back a
+    head nothing had tested."""
+    merged = git(repo, "merge-tree", "--write-tree", *parents, run=run)
+    tree = git(repo, "rev-parse", merge + "^{tree}", run=run)
+    return (merged.returncode == 0 and tree.returncode == 0
+            and merged.stdout.split()[:1] == tree.stdout.split()[:1])
 
 
 def rerun_green(entry, head, check_state, repo, run=sh):
