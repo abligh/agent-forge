@@ -188,7 +188,7 @@ TEST_AHEAD = {"depth": int, "max_age_hours": int, "spare_slots_only": bool,
               "train_slots": int, "layers_need_own_green": bool,
               "own_green_to_board": bool, "left_top_covers": bool,
               "search_cuts": int, "window": dict,
-              "bypass_search": bool}
+              "bypass_search": bool, "wait_runs": int}
 TRAINS = ("dry-run", "live", "off")
 # agent-forge #454: the most prefixes a red batch's search runs at once.
 MOST_SEARCH_CUTS = 8
@@ -1956,6 +1956,9 @@ def _check_test_ahead(ahead, checks, problems):
                             "found red" % where)
     if _is(ahead.get("later_first"), int) and ahead["later_first"] < 0:
         problems.append("%s.later_first must be at least 0" % where)
+    if _is(ahead.get("wait_runs"), int) and ahead["wait_runs"] < 1:
+        # designs/0035 part 3: forge-merger --batch-report's limit.
+        problems.append("%s.wait_runs must be at least 1" % where)
     if ahead.get("layers_need_own_green") is False \
             and ahead.get("stacks") is not True:
         problems.append("%s.layers_need_own_green false needs stacks: only "
