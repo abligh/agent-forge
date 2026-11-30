@@ -188,7 +188,8 @@ TEST_AHEAD = {"depth": int, "max_age_hours": int, "spare_slots_only": bool,
               "train_slots": int, "layers_need_own_green": bool,
               "own_green_to_board": bool, "left_top_covers": bool,
               "search_cuts": int, "window": dict,
-              "bypass_search": bool, "wait_runs": int}
+              "bypass_search": bool, "wait_runs": int,
+              "blocked_by": bool}
 TRAINS = ("dry-run", "live", "off")
 # agent-forge #454: the most prefixes a red batch's search runs at once.
 MOST_SEARCH_CUTS = 8
@@ -923,6 +924,12 @@ def check(data):
                 # must be stacks and batches.
                 problems.append("merge.test_ahead.stacks needs merge.stacks "
                                 "and merge.test_ahead.batch above 1")
+            if ahead.get("blocked_by") is True and (
+                    not _is(ahead.get("batch"), int) or ahead["batch"] < 2):
+                # designs/0035, first amendment: it joins its blocker's
+                # batch, so there must be batches.
+                problems.append("merge.test_ahead.blocked_by needs "
+                                "merge.test_ahead.batch above 1")
         for key in ("yield_after_hand_back", "yield_cap"):
             if _is(merge.get(key), int) and merge[key] < 1:
                 problems.append("merge.%s must be at least 1" % key)
