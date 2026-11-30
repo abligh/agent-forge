@@ -497,7 +497,7 @@ In the state directory (`--state-dir`, default
 | `instance-late.json` | The members of the first train held because such an instance didn't answer on its top in `train_wait_minutes`, and since when. |
 | `instance-cleared.json` | The members of such a red train that its search cleared, each with its head and the tree it merges as. |
 | `handed-back.json` | What was handed back, per approval and head. |
-| `held-said.json`, `held-conflicting.json` | Which holds were said. |
+| `held-said.json`, `held-conflicting.json`, `held-undated.json` | Which holds were said. |
 | `waiting.json` | Since when it has waited on which head. |
 | `greens.json` | Commits found green (`own_head_green`). |
 | `checked.json`, `suspects.json`, `red-suspects.json`, `trains-dry.json` | Batch checks, suspects and dry-run trains. |
