@@ -259,6 +259,14 @@ logs `FLAKE`.
   second match stands. The failing crates' sessions are moved to
   `cache-fault/` in the state directory, for comparison; the newest
   three are kept.
+* **A run cut short by a container restart** (agent-forge #623). A
+  pull request's head's run is stamped `running` on its waiting entry
+  while it runs. A tick that finds the stamp with the slot's lock no
+  longer naming that worker, or this container started after the run
+  did, queues the head again at once in its old place (`RESTARTED`),
+  posts `pending` saying why, and posts no red. That isn't
+  `labels.rerun`'s rerun. A second cut-short run of the same head is
+  given up on as a host fault (`GAVE-UP`, `error`).
 * **A head that can't be checked out** goes behind every other.
 * After 3 failures to prepare, or 3 host faults, a head is given up on
   and posted `error`, until `labels.rerun` tries it again.
@@ -419,7 +427,7 @@ In the state directory (`--state-dir`):
 
 | Path | What it holds |
 | --- | --- |
-| `state.json` | The queue (`waiting`), each verdict (`results`, kept 21 days), `reruns`, `main_red`, `warm`, `step_alert`, `held`. |
+| `state.json` | The queue (`waiting`; an entry's `running` while its run is on, `restarts` after a cut-short one), each verdict (`results`, kept 21 days), `reruns`, `main_red`, `warm`, `step_alert`, `held`. |
 | `state.lock` | Held around every write of `state.json`. |
 | `verdicts.log` | One line per verdict, refusal, give-up and report. |
 | `worker.log` | Each worker's output: every step's exit status and time, and under a failed step its last 40 lines, failure lines first, each prefixed `    \| `. |

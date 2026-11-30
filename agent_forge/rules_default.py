@@ -1585,10 +1585,14 @@ def stale_blocker(item, who, when=None):
 
 def owner_answered(n, issue, owner, comments, roster, rule):
     """The item owner's turn (`Owner:<Name>`, else the issue's author)
-    when a comment by the project's owner is newer than their last,
-    else None."""
+    when a comment by the project's owner is newer than the newest by
+    any agent, else None. Not only the item owner's: when another agent
+    posts the ask (a lead writing up a change on someone's issue), an
+    owner comment between the two answered an earlier ask, not this one
+    (agent-forge #637)."""
     who = owner or roster.who(author_of(issue))
-    theirs = last_by(comments, {roster.login_of(who)})
+    theirs = last_by(comments, {roster.login_of(who)} |
+                     {roster.login_of(a) for a in roster.agents})
     answers = [c for c in comments if author_of(c) == OWNER
                and (c.get("createdAt") or "") > theirs
                and not signed_by_agent(c, roster)]

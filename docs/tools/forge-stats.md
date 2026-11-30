@@ -15,6 +15,7 @@ feeling.
 
     forge-stats [--since TIME] [--until TIME] [--hours H] [--json]
                 [--no-github] [--actions] [--checkout DIR]
+                [--numbers-out [FILE]]
 
 Run it by hand, or by an agent asked how things are going, on the host
 that runs the build check and the Merger (their records are there):
@@ -36,6 +37,7 @@ judge the figures. There is no need to schedule `forge-stats` itself.
 | `--no-github` | off | Ask GitHub nothing: leave out approval to merge, the authors and the Actions minutes. |
 | `--actions` | off | Add the GitHub Actions minutes of the workflow runs created in the window. Ignored with `--no-github`. |
 | `--checkout DIR` | `$FORGE_CRON_CHECKOUT`, else the current directory | Where the configuration is found. |
+| `--numbers-out [FILE]` | off | Also write the numbers-only file ([numbers-file.md](../numbers-file.md)): at `<state dir>/stats/numbers.json`, or at FILE. |
 
 ## Environment
 
@@ -138,8 +140,11 @@ JSON object with keys `project`, `since`, `until`, `check`, `queue`,
 
 ## State and logs
 
-It writes no file (it may create the empty `pr-check/`, `merger/` and
-`router/` directories when they are missing). It reads, under
+It writes no file, except with `--numbers-out`: `stats/numbers.json`
+under the state directory (or FILE), by the rules in
+[numbers-file.md](../numbers-file.md). It may create the empty
+`pr-check/`, `merger/` and `router/` directories when they are missing.
+It reads, under
 `~/.local/state/agent-forge/<project>/`:
 
 | File | Written by |
@@ -152,6 +157,7 @@ It writes no file (it may create the empty `pr-check/`, `merger/` and
 ## Exit status
 
 * **0**: the report was printed.
+* **1**: the numbers-only file could not be written (`NUMBERS: …`).
 * **2**: no configuration (`NO-CONFIG: …`), or no records: neither
   `verdicts.log` nor `merger.jsonl` has anything, and `--actions` wasn't
   asked for (`NO-RECORDS: nothing in <dirs>`).
