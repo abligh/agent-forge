@@ -77,6 +77,7 @@ for the memory limit and CPU weight, and, with
 | --- | --- |
 | `FORGE_CRON_CHECKOUT` | The default for `--checkout`, and passed to chained ticks. |
 | `FORGE_PR_CHECK_INSTANCE` | The default for `--instance`. |
+| `FORGE_PR_CHECK_HOST` | With `checks.helpers`: this host's name, for its role (home or helper), instead of its hostname. |
 | `FORGE_PR_CHECK_SLOTS` | Overrides `checks.slots` (a whole number, at least 1). |
 | `FORGE_PR_CHECK_MEMORY_MAX` | Overrides `checks.memory_max`; `off` or empty for no limit. |
 | `FORGE_QUIET_DIR` | Overrides `quiet.dir`, for a host where it can't exist. |
@@ -358,6 +359,39 @@ claim that can't be posted or read is `CLAIM-FAILED`, and the head
 waits for the next tick. Each tick renews a running head's claim once
 it is `renew_minutes` old (`RENEWED`); a run another host's claim now
 beats is stopped (`STOPPED-CLAIM`).
+
+**Roles.** With the block, a host works out its role from its name
+(`$FORGE_PR_CHECK_HOST`, else its hostname): the home host (the
+top-level `host`, or its first label), a helper (a key of `hosts`), or
+neither (`NOT-A-CHECK-HOST`, exit 2). Each runs the same cron line.
+
+**The home host publishes its queue.** After each posting tick, with
+`hosts` set, it writes the waiting heads of pull requests, in the
+order it would start them (none a slot runs, another host's claim
+holds, a default-branch head, a prediction or a held head), to
+`refs/forge/check/<home>` as `queue.json`: one commit with no parent,
+the ref moved with `force`. It writes when the list changes, and at
+least every half lease (`QUEUE-PUBLISHED`; `QUEUE-PENDING` when
+GitHub refuses it).
+
+**A helper** runs with its block's `slots`, `caches`, `cache_limit`
+and `memory_max` over `checks`', names itself in what it posts
+(`green on <helper> ...`), and does none of the home host's own work:
+no predictions, no default-branch or warm runs, no fast lane, no
+`depends` records or `reuse`, no labels and no issues. Each tick it
+stops runs of heads no open pull request has (`SUPERSEDED`), renews
+its claims, and fills each free slot with the first head of the home
+host's queue that is still its pull request's head, that it has no
+verdict for, and that no other host's claim holds; the worker claims
+it as at home. A queue whose commit is more than two leases old is
+skipped (`QUEUE-STALE`), and so is an unreadable one (`NO-QUEUE`).
+With `drain`, it takes nothing new (`DRAINING`). It writes its
+verdicts (newer than 21 days, each with `host`, `toolchain` and its
+failed steps' `tails`) and the heads it runs to
+`refs/forge/check/<helper>` as `records.json`, when they change and at
+least every `renew_minutes` (`RECORD-PENDING` when refused). A write's
+commit date is GitHub's time: a clock more than 60 s from it is
+`CLOCK-SKEW`, and the helper claims nothing until it agrees.
 
 ## State and logs
 

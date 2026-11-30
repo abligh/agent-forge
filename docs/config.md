@@ -1692,11 +1692,17 @@ their top's full green (see "`merge.gate_tier`").
 Helper hosts run heads from the home host's queue (the top-level
 `host`) and post the same context, as the same App
 ([designs/0066](designs/0066-more-hosts-run-one-check-queue.md)). It
-is built in steps: so far, `toolchain` and the home host's own claims
-(each posting run of a pull request's head claims it with a leased
-pending status, `running on <host>, lease <minutes>`, and renews it;
-see [forge-pr-check](tools/forge-pr-check.md#helper-hosts)). The
-poster's App then posts one more status per run, and one per renewal.
+is built in steps. Each posting run of a pull request's head claims it
+with a leased pending status, `running on <host>, lease <minutes>`,
+and renews it, so the poster's App posts one more status per run, and
+one per renewal. With `hosts`, the home host publishes its queue to
+`refs/forge/check/<host>`, and a host `hosts` names runs as a helper:
+it takes heads from that queue, posts their verdicts, and writes its
+records to its own ref (see
+[forge-pr-check](tools/forge-pr-check.md#helper-hosts)). The poster's
+App then needs *Contents: write* for those refs, on every host, and a
+helper needs the App's key. The home host reads the helpers' records
+only from the next step on, so leave `hosts` empty until that lands.
 Without `checks.helpers`, nothing changes. Refused in an instance's
 block.
 
@@ -2104,6 +2110,7 @@ own.
 | `FORGE_CRON_APP` | `forge-cron-run` | The App (an agent or machinery name) whose token the job gets as `GH_TOKEN`. |
 | `FORGE_CRON_LOGDIR`, `FORGE_CRON_PATH`, `FORGE_CRON_LOCK`, `FORGE_CRON_LOCK_WAIT_S`, `FORGE_CRON_PIN_WAIT_S`, `FORGE_CRON_FETCH_RETRY_S`, `FORGE_CRON_GENERATIONS`, `FORGE_CRON_GEN_DIR` | `forge-cron-run` | Where logs go, the job's `PATH`, its lock, how long to wait for it, how long to wait for `forge-install` after a pin bump, how long to retry a failed fetch, and whether jobs run in generations of the checkout (`0` turns them off) and where those go ([tools/forge-cron-run.md](tools/forge-cron-run.md)). |
 | `FORGE_PR_CHECK_SLOTS`, `FORGE_PR_CHECK_MEMORY_MAX`, `FORGE_PR_CHECK_INSTANCE` | `forge-pr-check` | `checks.slots`, `checks.memory_max` and `--instance`, for one host. |
+| `FORGE_PR_CHECK_HOST` | `forge-pr-check` | With `checks.helpers`: this host's name, instead of its hostname, when working out whether it is the home host or a helper. |
 | `FORGE_PR_CHECK_WORKER_SCOPE` | `forge-pr-check` | `off` starts each check worker as a plain child instead of in a user scope of its own (#607). |
 | `FORGE_ROUTER_RELAY`, `FORGE_ROUTER_REMIND` | `forge-router`, `forge-queue` | `relay.url` and `relay.remind_seconds`. |
 | `FORGE_RECEIVER_PORT`, `FORGE_RECEIVER_SECRET_FILE` | `forge-receiver` | `receiver.port` and `receiver.secret_file`. |
