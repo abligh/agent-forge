@@ -363,6 +363,27 @@ another host when its step digest and toolchain digest are both this
 host's; a command that fails gives no digest, and nothing from
 another host is taken. Without `toolchain`, only this host's count.
 
+**With `checks.helpers`, a posting run of a pull request's head claims
+it first** (designs/0066, step 2; agent_forge/claims.py). The worker
+posts pending in the run's context, `running on <host>, lease
+<lease_minutes>` (the top-level `host`), in place of `running on
+<host> since <time>`, waits CLAIM_SETTLE (5 s), reads the head's
+statuses back and compares the live claims: posted by the poster's
+App, naming this host or a helper not draining, younger than
+`lease_minutes` by GitHub's clock (the `created_at` it gave the claim
+just posted, plus the seconds since), and not followed by a final
+status from that host. The lowest status id wins. Lost, it logs
+`CLAIM-LOST #<pr> <sha> to <h>`, runs nothing, marks the waiting head
+`claimed` until that claim's lease lapses (no slot here takes it till
+then, and nothing pending is posted over it), and chains the next
+tick. A claim that can't be posted or read back is `CLAIM-FAILED`: the
+head waits for cron's next tick. While a run lasts, each tick posts
+its claim again once the last is `renew_minutes` old (`RENEWED`), and
+judges it the same way: a run whose claim another host's now beats
+(its own lapsed during a stall) is stopped, `STOPPED-CLAIM`, and its
+head stays waiting, marked. Predictions and the default branch's runs
+claim nothing.
+
 When a head of the Merger's own pull request is held for its batch's
 top (below), that top goes first instead, before every other waiting
 head: its run is the one the next merge waits on.
@@ -880,8 +901,8 @@ import time
 import urllib.parse
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
-from agent_forge import (config, github, locks, nightly, quiet,  # noqa: E402
-                         trace, untimed)
+from agent_forge import (claims as claiming, config, github,  # noqa: E402
+                         locks, nightly, quiet, trace, untimed)
 from agent_forge.checkout import store as git_store  # noqa: E402
 
 BIN = os.path.dirname(os.path.realpath(__file__))
@@ -3975,6 +3996,117 @@ def same_host(record):
     return bool(theirs) and theirs == toolchain_digest()
 
 
+def claim_host():
+    """The name this host's claims carry (designs/0066): the top-level
+    `host`, else the hostname."""
+    return HOST or socket.gethostname()
+
+
+def claim_hosts():
+    """The hosts whose claims count: this one, and every helper in
+    checks.helpers.hosts that isn't draining."""
+    return {claim_host()} | {
+        name for name, block in ((HELPERS or {}).get("hosts") or {}).items()
+        if not (isinstance(block, dict) and block.get("drain") is True)}
+
+
+def renew_every():
+    """checks.helpers.renew_minutes, as a timedelta."""
+    return datetime.timedelta(minutes=config.helper_lease(HELPERS)[1])
+
+
+def make_claimer(project, call=None, timer=time.monotonic):
+    """A claims.Claimer posting as POSTER's App (designs/0066), its
+    token minted in this process and reused for TOKEN_REUSE_S."""
+    held = {}
+
+    def token():
+        if held and timer() - held["at"] < TOKEN_REUSE_S:
+            return held["token"]
+        try:
+            got = github.token(project, POSTER, call or github.api_call)
+        except (github.MintError, OSError, KeyError):
+            return None
+        held.update(token=got, at=timer())
+        return got
+    return claiming.Claimer(token, REPO_SLUG, project.bot_login(POSTER),
+                            claim_host(), claim_hosts,
+                            config.helper_lease(HELPERS)[0],
+                            call or github.api_call)
+
+
+def claim_lost(state, sha, got, lease, when):
+    """Mark waiting head `sha` as claimed by `got`'s winner until its
+    lease lapses, by this host's clock (designs/0066): no slot here
+    takes it till then. The lapse is worked out from GitHub's times."""
+    entry = state["waiting"].get(sha)
+    if entry is None:
+        return
+    left = (got["at"] + lease) - got["now"] if got.get("at") else lease
+    entry["claimed"] = {"host": got["winner"], "until": iso(when + left)}
+    entry.pop("started", None)
+    entry.pop("claim", None)
+
+
+def claimed_elsewhere(state, when):
+    """The waiting heads another host's live claim holds (designs/0066):
+    each `claimed` mark whose lease hasn't lapsed at `when`."""
+    got = set()
+    for sha, entry in state["waiting"].items():
+        mark = entry.get("claimed") if isinstance(entry, dict) else None
+        try:
+            if mark and parse(mark["until"]) > when:
+                got.add(sha)
+        except (KeyError, TypeError, ValueError):
+            continue
+    return got
+
+
+def renew_claim(state_dir, claims, got, when, stop, out=print):
+    """designs/0066: post the claim of the head a slot runs again once
+    its newest is checks.helpers.renew_minutes old, and judge it as a
+    new claim is judged. A run whose claim another host's now beats is
+    stopped (`STOPPED-CLAIM`), its head left waiting, marked claimed.
+    Returns whether it was stopped."""
+    pr, sha, since, pid, _ = got
+    with state_lock(state_dir):
+        entry = load(state_dir)["waiting"].get(sha) or {}
+    mark = entry.get("claim")
+    try:
+        due = mark and when - parse(mark["posted"]) >= renew_every()
+    except (KeyError, TypeError, ValueError):
+        due = False
+    if not due:
+        return False
+    context = mark.get("context") or STATUS_CONTEXT
+    judged, why = claims.claim(sha, context)
+    if judged is None or judged["winner"] is None:
+        out("CLAIM-FAILED #%d %s: its renewal: %s" % (
+            pr, sha[:10], why or "the claim was not among the statuses "
+            "read back"))
+        return False
+    with state_lock(state_dir):
+        state = load(state_dir)
+        entry = state["waiting"].get(sha)
+        if entry is not None:
+            if judged["won"]:
+                entry["claim"] = dict(entry.get("claim") or {},
+                                      posted=iso(when))
+            else:
+                claim_lost(state, sha, judged, claims.lease, when)
+            save(state_dir, state)
+    if judged["won"]:
+        out("RENEWED #%d %s: its claim, lease %d minutes"
+            % (pr, sha[:10], claims.lease_minutes))
+        return False
+    sent = stop(pid) if pid else False
+    log(state_dir, "STOPPED-CLAIM #%d %s: %s's claim comes first now; %s "
+        "the run (pid %s), since %s" % (
+            pr, sha[:10], judged["winner"], "stopping" if sent
+            else "could not stop", pid, since), when, out)
+    return True
+
+
 def verdict_age(record, when):
     """How long before `when` a verdict finished, or None if its stamp
     can't be read."""
@@ -5461,7 +5593,7 @@ def worker_scope(slot, sha, environ=None, which=shutil.which,
 
 def tick(state_dir, token, run=sh, spawn=spawn_worker, out=print, when=None,
          post=None, slots=None, checkout=None, merger_dir=None,
-         stop=stop_worker, suspects_dir=None):
+         stop=stop_worker, suspects_dir=None, claims=None):
     """Queue the open heads and start the next one in a free slot. With
     `merger_dir` (only with MERGER_FIRST), the Merger's pull request goes
     first; with TEST_AHEAD too, its predictions come next (see the
@@ -5469,7 +5601,9 @@ def tick(state_dir, token, run=sh, spawn=spawn_worker, out=print, when=None,
     is one more slot, which starts the oldest cheap head. With
     `suspects_dir`, the Merger's state directory, a labels.rerun run of
     a red suspect's head runs on the full tier (designs/0044, second
-    amendment)."""
+    amendment). With `claims` (checks.helpers, designs/0066), each run
+    of a head renews its claim (`renew_claim`), and a head another
+    host's claim holds is left alone, as if running."""
     when = when or now_utc()
     why = []
     heads = open_heads(token, run, why)
@@ -5506,6 +5640,10 @@ def tick(state_dir, token, run=sh, spawn=spawn_worker, out=print, when=None,
     # outside the lock. Only a posting tick writes to GitHub.
     labelled = rerun_labelled(heads) if post is not None else []
     seen = load(state_dir)
+    # designs/0066: heads another host's live claim holds are as good
+    # as running here.
+    elsewhere = claimed_elsewhere(seen, when)
+    busy |= elsewhere
     main_issue = set()
     if post is not None:
         on_issue = main_rerun_labelled(seen, head_of_main, token, run)
@@ -5644,10 +5782,21 @@ def tick(state_dir, token, run=sh, spawn=spawn_worker, out=print, when=None,
         stopped_now.append(sent)
         return sent
 
+    # designs/0066: each run of a head renews its claim when due, and
+    # stops when another host's comes first.
+    lost_claims = set()
+    if claims is not None and post is not None:
+        for slot, holder in holders.items():
+            got = fields[slot]
+            if got and not got[4] and got[1] in current and renew_claim(
+                    state_dir, claims, got, when, stop, out):
+                lost_claims.add(got[1])
     for slot, holder in holders.items():
         if holder is None:
             continue
         got = fields[slot]
+        if got and got[1] in lost_claims:
+            continue
         if got and got[4] and got[3] and tops is not None \
                 and "top" in holder.split()[3:] \
                 and tree_of(checkout, got[1], run) not in top_trees | {None}:
@@ -5942,7 +6091,9 @@ def tick(state_dir, token, run=sh, spawn=spawn_worker, out=print, when=None,
                            if s not in taken and just_started(w, when))
         if first_pass and post is not None:
             for sha, text in say_held:
-                post(sha, "pending", text)
+                # Not over another host's claim (designs/0066).
+                if sha not in elsewhere:
+                    post(sha, "pending", text)
         if first_pass:
             for sha in sorted(held, key=lambda s: order(state["waiting"], s)):
                 out("HELD #%d %s: %s" % (state["waiting"][sha]["pr"], sha[:10],
@@ -8544,7 +8695,7 @@ class Phases:
 def worker(repo, state_dir, sha, pr, run=sh, out=print, clock=now_utc,
            post=None, chain=None, slot=1, memory_max=None, ahead=False,
            main=False, report=None, front=None, warm=False, flake=None,
-           quick=False):
+           quick=False, claims=None):
     """`run_worker` as a run of its tier (designs/0055): with
     checks.quick, a `quick` run runs the "head" and "both" steps and
     posts QUICK_CONTEXT; any other, a full run, runs the "train" and
@@ -8558,7 +8709,7 @@ def worker(repo, state_dir, sha, pr, run=sh, out=print, clock=now_utc,
     try:
         return run_worker(repo, state_dir, sha, pr, run, out, clock, post,
                           chain, slot, memory_max, ahead, main, report,
-                          front, warm, flake, quick)
+                          front, warm, flake, quick, claims)
     finally:
         STEPS, RUN_QUICK = saved
 
@@ -8566,7 +8717,7 @@ def worker(repo, state_dir, sha, pr, run=sh, out=print, clock=now_utc,
 def run_worker(repo, state_dir, sha, pr, run=sh, out=print, clock=now_utc,
                post=None, chain=None, slot=1, memory_max=None, ahead=False,
                main=False, report=None, front=None, warm=False, flake=None,
-               quick=False):
+               quick=False, claims=None):
     """Check sha, pull request pr's head, now, in this process, in
     `slot`, each step limited to memory_max (None: no limit). With
     `ahead`, sha is the Merger's prediction for pr: checked out without
@@ -8599,7 +8750,13 @@ def run_worker(repo, state_dir, sha, pr, run=sh, out=print, clock=now_utc,
 
     `flake(sha, pr, failed)` is called when a prediction's red steps
     (`failed`, each (name, the red run's tail)) turned green when run
-    again (checks.flake_issue, agent-forge #287)."""
+    again (checks.flake_issue, agent-forge #287).
+
+    With `claims` (checks.helpers, designs/0066), a posting run of a
+    pull request's head first claims it (`claims.Claimer`), and runs
+    only if its claim wins: `CLAIM-LOST` leaves the head waiting,
+    marked claimed by the winner, and chains the next tick;
+    `CLAIM-FAILED` leaves it waiting for cron's next tick."""
     if warm:
         main, post, report = True, None, None
     os.makedirs(state_dir, exist_ok=True)
@@ -8639,7 +8796,32 @@ def run_worker(repo, state_dir, sha, pr, run=sh, out=print, clock=now_utc,
         # A prediction is no pull request's head: it gets no status.
         post = None
     name = who(pr, main)
+    claim = None
     try:
+        if claims is not None and post is not None and not (ahead or main):
+            context = QUICK_CONTEXT if quick and QUICK_CONTEXT \
+                else STATUS_CONTEXT
+            claim, why = claims.claim(sha, context)
+            if claim is None or claim["winner"] is None:
+                out("CLAIM-FAILED #%d %s: %s; left waiting" % (
+                    pr, sha[:10], why or "the claim was not among the "
+                    "statuses read back"))
+                return 2
+            with state_lock(state_dir):
+                state = load(state_dir)
+                entry = state["waiting"].get(sha)
+                if not claim["won"]:
+                    claim_lost(state, sha, claim, claims.lease, clock())
+                elif entry is not None:
+                    entry.pop("claimed", None)
+                    entry["claim"] = {"posted": iso(clock()),
+                                      "context": context}
+                save(state_dir, state)
+            if not claim["won"]:
+                log(state_dir, "CLAIM-LOST #%d %s to %s" % (
+                    pr, sha[:10], claim["winner"]), started, out)
+                settled = True
+                return 0
         if ahead or main:
             status, detail = prepare_ahead(repo, wt, sha, run)
         else:
@@ -8792,7 +8974,8 @@ def run_worker(repo, state_dir, sha, pr, run=sh, out=print, clock=now_utc,
                 stale_only = traced
         phases.mark("match")
         pending = None
-        if post is not None:
+        if post is not None and claim is None:
+            # With a claim (designs/0066), the claim is the pending.
             # Posted while the steps run: nothing waits on it but the
             # verdict's post, which must not be overwritten by it.
             pending = threading.Thread(
@@ -9301,13 +9484,16 @@ def run_worker(repo, state_dir, sha, pr, run=sh, out=print, clock=now_utc,
             # its place and starts again later.
             kept = (state.get("preempting") or {}).get("victim") == sha \
                 and sha in state["waiting"]
-            if kept:
+            # Stopped for another host's claim (designs/0066): it runs
+            # there, and stays waiting here, marked.
+            lost = sha in claimed_elsewhere(state, started)
+            if kept or lost:
                 state["waiting"][sha].pop("started", None)
             else:
                 state["waiting"].pop(sha, None)
             save(state_dir, state)
         stopped = clock()
-        if kept and post is not None:
+        if kept and not lost and post is not None:
             # Its status said "running since"; it is queued again, and
             # says so, or it reads as a run that never ends.
             try:
@@ -9318,6 +9504,8 @@ def run_worker(repo, state_dir, sha, pr, run=sh, out=print, clock=now_utc,
                 out("POST-FAILED %s: %s" % (sha[:10], err))
         log(state_dir, "STOPPED %s %s after %ds: %s"
             % (name, sha[:10], (stopped - started).total_seconds(),
+               "its claim was lost to %s; no verdict here"
+               % state["waiting"][sha]["claimed"]["host"] if lost else
                "preempted for the Merger's batch top; back in the queue"
                if kept else "superseded; no verdict"),
             stopped, out)
@@ -9439,6 +9627,9 @@ def main(argv=None, run=sh, spawn=spawn_worker, out=print, environ=None):
         return 0
     post = make_poster(run, out, project) if args.post and not args.warm \
         else None
+    # designs/0066: with checks.helpers, a posting run claims its head.
+    claims = make_claimer(project) if HELPERS is not None and post \
+        else None
     # With checks.quick, what a head gets is its quick context's.
     post = tiered_poster(post, state_dir)
     if args.worker:
@@ -9476,7 +9667,7 @@ def main(argv=None, run=sh, spawn=spawn_worker, out=print, environ=None):
                       memory_max=memory_max_from_env(environ),
                       ahead=args.ahead, main=args.main, report=report,
                       front=front, warm=args.warm, flake=flake,
-                      quick=args.quick)
+                      quick=args.quick, claims=claims)
     token = mint(run)
     if token is None:
         out("NO-TOKEN: could not mint %s's token" % POSTER)
@@ -9492,7 +9683,8 @@ def main(argv=None, run=sh, spawn=spawn_worker, out=print, environ=None):
     thaw_untimed(project.section("quiet"), environ, now_utc(), run, out)
     done = tick(state_dir, token, run, spawn, out, post=post,
                 slots=slots_from_env(environ), checkout=repo,
-                merger_dir=merger_dir, suspects_dir=suspects_dir)
+                merger_dir=merger_dir, suspects_dir=suspects_dir,
+                claims=claims)
     if STEP_ALERT is not None and args.post:
         alert_steps(state_dir, repo, make_writer(project, out), out, run)
     return done

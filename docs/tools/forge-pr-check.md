@@ -339,13 +339,25 @@ stopped (`STOPPED-TOP`).
 
 [`checks.helpers`](../config.md#checkshelpers)
 ([designs/0066](../designs/0066-more-hosts-run-one-check-queue.md))
-lets more hosts run heads from this host's queue. So far only its
-`toolchain` changes anything: each verdict records the digest of what
-those commands print here (`toolchain`), and a verdict recorded on
-another host counts for a match here (`tested`, and what `foreign`
-trusts) when its step digest and toolchain digest are this host's.
-Without `toolchain`, a verdict counts only on the host that recorded
-it, as before.
+lets more hosts run heads from this host's queue. With `toolchain`,
+each verdict records the digest of what those commands print here
+(`toolchain`), and a verdict recorded on another host counts for a
+match here (`tested`, and what `foreign` trusts) when its step digest
+and toolchain digest are this host's. Without `toolchain`, a verdict
+counts only on the host that recorded it, as before.
+
+With the block, a posting run of a pull request's head **claims** it
+before it starts: it posts `running on <host>, lease <minutes>` as
+pending, waits 5 s, reads the head's statuses back, and runs only if
+its claim is the live one with the lowest id (live: posted by the
+poster's App, by this host or a helper not draining, within the lease
+by GitHub's clock, with no final status from that host since).
+Otherwise `CLAIM-LOST #<pr> <sha> to <host>`: the head stays waiting,
+marked `claimed`, and no slot here takes it until that lease lapses. A
+claim that can't be posted or read is `CLAIM-FAILED`, and the head
+waits for the next tick. Each tick renews a running head's claim once
+it is `renew_minutes` old (`RENEWED`); a run another host's claim now
+beats is stopped (`STOPPED-CLAIM`).
 
 ## State and logs
 
