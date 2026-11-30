@@ -737,7 +737,7 @@ green members are run once more there. Any other commit moving the
 default branch puts the search on the tip, as before.
 
 **With a gated instance's `tier: "train"`, its trains' tops are
-published** (designs/0057, being built; `checks.instances.<name>.tier`,
+published** (designs/0057; `checks.instances.<name>.tier`,
 with `gate` and `trains: "live"`). Each live tick pushes the top of
 every train with a member in such an instance's scope to
 `merge.train_branch` (default `forge-train/`) + the train's place, 0
@@ -764,7 +764,10 @@ in scope is the culprit, handed back as a red suspect; more are
 searched, a prefix at a time published as `<train_branch>s1`, and only
 the culprit is handed back (`INSTANCE-RED`, `INSTANCE-SEARCH`). The
 members a red train's search cleared merge on the build check's green
-on its top (`instance-cleared.json`).
+on its top (`instance-cleared.json`). A first train the instance
+hasn't answered in its `train_wait_minutes` (default 60) has its
+members in scope held, and goes on without them, until the instance
+posts any verdict again (`instance_late`, `INSTANCE-LATE`).
 
 **With `merge.hold_conflicting`, a pull request that conflicts with
 one ahead of it waits for that one instead of going round again**
@@ -1303,6 +1306,8 @@ TRAIN_BRANCH = "forge/train-"
 # its place, 0 the first, and its carriages are ordered with those in
 # no such scope first. TOPS_FILE keeps what is pushed.
 TRAIN_GATED = ()
+# designs/0057 §7: each such instance's train_wait_minutes, by name.
+TRAIN_WAIT = {}
 TOPS_BRANCH = config.DEFAULT_TOPS_BRANCH
 TOPS_FILE = "train-tops.json"
 # A published top's branch, past TOPS_BRANCH: a train's place, or (a
@@ -1312,6 +1317,11 @@ TOPS_PLACE_RE = re.compile(r"^s?[0-9]+$")
 INSTANCE_SEARCH_FILE = "instance-search.json"
 # designs/0057 §6: the red train's members its search cleared.
 INSTANCE_CLEARED_FILE = "instance-cleared.json"
+# designs/0057 §7: the members held for an instance that didn't answer.
+INSTANCE_LATE_FILE = "instance-late.json"
+INSTANCE_LATE_REASON = ("waiting for %s, which gave no verdict on its "
+                        "train's top in %d minutes; boards again once it "
+                        "answers")
 # designs/0057 §4 and §6: why a pull request in such an instance's scope
 # waits.
 TOP_WAIT_REASON = "waiting for %s on its train's top (%s)"
@@ -1601,7 +1611,7 @@ def configure(project):
     global LEFT_TOP_COVERS, BYPASS_SEARCH
     global OWN_GREEN_TO_BOARD, APPROVAL
     global GATE_TIER, HEAD_CONTEXT, STEP_TIERS, GREENS_FILE
-    global TRAIN_GATED, TOPS_BRANCH
+    global TRAIN_GATED, TOPS_BRANCH, TRAIN_WAIT
     merge, checks = project.section("merge"), project.section("checks")
     REPO_SLUG = project.repo
     MAIN = project.default_branch
@@ -1698,6 +1708,8 @@ def configure(project):
         if (blocks.get(name) or {}).get("tier") == "train") \
         if TRAINS == "live" else ()
     TOPS_BRANCH = merge.get("train_branch", config.DEFAULT_TOPS_BRANCH)
+    TRAIN_WAIT = {t[0]: (blocks.get(t[0]) or {}).get(
+        "train_wait_minutes", config.DEFAULT_TRAIN_WAIT) for t in TRAIN_GATED}
     if TRAIN_GATED:
         # designs/0057 §4: an instance that checks trains gates the
         # train's top, not each head (`instance_wait`).
@@ -7250,6 +7262,100 @@ def cleared_covers(state_dir, pr, tree, check_state):
         and tree_verdict(check_state, got.get("top")) is True
 
 
+def instance_late(state_dir, prs, main_tip, github, when, live, out=print):
+    """designs/0057 §7: {number: why} held for an instance that checks
+    trains and hasn't answered. When the first train's published top
+    has had no final verdict from such an instance for its
+    `train_wait_minutes` since it was first published with that tree,
+    the train's members in that instance's scope are held
+    (INSTANCE_LATE_REASON, `INSTANCE-LATE`), with no head run asked
+    for, and the rest of the train is cut again without them and
+    merges on the build check alone. They board again once the
+    instance posts any final verdict after the hold, on a published top
+    or the default branch's tip (`answered_since`), or once one is
+    pushed to or closed. So a dead host holds only its own scope. Kept
+    in INSTANCE_LATE_FILE."""
+    path = os.path.join(state_dir, INSTANCE_LATE_FILE)
+    saved = load_json(path, {})
+    saved = saved if isinstance(saved, dict) else {}
+    by_number = {pr["number"]: pr for pr in prs}
+    if saved.get("held"):
+        still = {int(n): head for n, head in saved["held"].items()
+                 if (by_number.get(int(n)) or {}).get("headRefOid") == head}
+        if not still or answered_since(state_dir, github, saved["context"],
+                                       saved["creator"], saved["at"],
+                                       main_tip):
+            out("INSTANCE-LATE %s: %s; #%s back in the queue" % (
+                saved["context"], "it has answered since" if still
+                else "they have moved", ", #".join(
+                    str(n) for n in sorted(int(k) for k in saved["held"]))))
+            if live and os.path.exists(path):
+                os.remove(path)
+            return {}
+        return {n: INSTANCE_LATE_REASON % (saved["context"],
+                                           saved["minutes"])
+                for n in still}
+    tops = load_json(os.path.join(state_dir, TOPS_FILE), {})
+    top = ((tops.get("branches") if isinstance(tops, dict) else None)
+           or {}).get(TOPS_BRANCH + "0")
+    if not isinstance(top, dict) or not top.get("tree"):
+        if saved and live and os.path.exists(path):
+            os.remove(path)
+        return {}
+    if saved.get("tree") != top["tree"]:
+        saved = {"tree": top["tree"], "since": iso(when)}
+        if live:
+            save_json(path, saved)
+    try:
+        waited = (when - parse_time(saved["since"])).total_seconds() / 60
+    except (TypeError, ValueError):
+        return {}
+    for name, context, creator, _globs, _label in TRAIN_GATED:
+        minutes = TRAIN_WAIT.get(name, config.DEFAULT_TRAIN_WAIT)
+        if name not in (top.get("instances") or ()) or waited < minutes:
+            continue
+        state, _, _ = top_state(state_dir, github, top["tree"], context,
+                                creator)
+        if state not in (None, "pending"):
+            continue
+        held = {m[0]: m[1] for m in top.get("members") or ()
+                if name in m[2]
+                and (by_number.get(m[0]) or {}).get("headRefOid") == m[1]}
+        if not held:
+            continue
+        out("INSTANCE-LATE %s: no verdict on train 1's top %s in %d "
+            "minutes; #%s held, and the rest goes on without them" % (
+                context, short(top.get("sha") or ""), minutes,
+                ", #".join(str(n) for n in sorted(held))))
+        saved.update(held={str(n): h for n, h in held.items()},
+                     at=iso(when), context=context, creator=creator,
+                     name=name, minutes=minutes)
+        if live:
+            save_json(path, saved)
+        return {n: INSTANCE_LATE_REASON % (context, minutes) for n in held}
+    return {}
+
+
+def answered_since(state_dir, github, context, creator, since, main_tip):
+    """designs/0057 §7: whether `context`, as `creator` posts it, has a
+    final verdict newer than `since` on the default branch's tip or on
+    a top TOPS_FILE says is published: the instance answers again."""
+    tops = load_json(os.path.join(state_dir, TOPS_FILE), {})
+    branches = (tops.get("branches") if isinstance(tops, dict) else None) \
+        or {}
+    shas = [main_tip] + [v.get("sha") for v in branches.values()
+                         if isinstance(v, dict) and v.get("sha")]
+    for sha in dict.fromkeys(shas):
+        for status in github.api(*status_path(sha)) or ():
+            if status.get("context") == context \
+                    and (status.get("creator") or {}).get("login") == creator \
+                    and status.get("state") not in (None, "pending") \
+                    and (status.get("updated_at") or status.get(
+                        "created_at") or "") > since:
+                return True
+    return False
+
+
 def instance_red_start(state_dir, repo, by_number, main_tip, github, out,
                        run=sh):
     """designs/0057 §6: the search INSTANCE_SEARCH_FILE is to keep for
@@ -10624,6 +10730,8 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
         searching_for, probe = instance_search(
             state_dir, repo, prs, approvals, reds, main_tip, github, said,
             live, record, out, run)
+        searching_for.update(instance_late(state_dir, prs, main_tip, github,
+                                           when, live, out))
         for number, why in searching_for.items():
             held[str(number)] = why
         if searching_for:

@@ -1702,7 +1702,8 @@ platform. Without an instance, `forge-pr-check` runs as before.
 | `main_paths` | The block only, and refused in `checks`: `true` scopes the default branch's heads by `pull_requests.paths` too (default `false`; see below). Needs `paths` and `main` `every` or `newest`. |
 | `gate` | The block only, and refused in `checks`: `true` makes the Merger wait for this instance's context too, on each pull request the instance applies to (default `false`; see below). |
 | `reviewed_heads` | The block only, and refused in `checks`, whose context the Merger requires on every head and the reviewers read: `true` or `{"early_label": name}` runs a head only once its pull request is released, approved by a reviewer agent, armed, or asked for early (default none: off; `true` is `{}`, no early label; see below). Refused with `merge.approval` `"green"` and with no agent of kind `reviewer`; `forge-config check` warns without `labels.armed`. [designs/0064](designs/0064-a-scarce-instance-runs-only-reviewed-heads.md). |
-| `tier` | The block only, and refused in `checks`: `"head"` (default) or `"train"`, an instance that checks the Merger's trains' tops rather than heads ([designs/0057](designs/0057-a-second-instance-checks-trains-not-heads.md); being built). Needs `gate: true` and `merge.test_ahead.trains` `"live"`. See below. |
+| `tier` | The block only, and refused in `checks`: `"head"` (default) or `"train"`, an instance that checks the Merger's trains' tops rather than heads ([designs/0057](designs/0057-a-second-instance-checks-trains-not-heads.md)). Needs `gate: true` and `merge.test_ahead.trains` `"live"`. See below. |
+| `train_wait_minutes` | The block only, with `tier: "train"`: how long the first train waits for the instance's verdict on its top before the train's members in its scope are held and the rest goes on (default 60). See below. |
 | `reviewed_heads.early_label` | none: a label that releases the head it is on, once, and is taken off. On a head out of `pull_requests`' scope it is taken off with a comment saying it does nothing there. |
 | `lock` | The block only: the host's own exclusive lock, a directory that agents sharing the machine take with `mkdir`, as `{"dir": path, "wait_minutes": n}` (`wait_minutes` default 60). Before its first step a run takes it and writes `owner` inside (`forge-pr-check <instance> #<pr> <sha> pid <pid> since <time>`, the time it took the lock), so an agent waiting on it sees who holds it and since when. A run that had to wait logs `LOCK-WAITED <seconds> s for #<pr> <sha>: <holder>` once it has the lock. It lets go when the run ends, however it ends, and only while the owner file still names it. While someone else holds it the run waits, then after `wait_minutes` gives up as a `HOST-FAULT`, naming the holder. That fault isn't counted toward a head's `error`, since the host is busy rather than broken. |
 
@@ -1792,11 +1793,15 @@ in the instance's state directory. Without `reviewed_heads` every head
 in scope is run, as before.
 
 **`tier`: an instance that checks trains, not heads**
-([designs/0057](designs/0057-a-second-instance-checks-trains-not-heads.md);
-being built). For a gated instance on a scarce host, where runs of
+([designs/0057](designs/0057-a-second-instance-checks-trains-not-heads.md)).
+For a gated instance on a scarce host, where runs of
 heads in its scope fill the slot and hold each pull request for hours.
 `"head"`, the default, is as above. `"train"` needs `gate: true` and
-`merge.test_ahead.trains` `"live"`. What is built so far:
+`merge.test_ahead.trains` `"live"`. To turn it on, set `tier:
+"train"` in the block, keep `pull_requests.paths` (they now say which
+pull requests' trains it checks, and a head runs only with the label),
+and add `merge.train_branch` to the CI workflow's `branches-ignore`
+(below). Then:
 
 * **The tops are published.** Each live tick pushes the top of every
   train with a member in the instance's scope to `merge.train_branch`
@@ -1897,10 +1902,32 @@ heads in its scope fill the slot and hold each pull request for hours.
   search is kept in `instance-search.json`, and `train-tops.json`'s
   `published` keeps, by tree, the last commits published with it.
 
-Until the last step is built (a train waiting at most
-`train_wait_minutes` for the instance, so that a dead host holds only
-its own scope), a project should not set `tier: "train"`: a train the
-instance never answers stops every train behind it.
+* **A late instance holds only its own scope.** A train the instance
+  hasn't answered stops every train behind it. So once the first
+  train's top has gone `train_wait_minutes` (default 60) since it was
+  first published with its tree with no final verdict from the
+  instance, the train's members in its scope are held (`waiting for
+  <context>, which gave no verdict on its train's top in <n> minutes;
+  boards again once it answers`), with no head run asked for, and the
+  rest of the train is cut again and merges on the build check alone
+  (`INSTANCE-LATE <context>: no verdict on train 1's top …; #a, #b
+  held, and the rest goes on without them`). They board again once the
+  instance posts any final verdict after the hold, on a published top
+  or on the default branch's tip, or once one of them is pushed to
+  (`INSTANCE-LATE <context>: it has answered since; … back in the
+  queue`). A stall the Merger reports meanwhile names the instance in
+  the front pull request's reason. The hold is kept in
+  `instance-late.json`.
+* **CI doesn't run on the tops.** `forge-config check` warns when
+  `merge.ci_workflow`'s file in `.github/workflows` doesn't list the
+  prefix under `branches-ignore`, for example:
+
+  ```yaml
+  on:
+    push:
+      branches-ignore:
+        - 'forge-train/**'
+  ```
 
 **`main_paths`: which default-branch heads an instance runs.** With
 `main` `every` or `newest`, an instance runs every new default-branch

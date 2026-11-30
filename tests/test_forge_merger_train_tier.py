@@ -88,6 +88,59 @@ class Configuration(unittest.TestCase):
         self.assertEqual(config.check(train_tier_project(
             train_branch="checks/train-")), [])
 
+    def test_train_wait_minutes(self):
+        data = train_tier_project()
+        data["checks"]["instances"]["mac"]["train_wait_minutes"] = 30
+        self.assertEqual(config.check(data), [])
+        m.configure(config.Project(data, None))
+        self.assertEqual(m.TRAIN_WAIT, {"mac": 30})
+        m.configure(config.Project(train_tier_project(), None))
+        self.assertEqual(m.TRAIN_WAIT, {"mac": 60})
+        data["checks"]["instances"]["mac"]["train_wait_minutes"] = 0
+        self.assertIn("checks.instances.mac.train_wait_minutes must be at "
+                      "least 1", config.check(data))
+        data = train_tier_project(tier="head")
+        data["checks"]["instances"]["mac"]["train_wait_minutes"] = 30
+        self.assertTrue(any("train_wait_minutes: only with tier" in p
+                            for p in config.check(data)))
+        data = train_tier_project()
+        data["checks"]["train_wait_minutes"] = 30
+        self.assertTrue(any(p.startswith("checks.train_wait_minutes: only "
+                                         "an instance") for p in
+                            config.check(data)))
+
+    def test_the_ci_workflow_must_ignore_the_tops(self):
+        root = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, root)
+        flows = os.path.join(root, ".github", "workflows")
+        os.makedirs(flows)
+        data = train_tier_project(ci_workflow="ci")
+
+        def said(text, name="ci.yml"):
+            with open(os.path.join(flows, name), "w") as handle:
+                handle.write(text)
+            return config.warnings(data, root)
+        self.assertEqual(said("name: ci\non:\n  push:\n    branches-ignore:"
+                              "\n      - 'forge-train/**'\n"), [])
+        self.assertEqual(said("name: ci\non:\n  push:\n    branches-ignore:"
+                              " [gh-pages, forge-train/*]\n"), [])
+        got = said("name: ci\non:\n  push:\n    branches-ignore:\n"
+                   "      - gh-pages\n")
+        self.assertEqual(len(got), 1)
+        self.assertIn("doesn't list forge-train/ under branches-ignore", got[0])
+        # Found by its name, not its file's.
+        os.remove(os.path.join(flows, "ci.yml"))
+        self.assertEqual(said("name: \"ci\"\non:\n  push:\n    branches-"
+                              "ignore: ['forge-train/**']\n", "build.yaml"), [])
+        os.remove(os.path.join(flows, "build.yaml"))
+        self.assertIn("no workflow of that name", said(
+            "name: other\n", "other.yml")[0])
+        # Nothing to warn of without the tier, or without a workflow.
+        self.assertEqual(config.warnings(train_tier_project(tier=None), root),
+                         [])
+        self.assertEqual(config.warnings(train_tier_project(ci_workflow=""),
+                                         root), [])
+
 
 class Scope(RepoCase):
 
@@ -608,6 +661,48 @@ class Simulated(unittest.TestCase):
                       "suspects", said[0])
         self.assertIn("green through #30, red through #31", said[2])
         self.assertEqual(left, "")
+
+    def test_a_dead_instance_holds_only_its_own_scope(self):
+        merger = ms.load_merger()
+        merger.configure(ms.project(tier="train"))
+        with tempfile.TemporaryDirectory() as root:
+            sim = ms.Sim(merger, root, ms.day(), mac_tier="train",
+                         mac_slots=0)
+            got = sim.run(300, whole=True)
+            open_now = sorted(n for n, p in sim.world.prs.items()
+                              if p["state"] == "OPEN")
+        self.assertEqual(got.broken, [])
+        # Every pull request but the instance's and the red one.
+        self.assertEqual(open_now, [5, 10, 21, 22])
+        late = [l for l in got.lines if " INSTANCE-LATE " in l]
+        self.assertEqual(len(late), 1, late)
+        self.assertIn("in 60 minutes; #5, #21, #22 held, and the rest goes "
+                      "on without them", late[0])
+
+    def test_they_board_again_once_it_answers(self):
+        merger = ms.load_merger()
+        merger.configure(ms.project(tier="train"))
+        with tempfile.TemporaryDirectory() as root:
+            sim = ms.Sim(merger, root, ms.day(), mac_tier="train",
+                         mac_slots=0)
+
+            def revive():
+                if sim.world.now >= ms.START + __import__(
+                        "datetime").timedelta(minutes=150):
+                    sim.check.mac_slots = 1
+                    # It runs the default branch when it comes back.
+                    tip = sim.world.main()
+                    if tip not in sim.check.posted:
+                        sim.check.post(tip, "success", "green", ms.GATED)
+            sim.each_minute.append(revive)
+            got = sim.run(400, whole=True)
+            open_now = sorted(n for n, p in sim.world.prs.items()
+                              if p["state"] == "OPEN")
+        self.assertEqual(got.broken, [])
+        self.assertEqual(open_now, [10])
+        self.assertTrue(any("INSTANCE-LATE vm/mac: it has answered since; "
+                            "#5, #21, #22 back in the queue" in l
+                            for l in got.lines), got.lines)
 
     def test_without_the_tier_nothing_is_published(self):
         got, left = self.run_day(None)

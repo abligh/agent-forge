@@ -343,8 +343,8 @@ head`): the check hands it back when it reaches it.
   `"dry-run"` only logs the trains it would cut (`TRAIN-DRY`,
   `trains-dry.json`).
 * **Trains an instance checks** (a gated instance's `tier: "train"`,
-  [designs/0057](../designs/0057-a-second-instance-checks-trains-not-heads.md);
-  being built): each train with a member in that instance's scope has
+  [designs/0057](../designs/0057-a-second-instance-checks-trains-not-heads.md)):
+  each train with a member in that instance's scope has
   its top pushed to GitHub as `merge.train_branch` + its place
   (`forge-train/0` for the first), with a lease, and the branch is
   deleted when the train goes (`TRAIN-TOPS`, `train-tops.json`). A new
@@ -357,7 +357,10 @@ head`): the check hands it back when it reaches it.
   in scope, or starts a search over them, whose prefix is published
   as `<train_branch>s1` (`INSTANCE-RED`, `INSTANCE-SEARCH`,
   `SUSPECT-RED`, `instance-search.json`, `instance-cleared.json`); an
-  inherited red holds them instead.
+  inherited red holds them instead. A first train the instance hasn't
+  answered in `train_wait_minutes` has its members in scope held until
+  the instance answers anything, and goes on without them
+  (`INSTANCE-LATE`, `instance-late.json`).
 
 The pull requests that fix a red default branch, and whether a red is
 only the default branch's, come from the build check's state. That is
@@ -427,6 +430,7 @@ In the state directory (`--state-dir`, default
 | `ahead.json` | The predictions, batches and trains (`test_ahead`). |
 | `train-tops.json` | The train tops pushed for instances that check trains (`tier: "train"`), by branch, and by tree the last commits published with it (`published`). |
 | `instance-search.json` | Such an instance's red on the first train's top: the suspects, the search's bounds, or the default branch's red it inherited. |
+| `instance-late.json` | The members of the first train held because such an instance didn't answer on its top in `train_wait_minutes`, and since when. |
 | `instance-cleared.json` | The members of such a red train that its search cleared, each with its head and the tree it merges as. |
 | `handed-back.json` | What was handed back, per approval and head. |
 | `held-said.json`, `held-conflicting.json` | Which holds were said. |

@@ -59,7 +59,13 @@ a key the file leaves out is absent, even if it has a default.
 * `check` prints
   `forge-config: <path> is good: project <name>, <repo>, <n> agent(s),
   <m> reviewer(s)`, or `<path> has <n> problem(s):` on stderr, then
-  each problem indented.
+  each problem indented. A good file may still get warnings on stderr,
+  `forge-config: warning: ...`, for settings that work but likely not
+  as meant: an instance's `reviewed_heads` without `labels.armed`, or
+  an instance with `tier: "train"` whose `merge.ci_workflow`, read
+  from the checkout's `.github/workflows` (by its `name:`, else its
+  file's name), doesn't list `merge.train_branch` under
+  `branches-ignore`. The exit status is 0 either way.
 * `get` prints the value, or `no '<KEY>' in <path>` on stderr.
 * `agents` prints, for each agent, `<name>\t<kind>\t<slug>\t<session>`.
   The kind defaults to `developer`. The slug is the agent's `slug`,

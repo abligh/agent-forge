@@ -885,7 +885,8 @@ class SimCheck:
         self.posted[key] = (state, description)
         w.statuses[sha].insert(0, {
             "context": context, "state": state, "description": description,
-            "creator": {"login": POSTER}})
+            "creator": {"login": POSTER}, "created_at": iso(w.now),
+            "updated_at": iso(w.now)})
 
     def ahead(self):
         try:
@@ -1413,7 +1414,8 @@ class Monitor:
                     # members ahead of it have merged.
                     break
                 minute = iso(w.now)[11:16]
-                if any(l.startswith(minute + " SUSPECT-RED")
+                if any(l.startswith((minute + " SUSPECT-RED",
+                                     minute + " INSTANCE-LATE"))
                        for l in self.sim.lines):
                     # One found red on its own leaves, and the trains
                     # with or behind it change: with own_green_to_board

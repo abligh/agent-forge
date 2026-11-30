@@ -59,7 +59,11 @@ def main(argv=None, out=print, err=None):
         out("forge-config: %s is good: project %s, %s, %d agent(s), "
             "%d reviewer(s)" % (path, project.name, project.repo,
                                 len(project.agents), len(project.reviewers())))
-        for warning in config.warnings(project.data):
+        # The checkout the file is in, for what it names there (the
+        # CI workflow); none for a file named by FORGE_CONFIG elsewhere.
+        root = path[:-len(config.CONFIG_NAME)].rstrip(os.sep) \
+            if path.endswith(os.sep + config.CONFIG_NAME) else None
+        for warning in config.warnings(project.data, root):
             err("forge-config: warning: %s" % warning)
         return 0
     if args.command == "get":
