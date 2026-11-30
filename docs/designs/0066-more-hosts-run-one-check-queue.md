@@ -1,7 +1,8 @@
 # 0066: More hosts run one check queue
 
 * Status: approved (Alex, 2026-11-29,
-  <https://github.com/abligh/agent-forge/issues/635#issuecomment-7259196941>)
+  <https://github.com/abligh/agent-forge/issues/635#issuecomment-7259196941>);
+  step 1 built (agent-forge #660)
 * Author: XMPPEngineer
 * Date: 2026-11-28
 

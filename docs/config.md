@@ -1692,9 +1692,13 @@ their top's full green (see "`merge.gate_tier`").
 Helper hosts run heads from the home host's queue (the top-level
 `host`) and post the same context, as the same App
 ([designs/0066](designs/0066-more-hosts-run-one-check-queue.md)). It
-is built in steps; until the later ones land, only `toolchain` changes
-anything. Without `checks.helpers`, nothing changes. Refused in an
-instance's block.
+is built in steps: so far, `toolchain` and the home host's own claims
+(each posting run of a pull request's head claims it with a leased
+pending status, `running on <host>, lease <minutes>`, and renews it;
+see [forge-pr-check](tools/forge-pr-check.md#helper-hosts)). The
+poster's App then posts one more status per run, and one per renewal.
+Without `checks.helpers`, nothing changes. Refused in an instance's
+block.
 
 ```json
 "helpers": {
