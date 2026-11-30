@@ -96,9 +96,16 @@ scope only:
     credential.https://github.com.useHttpPath = false
 
 `<install>` is the directory of the agent-forge copy this tool runs
-from, which outlives any worktree. `--helper` stores another command in
-its place. The empty helper comes first to
-clear a helper set at a broader scope, such as by `gh auth setup-git`.
+from, which outlives any worktree. When that copy is one release of an
+installation kept by [`forge-install --versions`](forge-install.md)
+(`<install>.d/<sha>`, which a later pin retires and deletes), it is
+the installation's link instead, which always names the current
+release, so the stored helper still exists after a pin bump
+(agent-forge #648). A worktree set up before this stores the release's
+own path: `--check` reports it, and running it again without `--check`
+re-points it. `--helper` stores another command in its place. The
+empty helper comes first to clear a helper set at a broader scope,
+such as by `gh auth setup-git`.
 A key that already holds exactly these values is left alone; one that
 holds anything else is replaced, not added to. `remote.origin.url` is
 unchanged, so fetching still uses SSH. It then reads the values back
