@@ -5067,6 +5067,45 @@ class TickAhead(RepoCase):
         self.assertFalse(any(l.startswith("TRAIN-CUT 1") for l in lines),
                          lines)
 
+    def test_a_red_train_a_member_left_is_searched_at_once(self):
+        # agent-forge #683: a member left a train in the tick its top
+        # went red, so the trains were cut again and the red tree
+        # judged nothing; the rest, the red one among them, boarded a
+        # new train, red too half an hour later, before any search.
+        m.configure(project(test_ahead={"batch": 3, "batches": 2,
+                                        "trains": "live",
+                                        "train_merge": True}))
+        prs = [self.item(), self.other_pr()]
+        self.repo.branch("seventh", "origin/main")
+        sha = self.repo.commit("s.txt", "seventh\n", "seventh")
+        self.repo.publish_pr(7, sha)
+        self.repo.branch("feature", "feature")
+        prs.append(pr(7, T1, head=sha, reviews=[review(REVIEWER, oid=sha)]))
+        record, _ = self.tick(prs, conclusions=(None,), live=True)
+        self.assertEqual(record["trains"], [[5, 6, 7]])
+        top = self.ahead_json()["entries"][2]
+        red = {"results": {top["sha"]: {"tree": top["tree"], "ok": False}}}
+        # #6 leaves the queue as its train's top is found red.
+        record, lines = self.tick([prs[0], prs[2]], conclusions=(None,),
+                                  live=True, minutes=1, check_state=red)
+        self.assertIn("TRAIN-RED #5..#7: its top was red when #6 left it; "
+                      "its 2 members left are the suspects, and none "
+                      "boards a new train", lines)
+        self.assertNotIn("trains", record)
+        saved = m.load_json(os.path.join(self.state, m.SUSPECTS_FILE), {})
+        self.assertEqual([e["pr"] for e in saved["suspects"]], [5, 7])
+        self.assertEqual(saved["left"], [6])
+        self.assertEqual(saved["tree"], top["tree"])
+        kept = self.ahead_json()["kept_trains"]
+        self.assertEqual([e["pr"] for e in kept["entries"]], [5, 6, 7])
+        # Without a member gone, the red top's own search starts as before.
+        self.assertIsNone(m.red_train_left(
+            {"trains": True, "entries": [
+                {"pr": 5, "head": "a", "tree": "t5"},
+                {"pr": 6, "head": "b", "tree": "t6"}],
+             "batch": {"size": 2}},
+            lambda tree: False, {5: "a", 6: "b"}, {5: "a", 6: "b"}))
+
     def searching(self, **merge):
         """A red train #5..#6 whose search has run one tick: its
         check_state, with keep_trains on and `self.labelled` saying
