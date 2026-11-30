@@ -17,9 +17,10 @@ def comment(cid, at, login=OWNER, kind="User", assoc="OWNER", updated=None,
 
 class FakeGitHub:
     def __init__(self, comments, owner=OWNER, opened="2026-10-01T00:00:00Z",
-                 fail=None):
+                 fail=None, org=None, membership=None):
         self.comments, self.owner, self.opened, self.fail = \
             comments, owner, opened, fail
+        self.org, self.membership = org, membership
         self.tokens = set()
 
     def __call__(self, url, token, scheme="Bearer", method="GET", body=None):
@@ -33,7 +34,15 @@ class FakeGitHub:
         if path == "/repos/example/widget/issues/7":
             return 200, {"created_at": self.opened}
         if path == "/repos/example/widget":
-            return 200, {"owner": {"login": self.owner}}
+            if self.org:
+                return 200, {"owner": {"login": self.org,
+                                       "type": "Organization"}}
+            return 200, {"owner": {"login": self.owner, "type": "User"}}
+        if self.org and path == "/orgs/%s/memberships/%s" % (self.org,
+                                                             OWNER):
+            if self.membership is None:
+                return 403, {}
+            return 200, self.membership
         return 404, {}
 
 
@@ -106,6 +115,62 @@ class Decisions(unittest.TestCase):
             import io
             with contextlib.redirect_stderr(io.StringIO()):
                 self.run_tool(FakeGitHub([]), "bdoy")
+
+
+class Organization(unittest.TestCase):
+    """agent-forge #619: on an organization's repository the configured
+    owner decides, whatever association GitHub reports."""
+
+    ASK = Decisions.ASK
+    ADMIN = {"role": "admin", "state": "active"}
+
+    def run_tool(self, gh):
+        self.out, self.err = [], []
+        return tool.main(["--issue", "7", "--answering", "1"],
+                         self.out.append, self.err.append, gh,
+                         lambda: config.Project(example(), str(EXAMPLE)),
+                         {"GH_TOKEN": "t"})
+
+    def test_the_configured_owner_as_member_or_contributor_decides(self):
+        for assoc in ("MEMBER", "CONTRIBUTOR"):
+            gh = FakeGitHub([self.ASK, comment(2, "2026-10-03T00:00:00Z",
+                                               assoc=assoc)],
+                            org="example-org", membership=self.ADMIN)
+            self.assertEqual(self.run_tool(gh), 0, assoc)
+            self.assertFalse(any("UNVERIFIED" in o for o in self.out))
+
+    def test_someone_else_does_not(self):
+        gh = FakeGitHub([self.ASK, comment(2, "2026-10-03T00:00:00Z",
+                                           login="someone", assoc="MEMBER")],
+                        org="example-org", membership=self.ADMIN)
+        self.assertEqual(self.run_tool(gh), 1)
+
+    def test_a_bot_does_not(self):
+        gh = FakeGitHub([self.ASK, comment(2, "2026-10-03T00:00:00Z",
+                                           kind="Bot", assoc="MEMBER")],
+                        org="example-org", membership=self.ADMIN)
+        self.assertEqual(self.run_tool(gh), 1)
+
+    def test_an_unreadable_role_is_said(self):
+        gh = FakeGitHub([self.ASK, comment(2, "2026-10-03T00:00:00Z",
+                                           assoc="CONTRIBUTOR")],
+                        org="example-org")
+        self.assertEqual(self.run_tool(gh), 0)
+        self.assertTrue(self.out[0].startswith("UNVERIFIED-ORG-ROLE"))
+
+    def test_a_non_admin_is_2(self):
+        gh = FakeGitHub([self.ASK, comment(2, "2026-10-03T00:00:00Z",
+                                           assoc="MEMBER")],
+                        org="example-org",
+                        membership={"role": "member", "state": "active"})
+        self.assertEqual(self.run_tool(gh), 2)
+
+    def test_edited_is_still_2(self):
+        gh = FakeGitHub([self.ASK, comment(2, "2026-10-03T00:00:00Z",
+                                           assoc="MEMBER",
+                                           updated="2026-10-04T00:00:00Z")],
+                        org="example-org", membership=self.ADMIN)
+        self.assertEqual(self.run_tool(gh), 2)
 
 
 if __name__ == "__main__":
