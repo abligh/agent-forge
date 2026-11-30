@@ -74,6 +74,10 @@
     ],
     "owners": {
       "triage": "XMPPEngineer"
+    },
+    "busy_backlog": {
+      "untouched_hours": 6,
+      "per_day": 2
     }
   },
   "machinery": {
