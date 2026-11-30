@@ -134,7 +134,7 @@ WORKFLOW_FILE_RE = re.compile(r"^[A-Za-z0-9._-]+\.ya?ml$")
 MERGE = {"merger": str, "ci_workflow": str, "gate": list,
          "stall_minutes": int, "stall_alert": dict,
          "test_ahead": (dict, bool),
-         "hold_conflicting": bool, "yield_after_hand_back": int,
+         "hold_conflicting": bool, "main_conflicts": bool, "yield_after_hand_back": int,
          "yield_cap": int, "yield_ignores_conflicts": bool,
          "right_of_way": dict, "code_owners": bool,
          "early_conflicts": bool, "stacks": dict, "resolve": (list, dict),
