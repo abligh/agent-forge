@@ -5712,11 +5712,12 @@ class TickAhead(RepoCase):
         self.assertTrue(any(l.startswith("SEARCH-ENDED #6: new head")
                             for l in lines), lines)
 
-    def red_alone(self, rerun_label=None):
+    def red_alone(self, rerun_label=None, **ahead):
         """#5 and #6 a batch whose top is red, then #5 red on its own:
         the ticks' records and lines, and the red check state. With
-        `rerun_label`, as labels.rerun."""
-        configured = project(test_ahead={"batch": 2})
+        `rerun_label`, as labels.rerun, and `ahead` more of
+        merge.test_ahead."""
+        configured = project(test_ahead=dict({"batch": 2}, **ahead))
         if rerun_label:
             configured.data.setdefault("labels", {})["rerun"] = rerun_label
         m.configure(configured)
@@ -5994,10 +5995,95 @@ class TickAhead(RepoCase):
         self.assert_still_out(prs, self.rerun(red, "2026-10-07T12:01:30Z"))
 
     def test_the_hand_back_names_the_rerun_label(self):
-        self.red_alone(rerun_label="Rerun")
+        self.red_alone(rerun_label="Rerun", rerun_red_suspect=False)
         body = self.github.writes[-1][2]["body"]
         self.assertIn("If you believe the red was a flake, put the `Rerun` "
                       "label on this pull request", body)
+
+    def test_a_suspect_red_on_its_own_is_run_once_more_first(self):
+        # agent-forge #684: one project, 2026-11-30, two of five suspects
+        # handed back as red on their own were host faults (one went
+        # green run again, one failed in a slot with corrupt build
+        # state).
+        prs, record, lines, red = self.red_alone(rerun_label="Rerun")
+        self.assertIn("SUSPECT-RERUN #5: red on its own at %s; run once "
+                      "more (Rerun) before a hand-back, and out of batches "
+                      "meanwhile" % self.head[:10], lines)
+        self.assertFalse([l for l in lines if "SUSPECT-RED" in l])
+        self.assertIn((("POST", SLUG + "/issues/5/labels",
+                        {"labels[]": "Rerun"})),
+                      [tuple(w) for w in self.github.writes])
+        self.assertFalse([w for w in self.github.writes
+                          if w[1] == SLUG + "/issues/5/comments"])
+        mine = [d for d in record["decisions"] if d.get("suspect")]
+        self.assertEqual([(d["pr"], d["action"]) for d in mine],
+                         [(5, "WAIT")])
+        self.assertNotIn(5, record["ahead"])
+        # Waiting for the run: still out, nothing said.
+        record, lines = self.tick(prs, conclusions=(None,), live=True,
+                                  minutes=2, check_state=red)
+        self.assertEqual([d["action"] for d in record["decisions"]
+                          if d["pr"] == 5], ["WAIT"])
+        self.assertNotIn(5, record["ahead"])
+        self.assertFalse([w for w in self.github.writes
+                          if "/issues/5/" in w[1]])
+        # Red again: handed back as before, once.
+        self.rerun(red, "2026-10-07T12:02:30Z", ok=False)
+        record, lines = self.tick(prs, conclusions=(None,), live=True,
+                                  minutes=3, check_state=red)
+        self.assertIn("SUSPECT-RED #5: red on its own at %s, and red again "
+                      "when run once more; handed back, and out of batches "
+                      "until a new head" % self.head[:10], lines)
+        back = [d for d in record["decisions"] if d["pr"] == 5]
+        self.assertEqual([(d["action"], d["result"]) for d in back],
+                         [("HAND-BACK", "done")])
+        body = self.github.writes[-1][2]["body"]
+        self.assertIn("It stays out of the Merger's batches", body)
+        self.assertEqual(m.load_json(os.path.join(
+            self.state, m.SUSPECT_RERUNS_FILE), {}), {"red": 1})
+        # Said once, and still out.
+        writes = len(self.github.writes)
+        record, lines = self.tick(prs, conclusions=(None,), live=True,
+                                  minutes=4, check_state=red)
+        self.assertNotIn(5, record["ahead"])
+        self.assertFalse([l for l in lines if "SUSPECT-RED" in l])
+        self.assertFalse([w for w in self.github.writes[writes:]
+                          if "/issues/5/" in w[1]])
+
+    def test_a_green_rerun_of_the_merger_s_own_is_a_host_red(self):
+        prs, _, _, red = self.red_alone(rerun_label="Rerun")
+        self.rerun(red, "2026-10-07T12:01:30Z")
+        record, lines = self.tick(prs, conclusions=(None,), live=True,
+                                  minutes=2, check_state=red)
+        self.assertIn("SUSPECT-CLEARED #5: green rerun at %s; back in the "
+                      "queue (the Merger's own rerun: a flaky or host red)"
+                      % self.head[:10], lines)
+        self.assertEqual(record["suspects_cleared"], [5])
+        self.assertIn(5, record["ahead"])
+        self.assertFalse([d for d in record["decisions"]
+                          if d["pr"] == 5 and d["action"] == "HAND-BACK"])
+        self.assertEqual(m.load_json(os.path.join(
+            self.state, m.SUSPECT_RERUNS_FILE), {}), {"green": 1})
+
+    def test_a_rerun_that_never_comes_is_handed_back(self):
+        prs, _, _, red = self.red_alone(rerun_label="Rerun")
+        record, lines = self.tick(prs, conclusions=(None,), live=True,
+                                  minutes=1 + 3 * 60 + 1, check_state=red)
+        self.assertIn("SUSPECT-RED #5: red on its own at %s, and not run "
+                      "again within 3 hours; handed back, and out of "
+                      "batches until a new head" % self.head[:10], lines)
+        results = [d["result"] for d in record["decisions"] if d["pr"] == 5]
+        self.assertEqual(results[0], "done")
+        self.assertLessEqual(set(results[1:]), {"already said"})
+        self.assertEqual(m.load_json(os.path.join(
+            self.state, m.SUSPECT_RERUNS_FILE), {}), {"late": 1})
+
+    def test_a_head_already_run_again_is_handed_back_at_once(self):
+        # labels.rerun runs a head again only once.
+        self.assertFalse(m.suspect_rerun_wanted(
+            {"reruns": {"a" * 40: {}}}, "a" * 40))
+        self.assertFalse(m.suspect_rerun_wanted(
+            {"results": {"a" * 40: {"ok": True, "rerun_of": []}}}, "a" * 40))
 
     def test_without_the_key_a_red_suspect_waits_to_be_reached(self):
         m.configure(project(test_ahead={"batch": 2,

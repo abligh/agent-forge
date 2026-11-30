@@ -100,6 +100,11 @@ lane's slot is not counted) and whether there is a `nightly` section
   too, as the step's log says them (`steps_parts` and
   `steps_parts_wall`, agent-forge #548): a step that runs several parts
   shows which of them grew;
+* where red runs went red (`red_steps`, agent-forge #687), by tier:
+  from each red verdict's `red_at` in `state.json`, the step that
+  failed first, how many seconds into the run it failed, and how long
+  the run went on after it, overall and by that step. It says how much
+  of a red run's time came after it was already red;
 * red train tops per merge (`red_train_tops_per_merge`): the Merger's
   predictions whose run went red, over the merges. Each is a red no
   head's own check found.
