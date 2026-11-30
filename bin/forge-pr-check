@@ -111,6 +111,19 @@ given up on with `error`, until `labels.rerun` (below) tries it again.
 A red verdict says the head is broken, and
 its author would otherwise be sent to fix what isn't hers.
 
+**A run cut short by a container restart is run again, once, by
+itself** (agent-forge #623). While a pull request's head runs, its
+waiting entry carries `running` (the worker's pid, its slot and when it
+started), put there under the slot's lock and taken off however the
+worker ends, short of being killed. A tick that finds the mark with the
+slot's lock no longer naming that worker (it died with no verdict), or
+this container's start (`container_started`: process 1's start after
+boot) later than the run's, logs `RESTARTED` and queues the head again
+in its old place, posting `pending` with the reason and no red. It
+isn't `labels.rerun`'s rerun. A second cut-short run of the same head
+(`restarts`) is given up on as a host fault: `GAVE-UP`, `error`, until
+`labels.rerun` tries it again.
+
 **A stale build cache is cleared, and the head run again**
 (`checks.cache_fault_text`, designs/0022's amendment of 2026-10-26). A
 red whose failed step's tail holds every string of one of its entries
@@ -1166,6 +1179,8 @@ MAX_ERRORS = 3
 # How long a head just started is left to its worker before another
 # tick may start it: longer than a worker takes to take its lock.
 START_GRACE = datetime.timedelta(seconds=60)
+# When this container started (agent-forge #623); tests replace it.
+BOOTED = None
 # Checks run at once; FORGE_PR_CHECK_SLOTS overrides it.
 DEFAULT_SLOTS = 2
 SLOTS = DEFAULT_SLOTS
@@ -2017,6 +2032,118 @@ def holder_fields(line):
             pid = int(part[4:])
     return (int(parts[0][1:]), parts[1], parts[2], pid,
             "ahead" in parts[3:] or "main" in parts[3:])
+
+
+def container_started(proc="/proc"):
+    """When this container (or host) started: its process 1's start,
+    `starttime` in /proc/1/stat (clock ticks since boot) after /proc/stat's
+    `btime`. None when either can't be read (agent-forge #623)."""
+    try:
+        with open(os.path.join(proc, "stat")) as handle:
+            btime = next(int(line.split()[1]) for line in handle
+                         if line.startswith("btime "))
+        with open(os.path.join(proc, "1", "stat")) as handle:
+            # The command name is in parentheses and may hold spaces.
+            fields = handle.read().rpartition(")")[2].split()
+        ticks = int(fields[19])
+        hertz = os.sysconf("SC_CLK_TCK")
+    except (OSError, ValueError, StopIteration, IndexError):
+        return None
+    return datetime.datetime.fromtimestamp(btime + ticks / hertz,
+                                           datetime.timezone.utc)
+
+
+def mark_running(state_dir, sha, slot, started, pid=None):
+    """Under the slot's lock: stamp `running` on sha's waiting entry, so
+    that a tick can tell a run cut short by a container restart from
+    one that ended (agent-forge #623). `clear_running` takes it off as
+    the worker ends, whatever way it ends short of being killed."""
+    with state_lock(state_dir):
+        state = load(state_dir)
+        entry = state["waiting"].get(sha)
+        if entry is None:
+            return
+        entry["running"] = {"pid": pid or os.getpid(), "slot": slot,
+                            "at": iso(started)}
+        save(state_dir, state)
+
+
+def clear_running(state_dir, sha, pid=None):
+    """Take this worker's `running` stamp off sha's waiting entry, if it
+    is still there and still this worker's."""
+    with state_lock(state_dir):
+        state = load(state_dir)
+        entry = state["waiting"].get(sha)
+        if entry is None or (entry.get("running") or {}).get("pid") \
+                != (pid or os.getpid()):
+            return
+        entry.pop("running", None)
+        save(state_dir, state)
+
+
+def cut_short(state, holder, boot):
+    """[(sha, entry, why)] of the waiting heads whose run was cut short
+    by a container restart (agent-forge #623): stamped `running`, and
+    either their slot's lock no longer names the run's worker (it died
+    with no verdict) or this container started after the run did (the
+    worker and its steps were restarted under it). `holder(slot)` is
+    the slot's lock line as `holder_fields`."""
+    found = []
+    for sha, entry in state["waiting"].items():
+        mark = entry.get("running")
+        if not isinstance(mark, dict):
+            continue
+        # Read now, under the state lock: a worker stamps its mark under
+        # it after taking its slot's lock, so the lock read here can't be
+        # older than the mark.
+        got = holder(mark.get("slot"))
+        alive = bool(got) and got[1] == sha and got[3] == mark.get("pid")
+        try:
+            began = parse(mark["at"])
+        except (KeyError, TypeError, ValueError):
+            began = None
+        if boot is not None and began is not None and boot > began:
+            found.append((sha, entry, "the container started at %s, after "
+                          "the run" % iso(boot)))
+        elif not alive:
+            found.append((sha, entry, "its worker (pid %s) is gone with no "
+                          "verdict" % mark.get("pid")))
+    return found
+
+
+def take_restarts(state, boot, when, state_dir, out=print, holder=None):
+    """Under the state lock: each head whose run a container restart cut
+    short is queued again in place, once (agent-forge #623). It keeps its
+    `since`, so its place, isn't labels.rerun's rerun, and posts no red.
+    A second cut-short run of the same head is given up on as a host
+    fault. [(sha, state, description)] to post after the lock."""
+    if holder is None:
+        def holder(slot):
+            return holder_fields(running(state_dir, slot)) \
+                if slot is not None else None
+    todo = []
+    for sha, entry, why in list(cut_short(state, holder, boot)):
+        pr = entry.get("pr", 0)
+        entry.pop("running", None)
+        entry.pop("started", None)
+        at = boot if boot is not None and why.startswith("the container") \
+            else when
+        if entry.get("restarts", 0) >= 1:
+            entry["faults"] = max(entry.get("faults", 0), MAX_ERRORS)
+            log(state_dir, "GAVE-UP #%d %s: a container restart cut its run "
+                "short a second time (%s); not run again" % (
+                    pr, sha[:10], why), when, out)
+            todo.append((sha, "error", "not run: a container restart cut "
+                         "its run short twice (host fault)"))
+            continue
+        entry["restarts"] = entry.get("restarts", 0) + 1
+        log(state_dir, "RESTARTED #%d %s: run cut short by a container "
+            "restart at %s (%s); queued again" % (
+                pr, sha[:10], iso(at), why), when, out)
+        todo.append((sha, "pending", "queued again: a container restart at "
+                     "%s cut its run short; it keeps its place"
+                     % at.strftime("%H:%MZ")))
+    return todo
 
 
 def is_prediction(got):
@@ -3027,6 +3154,7 @@ def take_reruns(state, labelled, labellers, when, state_dir, out=print,
                    else "%d failures to prepare it" % entry["errors"])
             entry.pop("errors", None)
             entry.pop("faults", None)
+            entry.pop("restarts", None)
             log(state_dir, "RERUN #%d %s: given up after %s; queued again "
                 "by %s" % (pr, sha[:10], why, login), when, out)
             todo.append((pr, sha, "stuck", login))
@@ -6249,6 +6377,8 @@ def tick(state_dir, token, run=sh, spawn=spawn_worker, out=print, when=None,
         # designs/0066: the helpers' verdicts and running heads.
         merge_helpers(state_dir, refs, checkout, when, run, out, busy)
     seen = load(state_dir)
+    # agent-forge #623: when this container started, read outside the lock.
+    boot = (BOOTED or container_started)()
     # designs/0066: heads another host's live claim holds are as good
     # as running here.
     elsewhere = claimed_elsewhere(seen, when)
@@ -6312,6 +6442,7 @@ def tick(state_dir, token, run=sh, spawn=spawn_worker, out=print, when=None,
         # that would otherwise never end.
         unrun = [(pr, sha) for pr, sha in dropped if sha in state["waiting"]]
         note_heads(state, heads, when, state_dir, out, post)
+        restarted = take_restarts(state, boot, when, state_dir, out)
         carried = carry is not None and carry_main(
             state, head_of_main[0], carry[0], carry[1], when, state_dir,
             busy, out)
@@ -6341,6 +6472,12 @@ def tick(state_dir, token, run=sh, spawn=spawn_worker, out=print, when=None,
         queued = set(state["waiting"])
     if todo:
         finish_reruns(todo, token, run, post, out)
+    if post is not None:
+        for sha, what, text in restarted:
+            try:
+                post(sha, what, text)
+            except Exception as err:
+                out("POST-FAILED %s: %s" % (sha[:10], err))
     if post is not None:
         for pr, sha in unrun:
             post(sha, "success", OUT_OF_SCOPE_TEXT)
@@ -9406,6 +9543,11 @@ def run_worker(repo, state_dir, sha, pr, run=sh, out=print, clock=now_utc,
         post = None
     name = who(pr, main)
     claim = None
+    # agent-forge #623: a pull request's head's run says it is running,
+    # so a tick can tell a run a container restart cut short.
+    stamped = not (ahead or main or warm)
+    if stamped:
+        mark_running(state_dir, sha, slot, started)
     try:
         if claims is not None and post is not None and not (ahead or main):
             context = QUICK_CONTEXT if quick and QUICK_CONTEXT \
@@ -10124,6 +10266,11 @@ def run_worker(repo, state_dir, sha, pr, run=sh, out=print, clock=now_utc,
         # A second SIGTERM must not cut the chain short. A handler, not
         # SIG_IGN, which the chained tick would inherit.
         signal.signal(signal.SIGTERM, lambda signum, frame: None)
+        if stamped:
+            try:
+                clear_running(state_dir, sha)
+            except Exception as err:
+                out("CLEAR-RUNNING-FAILED %s: %s" % (sha[:10], err))
         # Under the slot's lock, so no run in it is building meanwhile.
         prune_slot_caches(state_dir, slot, out)
         release_host_lock(host_lock)
