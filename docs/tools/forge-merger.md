@@ -335,6 +335,14 @@ head`): the check hands it back when it reaches it.
   `BATCH-FLAKE`. A red that is only the default branch's own logs
   `BATCH-BASE-RED` and names nobody. Urgent pull requests are batched
   apart.
+* **Blocked pull requests** (`blocked_by`,
+  [designs/0035](../designs/0035-batches-take-stacks-run-side-by-side-and-size-themselves.md),
+  first amendment): one held only by its `Blocked-by:` lines, all
+  naming pull requests predicted ahead of it, is predicted straight
+  after the last of them, in its batch (or its carriage of a train),
+  and stays held until they merge. It counts as its batch's
+  meanwhile, so its blockers merge on the top's green, and it merges
+  after them with no run of its own.
 * **Several batches** (`batches` above 1,
   [designs/0035](../designs/0035-batches-take-stacks-run-side-by-side-and-size-themselves.md)):
   later batches are listed as `later` and their tops run in spare
