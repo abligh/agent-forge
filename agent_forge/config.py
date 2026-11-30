@@ -221,6 +221,7 @@ CHECKS = {"context": str, "poster": str, "steps": list, "caches": dict,
           "main": str, "main_red_issue": dict, "drop_env": list,
           "keep_ignored": list, "red_comment": bool, "instances": dict,
           "host_fault_text": list, "cache_fault_text": list,
+          "cache_fault_crash": dict,
           "step_alert": dict, "cpu_share": str,
           "side_by_side": dict, "merger_cpu_weight": int,
           "main_cpu_weight": int,
@@ -265,13 +266,45 @@ STEP_ALERT = {"growth": (int, float), "min_seconds": int, "window_days": int,
 # from the block alone and never inherited, because they describe the
 # first host's tracer (BLOCK_ONLY), or from `checks` alone, because they
 # belong to the context the Merger requires (CHECKS_ONLY).
+def cache_fault_crash_problems(block, where):
+    """What is wrong with a `cache_fault_crash` block (agent-forge #688):
+    `signals` a non-empty list of signal names (`SIGSEGV`), `patterns`
+    regular expressions with named groups `crate` and `signal`."""
+    problems = []
+    for key in block:
+        if key not in ("signals", "patterns"):
+            problems.append("%s: unknown key %r" % (where, key))
+    signals = block.get("signals")
+    if not (isinstance(signals, list) and signals and all(
+            isinstance(s, str) and re.fullmatch(r"SIG[A-Z0-9]+", s)
+            for s in signals)):
+        problems.append("%s.signals: %r is not a non-empty list of signal "
+                        "names like \"SIGSEGV\"" % (where, signals))
+    patterns = block.get("patterns", [])
+    if not isinstance(patterns, list):
+        problems.append("%s.patterns: %r is not a list" % (where, patterns))
+        patterns = []
+    for pattern in patterns:
+        try:
+            groups = re.compile(pattern).groupindex \
+                if isinstance(pattern, str) else None
+        except re.error:
+            groups = None
+        if groups is None or not {"crate", "signal"} <= set(groups):
+            problems.append("%s.patterns: %r is not a regular expression "
+                            "with groups (?P<crate>...) and (?P<signal>...)"
+                            % (where, pattern))
+    return problems
+
+
 INSTANCE_OWN = ("host", "context", "steps", "poster")
 INSTANCE_INHERITED = ("slots", "memory_max", "cpu_weight", "cpu_quota",
                       "step_timeout_minutes", "caches", "cache_limit",
                       "cache_prune_minutes", "results_max",
                       "keep_ignored", "drop_env", "merge_default",
                       "red_comment", "max_wait_minutes", "host_fault_text",
-                      "cache_fault_text", "step_alert", "cpu_share",
+                      "cache_fault_text", "cache_fault_crash",
+                      "step_alert", "cpu_share",
                       "side_by_side", "warm", "approved_first", "order")
 INSTANCE_BLOCK_ONLY = ("depends", "tracer", "depends_minutes", "fast_lane",
                        "reuse", "fresh", "main", "main_red_issue")
@@ -1470,6 +1503,9 @@ def _check_checks(checks, data, problems, where="checks"):
                     for text in entry)):
                 problems.append("%s.cache_fault_text: %r is not a list of "
                                 "non-empty strings" % (where, entry))
+    if isinstance(checks.get("cache_fault_crash"), dict):
+        problems += cache_fault_crash_problems(
+            checks["cache_fault_crash"], where + ".cache_fault_crash")
     if isinstance(checks.get("first_authors"), list):
         agents = data.get("agents", {})
         for name in checks["first_authors"]:
