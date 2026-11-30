@@ -1849,10 +1849,58 @@ heads in its scope fill the slot and hold each pull request for hours.
   another tree) is stopped (`STOPPED-TOP`); one cut again to the same
   tree runs on. The host's `lock` applies to tops as to any run.
 
-Until the last steps are built (the train waiting for the instance's
-verdict on its top instead of each head's), the head gate `gate`
-applies as before, so a project should not set `tier: "train"` yet:
-its heads in scope would no longer be run, and would be held.
+* **The gate moves from heads to the train's top.** A pull request in
+  the instance's scope is no longer held for the instance's green on
+  its own head (`instance_wait`); it boards a train as any other. It
+  merges only once the instance's `context`, posted by its `poster`, is
+  `success` on a commit the Merger published with the tree of its
+  train's top, or with the tree it merges as itself, or on its head (a
+  run asked for with the label). A train that merges as one
+  (`train_merge`) merges, on the build check's green on its top, only
+  the members below the first one in such a scope that waits for it
+  (`TRAIN-INSTANCE #a..#b: its top <sha> is green, and #n is waiting
+  for <context> on its train's top (…); #a..#m merge on that green`).
+  Since out-of-scope carriages go first, they merge while the instance
+  runs, and the train then waits at its first member in scope. A later
+  train whose top goes green is not folded into the first while the
+  first has a member in scope: that would make the first train's top
+  another tree, and stop the instance's run on it.
+* **A red on the first train's top ejects only the culprit.** When the
+  instance is red on the first train's published top (after
+  `retry_red`'s second run), and the build check's own search of a red
+  train isn't running (that one goes first):
+  * **An inherited red is left alone.** When the instance's newest
+    final verdict on the default branch (its tip or the first-parent
+    commits below it) is red with the same failed steps, the train's
+    members in its scope are held (`<context> is red on <branch> as on
+    its train's top (…); held until that is fixed`) and nobody is
+    handed back, until the default branch is no longer red that way or
+    one of them is pushed to (`INSTANCE-RED`).
+  * **One member in its scope is the culprit.** It is handed back with
+    the instance's red, as a red suspect is (`SUSPECT-RED #n: <context>
+    red with it at <head>`), and stays out of the trains until it has a
+    new head; a green of the build check's own doesn't release it.
+  * **More are searched.** They are held while the search runs (`…;
+    held while a search finds which pull request in its scope it came
+    with`). The search halves them: the train's prefix through the
+    middle suspect, with the tree last tick predicted for it, is
+    published as `<train_branch>s1` for the instance, and its verdict
+    moves the search past or below that suspect (`INSTANCE-SEARCH`). The
+    culprit is handed back as above, and the others go back into the
+    queue. A suspect that is pushed to or closed ends the search.
+
+  The members below the culprit (or, for an inherited red or a search,
+  the out-of-scope ones below the first in scope) keep, in
+  `instance-cleared.json`, the tree of the train through them: the
+  build check's green on the red train's top covers them, so one whose
+  head still has that tree merges though its train is cut again. The
+  search is kept in `instance-search.json`, and `train-tops.json`'s
+  `published` keeps, by tree, the last commits published with it.
+
+Until the last step is built (a train waiting at most
+`train_wait_minutes` for the instance, so that a dead host holds only
+its own scope), a project should not set `tier: "train"`: a train the
+instance never answers stops every train behind it.
 
 **`main_paths`: which default-branch heads an instance runs.** With
 `main` `every` or `newest`, an instance runs every new default-branch
