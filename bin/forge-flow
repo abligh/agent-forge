@@ -143,6 +143,7 @@ import urllib.parse
 BIN = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, os.path.dirname(BIN))
 from agent_forge import config, github, locks, nightly  # noqa: E402
+from agent_forge import numbers  # noqa: E402
 
 PROG = "forge-flow"
 
@@ -3323,6 +3324,27 @@ def compute(flow, project_name, repo=None, recent=RECENT_TRAINS):
             "repo": repo}
 
 
+def flow_numbers(data, now):
+    """flow.json's figures as the numbers-only file's names (#621):
+    counts and rates only, never a title, label or reason."""
+    got = {"generated": int(now.timestamp())}
+    for window in numbers.FLOW_WINDOWS:
+        fig = data["windows"].get(window) or {}
+        for name in numbers.FLOW_WINDOW_FIGURES:
+            got["%s_%s" % (name, window)] = fig.get(name)
+    snap = data.get("now") or {}
+    for name in ("batch", "later", "queued", "handed_back"):
+        if name in snap:
+            got["now_" + name] = len(snap[name] or [])
+    if "held" in snap:
+        got["now_held"] = sum(len(v) for v in (snap["held"] or {}).values())
+    if "overdue" in snap:
+        got["now_overdue"] = snap["overdue"]
+    if "searching" in snap:
+        got["now_searching"] = int(bool(snap["searching"]))
+    return {k: v if numbers.is_number(v) else None for k, v in got.items()}
+
+
 def main(argv=None, out=print, err=None, environ=None, now=None,
          call=github.api_call, token=None):
     err = err or (lambda line: print(line, file=sys.stderr))
@@ -3345,6 +3367,9 @@ def main(argv=None, out=print, err=None, environ=None, now=None,
     parser.add_argument("--checkout", default=environ.get(
         "FORGE_CRON_CHECKOUT"), help="where the configuration is found "
         "(default $FORGE_CRON_CHECKOUT, else the current directory)")
+    parser.add_argument("--numbers-out", nargs="?", const="", metavar="FILE",
+                        help="also write the numbers-only file (#621); "
+                        "with no FILE, at <state dir>/flow/numbers.json")
     args = parser.parse_args(argv)
     project = None
     try:
@@ -3402,6 +3427,14 @@ def main(argv=None, out=print, err=None, environ=None, now=None,
     write(os.path.join(args.out, "index.html"), page(data))
     added = append_history(flow, os.path.join(args.out,
                                               "flow-history.jsonl"))
+    if args.numbers_out is not None:
+        target = args.numbers_out or numbers.path(state_dir, "flow")
+        try:
+            numbers.write(target, flow_numbers(data, now),
+                          numbers.FLOW_FIELDS)
+        except (numbers.NumbersError, OSError) as error:
+            err("NUMBERS: %s not written: %s" % (target, error))
+            return 1
     out("%s: wrote %s (%s; %d merges in the last hour; %d history lines)"
         % (PROG, args.out, data["now"].get("state"),
            data["windows"]["1h"]["merges"], added))

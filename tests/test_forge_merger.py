@@ -3790,6 +3790,89 @@ class PredictLayerOnItsBase(unittest.TestCase):
         self.assertNotIn("graph", entry)
 
 
+class PredictOnKeptChain(unittest.TestCase):
+    """agent-forge #677: kept on the trains' chain, whose tree is the
+    default branch's but whose history isn't, a head that merged the
+    default branch is predicted from the merge base it has with it, so
+    it doesn't conflict with what it already resolved."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.addCleanup(m.set_main_twin, None)
+        self.repo = Repo(tmp.name)
+        self.repo.branch("main", "main")
+        self.repo.commit("f.txt", "1\n2\n3\n", "base")
+        self.repo.push("main")
+        start = self.repo.main_tip()
+        # The trains' chain: a train's top with main's change...
+        self.repo.branch("chain", start)
+        self.chain = self.repo.commit("f.txt", "1\nTRAIN\n3\n", "train")
+        # ...and main: the same change squashed into a commit of its own,
+        # as the train's pull request lands.
+        self.repo.branch("main", start)
+        self.main = self.repo.commit("f.txt", "1\nTRAIN\n3\n", "squash")
+        self.repo.push("main")
+        # A head from before the train, that changed the same line, then
+        # merged main and resolved it.
+        self.repo.branch("head", start)
+        self.repo.commit("f.txt", "1\nHEAD\n3\n", "head")
+        run_git(self.repo.path, "merge", "-q", "--no-edit", "-s", "ours",
+                self.main)
+        run_git(self.repo.path, "checkout", "-q", "HEAD", "--", ".")
+        with open(os.path.join(self.repo.path, "f.txt"), "w") as f:
+            f.write("1\nHEAD+TRAIN\n3\n")
+        run_git(self.repo.path, "commit", "-q", "-a", "--amend",
+                "--no-edit")
+        self.head = run_git(self.repo.path, "rev-parse", "HEAD")
+        self.repo.publish_pr(7, self.head)
+
+    def tree(self, sha):
+        return run_git(self.repo.path, "rev-parse", sha + "^{tree}")
+
+    def test_without_the_twin_it_conflicts(self):
+        self.assertEqual(self.tree(self.chain), self.tree(self.main))
+        entry, why = m.predict_one(self.repo.path, self.chain,
+                                   pr(7, T1, head=self.head))
+        self.assertEqual((entry, why), (None, "conflict"))
+
+    def test_with_the_twin_it_is_what_landing_on_main_gives(self):
+        m.set_main_twin(self.main)
+        entry, why = m.predict_one(self.repo.path, self.chain,
+                                   pr(7, T1, head=self.head))
+        self.assertIsNone(why)
+        self.assertEqual(entry["tree"], self.tree(self.head))
+        parents = run_git(self.repo.path, "rev-list", "--parents", "-n",
+                          "1", entry["sha"]).split()[1:]
+        self.assertEqual(parents, [self.chain])
+
+    def test_a_twin_with_another_tree_changes_nothing(self):
+        # A kept pull request moved main: its tree isn't the chain's.
+        self.repo.branch("main", self.main)
+        other = self.repo.commit("g.txt", "g\n", "kept change")
+        m.set_main_twin(other)
+        entry, why = m.predict_one(self.repo.path, self.chain,
+                                   pr(7, T1, head=self.head))
+        self.assertEqual((entry, why), (None, "conflict"))
+
+    def test_a_real_conflict_with_main_still_conflicts(self):
+        self.repo.branch("late", self.main)
+        late = self.repo.commit("f.txt", "1\nLATE\n3\n", "late")
+        self.repo.publish_pr(8, late)
+        m.set_main_twin(self.main)
+        entry, why = m.predict_one(self.repo.path, self.chain,
+                                   pr(8, T1, head=late))
+        self.assertIsNotNone(entry)
+        # #8 merged after main: it merges cleanly, as it would onto main.
+        self.assertEqual(entry["tree"], self.tree(late))
+        self.repo.branch("clash", self.repo.main_tip())
+        clash = self.repo.commit("f.txt", "1\nCLASH\n3\n", "clash")
+        self.repo.publish_pr(9, clash)
+        entry, why = m.predict_one(self.repo.path, entry["sha"],
+                                   pr(9, T1, head=clash))
+        self.assertEqual((entry, why), (None, "conflict"))
+
+
 class PredictRestacked(unittest.TestCase):
     """merge.stacks.predict_restacked (designs/0042): a layer whose lower
     layer merged is predicted, and checked early, as the Merger will

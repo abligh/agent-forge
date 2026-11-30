@@ -115,6 +115,7 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 
 from agent_forge import config, github, locks, nightly  # noqa: E402
+from agent_forge import numbers  # noqa: E402
 
 VERDICT_RE = re.compile(
     r"^(\S+) VERDICT (AHEAD )?(#\d+|main) ([0-9a-f]+): (green|red)(\S*)"
@@ -1065,6 +1066,32 @@ def jsonable(value):
     return value
 
 
+def stats_numbers(check, queue, since, until, now):
+    """The window's figures as the numbers-only file's names (#621)."""
+    def part(fig, key):
+        return (fig or {}).get(key)
+    got = {"generated": int(now.timestamp()),
+           "since": int(since.timestamp()), "until": int(until.timestamp()),
+           "merges": queue.get("merges"), "waiting": queue.get("waiting"),
+           "held_seconds": queue.get("held_seconds"),
+           "hand_backs": sum((queue.get("hand_backs") or {}).values()),
+           "queue_to_merge_median_seconds":
+               part(queue.get("queue_to_merge"), "median"),
+           "queue_to_merge_p90_seconds":
+               part(queue.get("queue_to_merge"), "p90"),
+           "check_runs": sum(n for kind, n in (check.get("runs") or {})
+                             .items() if kind != "conflict"),
+           "check_conflicts": (check.get("runs") or {}).get("conflict", 0),
+           "check_red": sum((check.get("red") or {}).values()),
+           "check_waited_median_seconds": part(check.get("waited"), "median"),
+           "check_waited_p90_seconds": part(check.get("waited"), "p90"),
+           "check_ran_median_seconds": part(check.get("ran"), "median"),
+           "check_ran_p90_seconds": part(check.get("ran"), "p90"),
+           "busy_share": check.get("busy_share"),
+           "slots": check.get("slots"), "quick_slots": check.get("quick_slots")}
+    return {k: v if numbers.is_number(v) else None for k, v in got.items()}
+
+
 def main(argv=None, out=print, environ=None, now=None,
          call=github.api_call, token=None):
     environ = os.environ if environ is None else environ
@@ -1086,6 +1113,9 @@ def main(argv=None, out=print, environ=None, now=None,
                         "created in the window")
     parser.add_argument("--json", action="store_true",
                         help="the figures as JSON")
+    parser.add_argument("--numbers-out", nargs="?", const="", metavar="FILE",
+                        help="also write the numbers-only file (#621); "
+                        "with no FILE, at <state dir>/stats/numbers.json")
     args = parser.parse_args(argv)
     try:
         project = config.load(None, environ, cwd=os.path.expanduser(
@@ -1163,6 +1193,15 @@ def main(argv=None, out=print, environ=None, now=None,
     else:
         out(report(project.name, since, until, check, queue, approval,
                    authors, actions, night))
+    if args.numbers_out is not None:
+        target = args.numbers_out or numbers.path(
+            os.path.dirname(pr_dir), "stats")
+        try:
+            numbers.write(target, stats_numbers(check, queue, since, until,
+                                                now), numbers.STATS_FIELDS)
+        except (numbers.NumbersError, OSError) as error:
+            out("NUMBERS: %s not written: %s" % (target, error))
+            return 1
     return 0
 
 

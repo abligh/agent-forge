@@ -334,7 +334,10 @@ request would only be refused every tick.
 
 **A `Defer-until:` holds it too**: the newest such line anywhere on the
 pull request, `Not-a-review` comments included. A time in the future,
-or a value that is not a time, holds it.
+or a value that is not a time, holds it. An approved pull request held
+by one that is not a time is told so once per head and value, with
+`Blocked-by: #N` as the way to wait for another (agent-forge #622;
+`held-undated.json` in the state directory remembers what was said).
 
 **The gate, on a head that contains `main`'s tip:**
 
@@ -1124,6 +1127,13 @@ KEEP_LABEL = None
 # check instance on another host knows it too. None: off.
 MERGER_NEXT_LABEL = None
 KEEP_FILE = "keep.json"
+# labels.keep_trains (agent-forge #677): the default branch's tip while
+# the trains are kept on their own chain, or None. The chain and the
+# tip often have the same tree but not the same history, and a head
+# that merged the default branch since shares an old merge base with
+# the chain: merged onto it from there, it conflicts, though onto the
+# tip it merges cleanly. Set each tick by `set_main_twin`.
+MAIN_TWIN = None
 # At most this many such commits under one set of trains; more, and
 # they are cut again as before.
 KEEP_MOST = 10
@@ -1384,6 +1394,8 @@ IN_FLIGHT = ("UPDATE", "RESOLVE", "UNION", "RESTACK", "STACK-UPDATE",
              "WAIT")
 # merge.hold_conflicting: hold one that conflicts with one ahead of it.
 HOLD_CONFLICTING = False
+# agent-forge #667: `merge.main_conflicts`.
+MAIN_CONFLICTS = False
 HOLD_REASON = "conflicts with #%d, ahead of it in the queue"
 # merge.hold_conflicting's answers by pair of commits, kept from tick to
 # tick (agent-forge #301).
@@ -1391,6 +1403,9 @@ PAIRS_FILE = "conflict-pairs.json"
 HOLD_FILE = "held-conflicting.json"
 # Which holds for a remark after the approval were said, per pull request.
 HELD_FILE = "held-said.json"
+# agent-forge #622: approved pull requests held by a `Defer-until:` that
+# isn't a time, each head and value said once.
+UNDATED_FILE = "held-undated.json"
 # merge.yield_after_hand_back: places a lately handed-back pull request
 # yields per hand-back (0: off), counting at most YIELD_CAP of them
 # within YIELD_WINDOW.
@@ -1620,7 +1635,8 @@ def configure(project):
     global POSTER, POSTER_MINT
     global STALL_AFTER, STALL_ALERT, STALL_TELL, STALL_RETELL
     global STALL_TO_OWNER, STALL_TITLE, STALL_LABELS, WAITING_OWNER
-    global TEST_AHEAD, AHEAD_DEPTH, AHEAD_BATCH, HOLD_CONFLICTING, YIELD_PLACES
+    global TEST_AHEAD, AHEAD_DEPTH, AHEAD_BATCH, HOLD_CONFLICTING, MAIN_CONFLICTS
+    global YIELD_PLACES
     global YIELD_CAP, YIELD_IGNORES_CONFLICTS, RIGHT_OF_WAY, ROW_AFTER
     global ROW_FOR, CODE_OWNERS, CHANGERS, EARLY_CONFLICTS, URGENT_LABEL
     global KEEP_LABEL, MERGER_NEXT_LABEL
@@ -1747,6 +1763,7 @@ def configure(project):
         train_contexts = {(t[1], t[2]) for t in TRAIN_GATED}
         GATED = tuple(g for g in GATED if (g[0], g[1]) not in train_contexts)
     HOLD_CONFLICTING = merge.get("hold_conflicting", False) is True
+    MAIN_CONFLICTS = merge.get("main_conflicts", False) is True
     YIELD_PLACES = merge.get("yield_after_hand_back", 0)
     YIELD_CAP = merge.get("yield_cap", 3)
     YIELD_IGNORES_CONFLICTS = merge.get("yield_ignores_conflicts",
@@ -2059,6 +2076,9 @@ def parse_defer(value):
         return when if when.tzinfo else when.replace(
             tzinfo=datetime.timezone.utc)
     return None
+
+
+UNDATED_RE = re.compile(r"Defer-until: (.*) is not a time$", re.S)
 
 
 def deferral_of(pr, now):
@@ -6074,6 +6094,47 @@ def tell_spoken(state_dir, github, prs, spoken, live):
     return told
 
 
+def undated_text(value):
+    """What the Merger says on an approved pull request held because its
+    newest `Defer-until:` line, `value`, isn't a time (agent-forge #622)."""
+    return ("Not-a-review\n\nHolding this: its newest `Defer-until: %s` "
+            "is not a time, so the Merger holds it until that line goes. "
+            "To wait for another pull request, use `Blocked-by: #N`, which "
+            "lifts when #N closes. To hold it yourself, keep the line. A "
+            "time such as `Defer-until: 2026-01-01T12:00:00Z` lifts by "
+            "itself.\n\n%s" % (value, SIGNATURE))
+
+
+def tell_undated(state_dir, github, prs, undated, live):
+    """[{pr, head, value, result}] for each approved pull request held by
+    a `Defer-until:` that isn't a time (`undated` maps its number to the
+    value). When `live`, each head and value is said once, UNDATED_FILE
+    remembering it; pull requests no longer open are forgotten."""
+    path = os.path.join(state_dir, UNDATED_FILE)
+    heads = {pr["number"]: pr["headRefOid"] for pr in prs}
+    said = {k: v for k, v in load_json(path, {}).items()
+            if k.isdigit() and int(k) in heads}
+    told = []
+    for number, value in sorted(undated.items()):
+        key = {"head": heads[number], "value": value}
+        entry = dict(key, pr=number)
+        if live:
+            if said.get(str(number)) == key:
+                entry["result"] = "already said"
+            else:
+                ok, why = github.write(
+                    "POST", "repos/%s/issues/%d/comments" % (REPO_SLUG,
+                                                           number),
+                    body=undated_text(value))
+                entry["result"] = "done" if ok else "refused: " + why
+                if ok:
+                    said[str(number)] = key
+        told.append(entry)
+    if live:
+        save_json(path, said)
+    return told
+
+
 def ahead_env():
     """The environment for a prediction's commits: AHEAD_IDENTITY and
     AHEAD_DATE, so that the same inputs give the same commit."""
@@ -6253,6 +6314,33 @@ def predict_ahead(repo, main_tip, queue, run=sh, depth=None,
     return entries
 
 
+def set_main_twin(sha):
+    """agent-forge #677: say which commit `predict_one` may take a merge
+    base from when it predicts onto a kept chain (None: none)."""
+    global MAIN_TWIN
+    MAIN_TWIN = sha
+
+
+def twin_merge(repo, graph, head, run=sh):
+    """agent-forge #677: `head` merged onto `graph` from the merge base
+    it has with MAIN_TWIN, when `graph`'s tree is MAIN_TWIN's; or None.
+    The trees being equal, the result is the tree the head's merge onto
+    the default branch's tip gives, which is what will land."""
+    if not MAIN_TWIN or MAIN_TWIN == graph:
+        return None
+    trees = git(repo, "rev-parse", graph + "^{tree}", MAIN_TWIN + "^{tree}",
+                run=run)
+    pair = trees.stdout.split() if trees.returncode == 0 else []
+    if len(pair) != 2 or pair[0] != pair[1]:
+        return None
+    base = git(repo, "merge-base", MAIN_TWIN, head, run=run)
+    if base.returncode != 0 or not base.stdout.strip():
+        return None
+    merged = git(repo, "merge-tree", "--write-tree", "--no-messages",
+                 "--merge-base", base.stdout.strip(), graph, head, run=run)
+    return merged if merged.returncode == 0 else None
+
+
 def predict_one(repo, parent, pr, restacks=None, run=sh, graph=None):
     """(entry, None) for `pr`'s head merged onto `parent`, as one of
     `predict_ahead`'s entries, its commit made (but no ref written); or
@@ -6274,6 +6362,10 @@ def predict_one(repo, parent, pr, restacks=None, run=sh, graph=None):
     graph = graph or parent
     merged = git(repo, "merge-tree", "--write-tree", "--no-messages",
                  graph, head, run=run)
+    if merged.returncode == 1:
+        # agent-forge #677: kept on the trains' chain, from the merge
+        # base the head has with the default branch.
+        merged = twin_merge(repo, graph, head, run) or merged
     restacked = None
     if merged.returncode == 1 and pr["number"] in (restacks or {}):
         # A layer still holds the lower layer's own commits, which
@@ -10064,6 +10156,19 @@ def resolve_ahead(repo, state_dir, queue, skip, approvals, main_tip, github,
 # designs/0025, amendment of 2026-11-11: stacks are read from commits.
 GRAPH_FILE = "stack-graph.json"
 STACK_NOTICES_FILE = "stack-notices.json"
+# agent-forge #667: open pull requests on the default branch whose head
+# conflicts with its tip, each head told once; and the last tip each
+# head was test-merged with.
+MAIN_CONFLICT_FILE = "main-conflicts.json"
+# How many heads a tick test-merges at most, those checked longest ago
+# first.
+MAIN_CONFLICT_PER_TICK = 40
+MAIN_CONFLICT_NOTE = (
+    "Not-a-review\n\n%s conflicts with `main` at %s, in %s. Its build "
+    "check may still read green, but against an older `main`, so nothing "
+    "else will say so and it can't merge. Please merge `main` into it "
+    "and push: that is the hand-back. Its review and check then go on "
+    "as usual.\n\n%s")
 STALE_RESTACKED_FILE = "stale-restacked.json"
 STALE_PUSH = True
 STALE_REASON = ("stacked on #%d, but it conflicts with #%d's head %s, so "
@@ -10201,6 +10306,84 @@ def apply_graph(prs, graph):
             pr["githubBaseRefName"] = pr.get("baseRefName")
             pr["baseRefName"] = by_number[node["base"]]["headRefName"]
     return differ
+
+
+def main_conflicts(state_dir, repo, prs, candidates, said, github, live,
+                   main_tip, when, out, run=sh):
+    """agent-forge #667: tell the author of each open pull request on
+    the default branch whose head no longer merges with its tip, once
+    per head, when nothing else will. A candidate is left to the usual
+    hand-back, a head already handed back (`said`) is told, and a draft
+    or a pull request on another base (a stack layer, which the Merger
+    carries) is skipped. The build check's green is judged against the
+    tip it ran on, so a head can read green, or its approval wait for a
+    green, long after `main` moved under it: one project found 14 such
+    pull requests in a morning, one 22 hours old, none approved, since
+    the conflict kept the status their approval waited for red.
+    Test-merging is `git merge-tree`: no build and no slot. At most
+    MAIN_CONFLICT_PER_TICK heads a tick, those checked longest ago
+    first; a head is checked again only when it or the tip moves.
+    Returns the decisions, for the record."""
+    path = os.path.join(state_dir, MAIN_CONFLICT_FILE)
+    record = load_json(path, {})
+    if not isinstance(record, dict):
+        record = {}
+    open_now = {str(pr["number"]) for pr in prs}
+    record = {k: v for k, v in record.items()
+              if k in open_now and isinstance(v, dict)}
+    skip = {pr["number"] for pr in candidates}
+    todo = []
+    for pr in prs:
+        n = pr["number"]
+        if n in skip or pr.get("isDraft") or \
+                pr.get("baseRefName") != MAIN:
+            continue
+        if (said.get(str(n)) or {}).get("head") == pr["headRefOid"]:
+            continue
+        before = record.get(str(n)) or {}
+        if before.get("head") == pr["headRefOid"] and \
+                before.get("main") == main_tip:
+            continue
+        todo.append((before.get("checked") or "", n, pr))
+    done = []
+    for _, n, pr in sorted(todo)[:MAIN_CONFLICT_PER_TICK]:
+        head = pr["headRefOid"]
+        before = record.get(str(n)) or {}
+        have_head(repo, pr, run)
+        merged = git(repo, "merge-tree", "--write-tree", "--name-only",
+                     "--no-messages", main_tip, head, run=run)
+        entry = {"head": head, "main": main_tip, "checked": iso(when)}
+        if before.get("head") == head and before.get("told"):
+            entry["told"] = before["told"]
+        if merged.returncode != 1:
+            record[str(n)] = entry
+            continue
+        paths = [line for line in merged.stdout.splitlines()[1:]
+                 if line.strip()] or ["files git didn't name"]
+        if entry.get("told"):
+            record[str(n)] = entry
+            continue
+        decision = {"action": "NOTICE", "kind": "main-conflict", "pr": n,
+                    "head": head, "main": main_tip, "paths": paths}
+        if live:
+            ok, why = github.write(
+                "POST", "repos/%s/issues/%d/comments" % (REPO_SLUG, n),
+                body=MAIN_CONFLICT_NOTE % (
+                    head[:10], main_tip[:10],
+                    ", ".join("`%s`" % p for p in paths[:10]) +
+                    (" and %d more" % (len(paths) - 10)
+                     if len(paths) > 10 else ""), SIGNATURE))
+            decision["result"] = "done" if ok else "refused: " + why
+            if ok:
+                entry["told"] = iso(when)
+        record[str(n)] = entry
+        done.append(decision)
+        out("MAIN-CONFLICT #%d: %s conflicts with %s in %s; %s" % (
+            n, short(head), short(main_tip), ", ".join(paths[:5]),
+            "told its author" if live else "a live tick tells its author"))
+    if live:
+        save_json(path, record)
+    return done
 
 
 def stale_layers(state_dir, repo, prs, graph, said, github, live, held,
@@ -10567,6 +10750,7 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
         MAIN_RED_FIXES = MAIN_RED_FIXES | red_fixes_of(
             prs, instance_red_issues(github))
     candidates, approvals, held, spoken = [], {}, {}, []
+    undated = {}
     when = now()
     heads = {pr["headRefName"]: pr["number"] for pr in prs
              if pr.get("headRefName")}
@@ -10577,6 +10761,9 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
             approvals[pr["number"]] = approval
         elif approval_of(pr) is not None:
             held[str(pr["number"])] = why
+            m = UNDATED_RE.match(why or "")
+            if m and not pr.get("isDraft"):
+                undated[pr["number"]] = m.group(1)
             said_after = said_since(pr, approval_of(pr))
             if said_after and not pr.get("isDraft"):
                 spoken.append((pr, approval_of(pr), said_after[0]))
@@ -10730,6 +10917,9 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
         run) if reds else []
     clear_green_reruns(said, prs, check_state, out)
     clear_returned_heads(said, prs, out)
+    told_conflicts = main_conflicts(
+        state_dir, repo, prs, candidates, said, github, live, main_tip,
+        when, out, run) if MAIN_CONFLICTS else []
     stale = []
     if graph:
         stale = base_mismatches(state_dir, prs, differ, github, live, when,
@@ -10954,8 +11144,13 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
                            for e in stack["pending"]]
     if expired:
         record["stack_waited"] = tell_waited(github, expired, live)
+    if told_conflicts:
+        record["main_conflicts"] = told_conflicts
     if spoken or os.path.exists(os.path.join(state_dir, HELD_FILE)):
         record["spoken"] = tell_spoken(state_dir, github, prs, spoken, live)
+    if undated or os.path.exists(os.path.join(state_dir, UNDATED_FILE)):
+        record["undated"] = tell_undated(state_dir, github, prs, undated,
+                                         live)
     if HOLD_CONFLICTING or RIGHT_OF_WAY:
         record["holds"] = tell_holds(state_dir, github, prs,
                                      {**held_by, **row_held}, live,
@@ -11017,6 +11212,7 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
                                        {}), main_tip, github, run, out)
         if train_base != main_tip:
             record["train_base"] = train_base
+    set_main_twin(main_tip if train_base != main_tip else None)
     if TRAIN_MERGE and retarget is None and AHEAD_BATCH > 1:
         last_ahead = load_json(os.path.join(state_dir, AHEAD_FILE), {})
     if TRAIN_MERGE and live and retarget is None and AHEAD_BATCH > 1:

@@ -35,8 +35,9 @@ before the signature:
 3. `X-Hub-Signature-256`, an HMAC-SHA256 of the raw bytes under the
    secret, compared with `hmac.compare_digest`, or `401`.
    `X-Hub-Signature` (SHA-1) is never accepted;
-4. an `X-GitHub-Delivery` seen in the last DEDUPE_KEEP is answered
-   `202` and dropped. The IDs are kept in `seen-deliveries.json` in the
+4. an `X-GitHub-Delivery`, or `400`: GitHub always sends one, and
+   without it a delivery couldn't be told from a replay. One seen in
+   the last DEDUPE_KEEP is answered `202` and dropped. The IDs are kept in `seen-deliveries.json` in the
    state directory (`agent_forge.locks.state_dir(project, "receiver")`),
    so a restart remembers them. A delivery whose handling fails is
    forgotten again and answered `500`, so GitHub's redelivery can bring
@@ -55,7 +56,8 @@ tools work only when:
 * `check_suite`: a suite `completed` with the conclusion `success`;
 * `push`: to the default branch, after which an approved head is
   behind it and needs updating;
-* `issues`, `issue_comment`: any delivery naming an item.
+* `issues`, `issue_comment`, `pull_request_review_comment`: any
+  delivery naming an item.
 
 `actions` narrows that, by event: with `"issues": ["opened",
 "labeled"]`, only those `issues` actions give its tools work. It is
@@ -161,6 +163,7 @@ ITEM_OF = {
     "issue_comment": "issue",
     "pull_request": "pull_request",
     "pull_request_review": "pull_request",
+    "pull_request_review_comment": "pull_request",
 }
 
 # Set from the project's configuration by `configure`; these are the
@@ -720,9 +723,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not signed(self.secret, body,
                       self.headers.get("X-Hub-Signature-256")):
             return self.refuse(401, "bad signature")
+        delivery = self.headers.get("X-GitHub-Delivery", "").strip()
+        if not delivery:
+            return self.refuse(400, "no delivery ID")
         code, text, why = accept(self.headers.get("X-GitHub-Event"),
-                                 self.headers.get("X-GitHub-Delivery", ""),
-                                 body, self.seen, self.debouncer)
+                                 delivery, body, self.seen, self.debouncer)
         self.note(code, why)
         self.answer(code, text)
 

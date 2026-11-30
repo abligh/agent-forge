@@ -111,7 +111,14 @@ class ServerTest(unittest.TestCase):
             self.post(event, {field: {"number": 10 + i}},
                       delivery="d-%d" % i)
         self.assertEqual(self.pending(), [("item", 10 + i)
-                                          for i in range(4)])
+                                          for i in range(len(rc.ITEM_OF))])
+
+    def test_an_inline_review_comment_routes_its_pull_request(self):
+        got = self.post("pull_request_review_comment", {
+            "action": "created", "comment": {"id": 1},
+            "pull_request": {"number": 41}})
+        self.assertEqual(got, (202, "accepted"))
+        self.assertEqual(self.pending(), [("item", 41)])
 
     def test_a_bad_signature_is_refused_and_nothing_queued(self):
         got = self.post("issues", {"issue": {"number": 1}},
@@ -181,6 +188,13 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(self.request(path="/hook")[0], 404)
         self.assertEqual(self.request(path="/github", delivery="d-2"),
                          (202, "ignored"))
+
+    def test_a_delivery_without_an_id_is_refused(self):
+        for i, delivery in enumerate([None, "", "  "]):
+            got = self.post("issues", {"issue": {"number": 5}},
+                            delivery=delivery)
+            self.assertEqual(got[0], 400, i)
+        self.assertEqual(self.pending(), [])
 
     def test_a_duplicate_delivery_is_dropped(self):
         self.post("issues", {"issue": {"number": 5}})

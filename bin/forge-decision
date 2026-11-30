@@ -25,6 +25,21 @@ answer. `--answering body` names that ask and uses the issue's
    a transfer breaks the check visibly rather than widening it;
 4. newer than the ask it answers. A decision can't precede its question.
 
+**On a repository an organization owns** (`owner.type ==
+"Organization"`), rules 2 and 3 can't hold: GitHub reports the human as
+`MEMBER` or `CONTRIBUTOR` there, never `OWNER`, and no `User` is the
+organization (agent-forge #619). There a decision of record is a
+comment satisfying 1 and 4 and:
+
+2'. `user.login` equals the configuration's `owner`, the human's login
+    (`.agent-forge/config.json` is code-owned, so no agent can change
+    who decides).
+
+Where the token can read it, the login must also be an active admin of
+the organization (`GET /orgs/{org}/memberships/{login}`); a login that
+isn't makes no decision. Where it can't, the answer says
+`UNVERIFIED-ORG-ROLE` beside it rather than passing in silence.
+
 **This holds only because agents write through their own Apps.** An
 agent posts as its App's bot, type `Bot`, association `NONE`, and an
 App can't post as a `User`. An agent writing with a human's gh login
@@ -54,25 +69,58 @@ class DecisionError(Exception):
     """The question could not be answered: exit 2, never 1."""
 
 
-def is_owner_comment(comment, owner):
-    """The three author tests, which carry the whole argument."""
+def is_owner_comment(comment, owner, organization=False):
+    """The author tests, which carry the whole argument. On an
+    organization's repository `owner` is the configured human, and the
+    association GitHub reports can't say OWNER, so it isn't read."""
     user = comment.get("user") or {}
     return (user.get("type") == "User"
-            and comment.get("author_association") == "OWNER"
+            and (organization
+                 or comment.get("author_association") == "OWNER")
             and user.get("login") == owner)
+
+
+def org_role(org, login, token, call):
+    """"admin" when `login` is an active admin of `org`, "not-admin" when
+    the token can read that it isn't, None when it can't read it."""
+    status, info = github.rest(token, "GET", "/orgs/%s/memberships/%s"
+                               % (org, login), call=call)
+    if status == 200:
+        return "admin" if (info.get("role") == "admin"
+                           and info.get("state") == "active") \
+            else "not-admin"
+    return None
 
 
 def edited(comment):
     return comment.get("updated_at") != comment.get("created_at")
 
 
-def decisions(repo, issue, answering, token=None, call=github.api_call):
+def decisions(repo, issue, answering, token=None, call=github.api_call,
+              configured=None, notes=None):
     """Owner comments on `issue` newer than the ask `answering` names (a
-    comment id, or "body")."""
+    comment id, or "body"). `configured` is the configuration's `owner`,
+    who decides on an organization's repository; `notes` collects what
+    the answer must say beside it (UNVERIFIED-ORG-ROLE)."""
     status, info = github.rest(token, "GET", "/repos/%s" % repo, call=call)
     owner = (info.get("owner") or {}).get("login") if status == 200 else None
     if not owner:
         raise DecisionError("cannot read the owner of %s (%s)" % (repo, status))
+    organization = (info.get("owner") or {}).get("type") == "Organization"
+    if organization:
+        if not configured:
+            raise DecisionError(
+                "%s is owned by the organization %s, and no configured "
+                "owner says who decides there" % (repo, owner))
+        role = org_role(owner, configured, token, call)
+        if role == "not-admin":
+            raise DecisionError(
+                "%s is not an active admin of %s, so their comments are no "
+                "decision of record there" % (configured, owner))
+        if role is None and notes is not None:
+            notes.append("UNVERIFIED-ORG-ROLE: could not read whether %s is "
+                         "an admin of %s" % (configured, owner))
+        owner = configured
     status, all_comments = github.paged(
         token, "/repos/%s/issues/%d/comments" % (repo, issue), call)
     if status != 200:
@@ -94,7 +142,8 @@ def decisions(repo, issue, answering, token=None, call=github.api_call):
                 "than; a decision is scoped to the item it was written on"
                 % (answering, repo, issue))
         asked_at = ask.get("created_at", "")
-    found = [c for c in all_comments if is_owner_comment(c, owner)
+    found = [c for c in all_comments
+             if is_owner_comment(c, owner, organization)
              and c.get("created_at", "") > asked_at]
     stale = [c for c in found if edited(c)]
     if stale:
@@ -139,8 +188,10 @@ def main(argv=None, out=print, err=None, call=github.api_call,
     repo = args.repo or project.repo
     token = github.read_token(project, environ, call) if project else \
         (os.environ if environ is None else environ).get("GH_TOKEN")
+    notes = []
     try:
-        found = decisions(repo, args.issue, args.answering, token, call)
+        found = decisions(repo, args.issue, args.answering, token, call,
+                          getattr(project, "owner", None), notes)
     except DecisionError as e:
         err("forge-decision: %s" % e)
         return 2
@@ -150,6 +201,8 @@ def main(argv=None, out=print, err=None, call=github.api_call,
                 repo, args.issue, "the body" if args.answering == "body"
                 else "comment %d" % args.answering))
         return 1
+    for note in notes:
+        out(note)
     for c in found:
         out("decision: comment %d by %s at %s"
             % (c["id"], c["user"]["login"], c["created_at"]))

@@ -14,7 +14,7 @@ fix; this page says which one it is.
 ## Usage
 
     forge-flow [--state-dir DIR] --out DIR [--now TIME] [--github]
-               [--recent-trains N] [--checkout DIR]
+               [--recent-trains N] [--checkout DIR] [--numbers-out [FILE]]
 
 Run it every five minutes from the build-check host's crontab, through
 `forge-cron-run`:
@@ -39,6 +39,7 @@ To read old records as they stood at some time, run it by hand with
 | `--github` | off | Also ask GitHub for each merged pull request's first approving review, for the latency panel, and for the open pull requests carrying `labels.urgent`, for the priority marks. Needs the configuration. |
 | `--recent-trains N` | 8 | How many of the last trains "Recent trains" tells of. |
 | `--checkout DIR` | `$FORGE_CRON_CHECKOUT`, else the current directory | Where the configuration is found. |
+| `--numbers-out [FILE]` | off | Also write the numbers-only file ([numbers-file.md](../numbers-file.md)): at `<state dir>/flow/numbers.json`, or at FILE. |
 
 ## Environment
 
@@ -225,11 +226,16 @@ It keeps no state directory of its own. It writes into `--out`:
 | `flow-history.jsonl` | One line per whole hour, each appended once. |
 | `approvals.json` | With `--github`: each merged pull request's first approval, so each is asked of GitHub once. |
 
+With `--numbers-out`, it also writes `flow/numbers.json` under the state
+directory (or FILE): figures only, by the rules in
+[numbers-file.md](../numbers-file.md).
+
 From cron, its output is in `~/cron-logs/forge-flow.log`.
 
 ## Exit status
 
 * **0**: the page was written.
+* **1**: the numbers-only file could not be written (`NUMBERS: …`).
 * **2**: no configuration (when one is needed: without `--state-dir`,
   or with `--github`), or no records in the state directory
   (`NO-RECORDS: nothing in <dir>`).

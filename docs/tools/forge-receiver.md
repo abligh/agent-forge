@@ -99,9 +99,10 @@ before the signature. In order:
    eight ASCII digits, or `411` / `413`, before the body is read.
 3. `X-Hub-Signature-256`, an HMAC-SHA256 of the body under the secret,
    or `401`. The older SHA-1 `X-Hub-Signature` is never accepted.
-4. An `X-GitHub-Delivery` ID seen among the last 5000 is answered `202`
-   and dropped. A delivery whose handling fails is forgotten again and
-   answered `500`, so GitHub's redelivery can bring it back.
+4. An `X-GitHub-Delivery` ID, or `400`: GitHub always sends one. An ID
+   seen among the last 5000 is answered `202` and dropped. A delivery
+   whose handling fails is forgotten again and answered `500`, so
+   GitHub's redelivery can bring it back.
 5. A body that is JSON, or `400`. So the webhook's content type must
    be `application/json`.
 6. What the event gives work. Anything else, `ping` included, is
@@ -119,14 +120,16 @@ work only when:
 | `status` | The status for `checks.context`, or `checks.quick`'s context, went `success`. |
 | `check_suite` | A suite `completed` with conclusion `success`. |
 | `push` | To the default branch. |
-| `issues`, `issue_comment` | Any delivery naming an item. |
+| `issues`, `issue_comment`, `pull_request_review_comment` | Any delivery naming an item. |
 
 `receiver.actions` narrows this further, by event. With
 `{"issues": ["opened", "labeled"]}`, only those `issues` actions tick
 `issues`' tools. It never changes what is routed.
 
 **Routing.** With `route` set, the item each `issues`, `issue_comment`,
-`pull_request` and `pull_request_review` delivery names is routed too,
+`pull_request`, `pull_request_review` and `pull_request_review_comment`
+delivery names is routed too (the webhook needs "Pull request review
+comments" ticked for the last, an inline comment on a diff),
 and so is each pull request a `completed` `check_suite` lists, whatever
 its conclusion. A `status` for either context names a commit; the
 worker maps it to its open pull requests with one API call, as the
