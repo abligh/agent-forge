@@ -5689,6 +5689,39 @@ class TickAhead(RepoCase):
         # Without the repository, as before: a head that differs drops it.
         self.assertEqual(m.red_suspects(self.state, [five]), {})
 
+    def test_a_known_main_merge_that_also_fixes_the_red_is_new_evidence(self):
+        # One project, 2026-11-30: the author merged the tip the suspect
+        # was found red with and fixed the red in the same merge commit.
+        # Its parents are #627's, but its tree is not their clean merge,
+        # so it is a head nothing has tested.
+        prs, record, lines, red = self.red_alone()
+        path = os.path.join(self.state, m.RED_SUSPECT_FILE)
+        saved = m.load_json(path, {})
+        saved["5"]["main"] = self.repo.main_tip()
+        m.save_json(path, saved)
+        self.repo.branch("main")
+        self.repo.commit("m6.txt", "main moved\n", "main m6")
+        self.repo.push("main")
+        saved["5"]["main"] = self.repo.main_tip()
+        m.save_json(path, saved)
+        self.repo.branch("update", self.head)
+        run_git(self.repo.path, "merge", "-q", "--no-ff", "--no-commit",
+                "origin/main")
+        with open(os.path.join(self.repo.path, "fix.txt"), "w") as handle:
+            handle.write("the fix\n")
+        run_git(self.repo.path, "add", "fix.txt")
+        run_git(self.repo.path, "commit", "-q", "--no-edit")
+        fixed = run_git(self.repo.path, "rev-parse", "HEAD")
+        five = dict(prs[0], headRefOid=fixed)
+        self.assertEqual(m.red_suspects(self.state, [five], self.repo.path,
+                                        self.repo.main_tip()), {})
+        # The same merge without the fix keeps the entry, as #627 wants.
+        self.repo.branch("plain", self.head)
+        plain = self.repo.merge("origin/main")
+        self.assertIn("5", m.red_suspects(
+            self.state, [dict(prs[0], headRefOid=plain)], self.repo.path,
+            self.repo.main_tip()))
+
     def test_a_suspect_whose_own_head_turns_red_goes_at_once(self):
         # agent-forge #596: one project, 2026-11-25, a suspect's own head
         # check was red at 10:45Z while the search still ran the prefixes
