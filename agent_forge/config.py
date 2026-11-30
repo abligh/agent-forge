@@ -179,6 +179,7 @@ STACKS = {"max_run": int, "wait_hours": int, "predict_restacked": bool}
 TEST_AHEAD = {"depth": int, "max_age_hours": int, "spare_slots_only": bool,
               "batch": int, "stacks": bool, "batches": int,
               "fixed_order": bool, "hand_back_red_suspect": bool,
+              "rerun_red_suspect": bool,
               "unstable_after_recuts": int, "batches_when_unstable": int,
               "trains": str, "trains_within": str, "stop_spent": bool,
               "green_batch_first": bool, "retry_red": bool,

@@ -587,6 +587,18 @@ what the batch found red. The tick logs `SUSPECT-CLEARED #n: green rerun at
 <head>`, says so once on the pull request, and the hand-back is
 forgotten, so it is predicted again under its approval. A suspect
 kept before the amendment, with no time, waits for a new head.
+With `labels.rerun` and `merge.test_ahead.rerun_red_suspect` (default
+on; agent-forge #684), a suspect found red on its own is first run
+once more: the Merger puts `labels.rerun` on it and logs
+`SUSPECT-RERUN #n: ...`, and it waits out of batches, with nothing
+said on it. A green run releases it as above (`SUSPECT-CLEARED ...
+(the Merger's own rerun: a flaky or host red)`); a red one, or none
+within three hours, hands it back as before (`SUSPECT-RED #n: red on
+its own at <head>, and red again when run once more; ...`). Each
+outcome is counted in `suspect-reruns.json` (`green`, `red`, `late`),
+so a run of host faults shows up. A head the build check has already
+run again is handed back at once: `labels.rerun` runs a head again
+only once.
 Without it, it is checked and handed back as without batches. When no
 suspects are left and every one merged, the first red was flaky:
 `BATCH-FLAKE #a..#b: every suspect merged green; the red top's tree
@@ -1295,6 +1307,17 @@ RED_SUSPECT_DETAIL = ("The build check's run of %s, this head merged onto "
                       "until this pull request has a new head, or until "
                       "the build check's own run of this head, merged onto "
                       "%s as it is now or later, is green.%s")
+# merge.test_ahead.rerun_red_suspect (agent-forge #684), with
+# labels.rerun: a suspect the search finds red on its own is run once
+# more, on the full tier, before it is handed back. It stays out of
+# batches meanwhile. Green: released as a flaky or host red, and
+# counted. Red again, or not run within SUSPECT_RERUN_WAIT: handed back
+# as before. The counts are in SUSPECT_RERUNS_FILE.
+RERUN_RED_SUSPECT = True
+SUSPECT_RERUN_WAIT = datetime.timedelta(hours=3)
+SUSPECT_RERUNS_FILE = "suspect-reruns.json"
+SUSPECT_RERUN_REASON = ("a red batch's search found it red on its own: "
+                        "%s runs it once more before handing it back")
 RED_SUSPECT_RERUN = (" If you believe the red was a flake, put the `%s` "
                      "label on this pull request to have it run again.")
 SUSPECT_CLEARED_NOTE = ("The build check's run of %s, merged onto %s%s, "
@@ -1650,6 +1673,7 @@ def configure(project):
     global QUEUED_STALL_AFTER, READ_AS, AHEAD_STACKS, AHEAD_BATCHES, \
         SEARCH_CUTS, WINDOW, WAIT_RUNS
     global AGE_FIRST, PREDICT_RESTACKED, ONCE_PER_HEAD, ROW_WHILE_ELIGIBLE
+    global RERUN_RED_SUSPECT
     global FIXED_ORDER, GREEN_BATCH_FIRST, RED_SUSPECT_OUT, UNSTABLE_AFTER
     global UNSTABLE_BATCHES, TELL_BOARDED, AREAS, AREA_IGNORE, AREA_TELL
     global BOARD_UNREVIEWED
@@ -1736,6 +1760,8 @@ def configure(project):
     TELL_BOARDED = (ahead or {}).get("tell_boarded") is True
     RED_SUSPECT_OUT = (ahead or {}).get("hand_back_red_suspect",
                                         True) is not False
+    RERUN_RED_SUSPECT = (ahead or {}).get("rerun_red_suspect",
+                                          True) is not False
     UNSTABLE_AFTER = (ahead or {}).get("unstable_after_recuts")
     UNSTABLE_BATCHES = (ahead or {}).get("batches_when_unstable", 1)
     TRAINS = (ahead or {}).get("trains")
@@ -9705,9 +9731,14 @@ def clear_red_suspects(state_dir, reds, prs, check_state, repo, github,
         if r is None:
             continue
         head = heads[key]
-        out("SUSPECT-CLEARED #%s: green %sat %s; %sback in the queue" % (
+        ours = suspect_rerun_pending(entry)
+        out("SUSPECT-CLEARED #%s: green %sat %s; %sback in the queue%s" % (
             key, "rerun " if r.get("rerun_of") is not None else "run ",
-            head[:10], "" if live else "would be "))
+            head[:10], "" if live else "would be ",
+            " (the Merger's own rerun: a flaky or host red)" if ours
+            else ""))
+        if ours and live:
+            count_suspect_rerun(state_dir, "green")
         del reds[key]
         cleared.append(int(key))
         before = said.get(key)
@@ -9754,6 +9785,110 @@ def own_red_suspect(saved, entries, queue, check_state):
     return None
 
 
+def suspect_rerun_wanted(check_state, head):
+    """Whether a suspect found red on its own at `head` is run once more
+    before it is handed back (agent-forge #684): with
+    merge.test_ahead.rerun_red_suspect and labels.rerun, unless the
+    build check has already run the head again (its verdict is a rerun,
+    or it is in the check's `reruns`), since labels.rerun runs a head
+    again only once."""
+    if not (RERUN_RED_SUSPECT and RERUN_LABEL):
+        return False
+    state = check_state or {}
+    if head in (state.get("reruns") or {}):
+        return False
+    r = (state.get("results") or {}).get(head)
+    return not (isinstance(r, dict) and r.get("rerun_of") is not None)
+
+
+def ask_suspect_rerun(github, number, live):
+    """Put labels.rerun on pull request `number`, so the build check
+    runs its head once more: (True, "") when GitHub took it, or on a dry
+    run, else (False, why)."""
+    if not live:
+        return True, ""
+    return github.write("POST", label_path(number),
+                        **{"labels[]": RERUN_LABEL})
+
+
+def suspect_rerun_outcome(entry, head, check_state, when):
+    """For a red suspect `entry` run once more (agent-forge #684): None
+    while that run is still to come, "red" when the build check's
+    verdict on `head` is red and finished after the rerun was asked,
+    "late" when SUSPECT_RERUN_WAIT has passed without one. A green one
+    is clear_red_suspects's to release."""
+    asked = (entry.get("rerun") or {}).get("asked")
+    try:
+        since = parse_time(asked)
+    except (TypeError, ValueError):
+        return "late"
+    r = ((check_state or {}).get("results") or {}).get(head)
+    if isinstance(r, dict) and r.get("ok") is False \
+            and not r.get("covered"):
+        try:
+            if parse_time(r.get("finished")) > since:
+                return "red"
+        except (TypeError, ValueError):
+            pass
+    return "late" if when - since > SUSPECT_RERUN_WAIT else None
+
+
+def suspect_rerun_pending(entry):
+    """Whether red suspect `entry` waits for the run once more it was
+    given (agent-forge #684)."""
+    rerun = (entry or {}).get("rerun") if isinstance(entry, dict) else None
+    return isinstance(rerun, dict) and not rerun.get("ended")
+
+
+def end_suspect_reruns(state_dir, reds, prs, approvals, check_state, github,
+                       said, live, when, out):
+    """Hand back each red suspect in `reds` run once more (agent-forge
+    #684) whose run is red again, or never came (suspect_rerun_outcome),
+    as a suspect red on its own is, log `SUSPECT-RED`, count it and
+    mark the run ended. At the tick's start, so a suspect behind the
+    queue's front is handed back too. Returns the hand-backs."""
+    by_number = {str(pr["number"]): pr for pr in prs}
+    backs = []
+    for key in sorted(reds, key=int):
+        entry = reds[key]
+        pr = by_number.get(key)
+        if pr is None or not suspect_rerun_pending(entry):
+            continue
+        outcome = suspect_rerun_outcome(entry, pr["headRefOid"],
+                                        check_state, when)
+        if outcome is None:
+            continue
+        out("SUSPECT-RED #%s: red on its own at %s, and %s; %shanded back, "
+            "and out of batches until a new head" % (
+                key, pr["headRefOid"][:10],
+                "red again when run once more" if outcome == "red"
+                else "not run again within %d hours"
+                % (SUSPECT_RERUN_WAIT.total_seconds() // 3600),
+                "" if live else "would be "))
+        entry["rerun"]["ended"] = iso(when)
+        decision = conflict_hand_back(
+            pr, approvals.get(pr["number"]) or approval_of(pr), github,
+            said, live, entry["reason"], entry["rerun"].get("detail"))
+        decision["suspect"] = True
+        backs.append(decision)
+        if live:
+            count_suspect_rerun(state_dir, outcome)
+    if backs and live:
+        save_json(os.path.join(state_dir, RED_SUSPECT_FILE), reds)
+    return backs
+
+
+def count_suspect_rerun(state_dir, outcome):
+    """Add one to SUSPECT_RERUNS_FILE's count of `outcome` ("green",
+    "red" or "late"), so a run of host faults shows up."""
+    path = os.path.join(state_dir, SUSPECT_RERUNS_FILE)
+    counts = load_json(path, {})
+    if not isinstance(counts, dict):
+        counts = {}
+    counts[outcome] = int(counts.get(outcome) or 0) + 1
+    save_json(path, counts)
+
+
 def hand_back_red_suspect(state_dir, entry, green, queue, approvals, reds,
                           github, said, live, record, out, main_tip=None,
                           check_state=None):
@@ -9770,25 +9905,47 @@ def hand_back_red_suspect(state_dir, entry, green, queue, approvals, reds,
     if not pr or pr[0]["headRefOid"] != entry["head"]:
         return
     reason = RED_SUSPECT_REASON % (STATUS_CONTEXT, MAIN)
+    detail = RED_SUSPECT_DETAIL % (entry["sha"][:10], MAIN, (
+        " and the %d pull requests ahead of it in the batch" % green
+        if green > 1 else " and the one ahead of it in the batch"
+        if green else ""), MAIN,
+        RED_SUSPECT_RERUN % RERUN_LABEL if RERUN_LABEL else "") \
+        + red_steps_note(check_state, entry.get("sha"), entry.get("tree"))
+    held = reds.get(str(entry["pr"]))
+    if suspect_rerun_pending(held) and held.get("head") == entry["head"]:
+        return
+    kept = {"head": entry["head"], "reason": reason, "at": record["at"]}
+    if main_tip:
+        kept["main"] = main_tip
+    if str(entry["pr"]) not in reds and suspect_rerun_wanted(
+            check_state, entry["head"]):
+        asked, why = ask_suspect_rerun(github, entry["pr"], live)
+        if asked:
+            # agent-forge #684: run once more before the hand-back.
+            kept["rerun"] = {"asked": record["at"], "detail": detail}
+            record["decisions"].append({
+                "action": "WAIT", "pr": entry["pr"], "head": entry["head"],
+                "reason": SUSPECT_RERUN_REASON % STATUS_CONTEXT,
+                "suspect": True})
+            out("SUSPECT-RERUN #%d: red on its own at %s; %srun once more "
+                "(%s) before a hand-back, and out of batches meanwhile" % (
+                    entry["pr"], entry["head"][:10],
+                    "" if live else "would be ", RERUN_LABEL))
+            reds[str(entry["pr"])] = kept
+            if live:
+                save_json(os.path.join(state_dir, RED_SUSPECT_FILE), reds)
+            return
+        out("SUSPECT-RERUN #%d: putting %s on it was refused (%s); handed "
+            "back now" % (entry["pr"], RERUN_LABEL, why))
     decision = conflict_hand_back(
         pr[0], approvals.get(entry["pr"]) or approval_of(pr[0]), github,
-        said, live, reason,
-        RED_SUSPECT_DETAIL % (entry["sha"][:10], MAIN, (
-            " and the %d pull requests ahead of it in the batch" % green
-            if green > 1 else " and the one ahead of it in the batch"
-            if green else ""), MAIN,
-            RED_SUSPECT_RERUN % RERUN_LABEL if RERUN_LABEL else "")
-        + red_steps_note(check_state, entry.get("sha"),
-                         entry.get("tree")))
+        said, live, reason, detail)
     decision["suspect"] = True
     record["decisions"].append(decision)
     if str(entry["pr"]) not in reds:
         out("SUSPECT-RED #%d: red on its own at %s; %shanded back, and out "
             "of batches until a new head" % (
                 entry["pr"], entry["head"][:10], "" if live else "would be "))
-    kept = {"head": entry["head"], "reason": reason, "at": record["at"]}
-    if main_tip:
-        kept["main"] = main_tip
     reds[str(entry["pr"])] = kept
     if live:
         save_json(os.path.join(state_dir, RED_SUSPECT_FILE), reds)
@@ -10962,6 +11119,11 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
     cleared = clear_red_suspects(
         state_dir, reds, prs, check_state, repo, github, said, live, out,
         run) if reds else []
+    rerun_backs = end_suspect_reruns(
+        state_dir, reds, prs, approvals, check_state, github, said, live,
+        when, out) if reds else []
+    if rerun_backs and live:
+        save_json(said_path, said)
     clear_green_reruns(said, prs, check_state, out)
     clear_returned_heads(said, prs, out)
     told_conflicts = main_conflicts(
@@ -11137,6 +11299,7 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
                                if labelled_urgent(pr)),
               "elevated": sorted(pr["number"] for pr in prs
                                  if urgent(pr) and not labelled_urgent(pr))}
+    record["decisions"].extend(rerun_backs)
     probe, gated_files = None, {}
     if TRAIN_GATED and TEST_AHEAD:
         # designs/0057 §6: an instance's red on the first train's top.
@@ -11425,6 +11588,13 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
                             else queue):
         approval = approvals[pr["number"]]
         found_red = reds.get(str(pr["number"]))
+        if suspect_rerun_pending(found_red):
+            # agent-forge #684: run once more before the hand-back.
+            record["decisions"].append({
+                "action": "WAIT", "pr": pr["number"],
+                "head": pr["headRefOid"], "suspect": True,
+                "reason": SUSPECT_RERUN_REASON % STATUS_CONTEXT})
+            continue
         if found_red:
             # Found red on its own by a red batch's search, and handed
             # back: not updated, merged or predicted until a new head
