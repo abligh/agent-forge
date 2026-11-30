@@ -1323,6 +1323,28 @@ class Check(unittest.TestCase):
             "relay.url must be a string",
             "relay.remind_seconds must be at least 1"])
 
+    def test_merger_next_needs_the_merger_first(self):
+        # designs/0043: only a check that puts the Merger's pull request
+        # first reads the label.
+        self.assertEqual(self.problems(labels={"merger_next": "next"}), [])
+        self.assertEqual(self.problems(labels={"merger_next": 1}), [
+            "labels.merger_next must be a string"])
+        data = example()
+        data["labels"] = {"merger_next": "next"}
+        data["checks"]["merger_first"] = False
+        data["merge"]["test_ahead"] = False
+        self.assertEqual(config.check(data), [
+            "labels.merger_next needs checks.merger_first or "
+            "merge.test_ahead"])
+        # merge.test_ahead implies it.
+        del data["checks"]["merger_first"]
+        data["merge"]["test_ahead"] = {}
+        self.assertEqual(config.check(data), [])
+        # And unset, nothing is asked.
+        data["merge"]["test_ahead"] = False
+        data["labels"] = {}
+        self.assertEqual(config.check(data), [])
+
     def test_router(self):
         self.assertEqual(self.problems(router={"rules": "default"}), [])
         self.assertEqual(self.problems(router={"rules": 1, "rule": "x"}), [

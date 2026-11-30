@@ -322,7 +322,8 @@ TRACERS = ("preload", "strace")
 # Shared with tools not here yet: only these keys are checked.
 LABELS = {"owner_prefix": str, "status_prefix": str,
           "waiting_on_owner": str, "waiting_external": str, "urgent": str,
-          "rerun": str, "armed": str, "keep_trains": str, "bug": str}
+          "rerun": str, "armed": str, "keep_trains": str, "bug": str,
+          "merger_next": str}
 RELAY = {"url": str, "token_file": str, "remind_seconds": int, "room": str}
 # forge-router's own: every key is checked.
 ROUTER = {"rules": str, "idle_offer": dict, "merge_notice": dict,
@@ -966,6 +967,13 @@ def check(data):
             if key in section and not _is(section[key], kinds):
                 problems.append("%s.%s must be %s"
                                 % (name, key, _type_name(kinds)))
+    labels = data.get("labels", {})
+    if isinstance(labels, dict) and labels.get("merger_next") \
+            and not _merger_first_on(data):
+        # designs/0043: only a check that puts the Merger's pull request
+        # first reads it.
+        problems.append("labels.merger_next needs checks.merger_first "
+                        "or merge.test_ahead")
     if _is(data.get("relay", {}).get("remind_seconds"), int) and \
             data["relay"]["remind_seconds"] < 1:
         problems.append("relay.remind_seconds must be at least 1")
@@ -1816,6 +1824,15 @@ def instance_checks(data, name):
     section.update({k: v for k, v in block.items()
                     if k != "host" and not k.startswith("_")})
     return section, block.get("host", data.get("host", ""))
+
+
+def _merger_first_on(data):
+    """Whether the build check puts the Merger's pull request first:
+    checks.merger_first, or merge.test_ahead, which implies it."""
+    checks = data.get("checks")
+    if isinstance(checks, dict) and checks.get("merger_first") is True:
+        return True
+    return test_ahead(data) is not None
 
 
 def test_ahead(data):

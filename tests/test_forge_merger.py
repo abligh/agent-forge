@@ -2385,6 +2385,80 @@ class Tick(Decide):
         self.assertFalse(os.path.exists(
             os.path.join(self.state, "next.json")))
 
+    # labels.merger_next (designs/0043): the same, as a label.
+
+    def next_labelled(self):
+        data = example()
+        data["merge"] = {"gate": GATE, "own_head_green": False,
+                         "test_ahead": False}
+        data["labels"] = {"merger_next": "Merger:next"}
+        m.configure(config.Project(data, None))
+        self.addCleanup(m.configure, project())
+
+    def label_writes(self):
+        return [(w[0], w[1], w[2]) for w in self.github.writes
+                if "/labels" in w[1]]
+
+    def test_the_label_goes_on_the_pull_request_it_waits_on(self):
+        self.next_labelled()
+        other = labelled(self.other_pr(), "Merger:next", "kept")
+        self.tick([self.item(), other], conclusions=(None,), live=True)
+        self.assertEqual(self.next_json()["pr"], 5)
+        self.assertEqual(self.label_writes(), [
+            ("DELETE", "repos/example/widget/issues/6/labels/Merger%3Anext",
+             {}),
+            ("POST", "repos/example/widget/issues/5/labels",
+             {"labels[]": "Merger:next"})])
+
+    def test_a_front_that_has_not_changed_writes_nothing(self):
+        self.next_labelled()
+        self.tick([labelled(self.item(), "Merger:next")],
+                  conclusions=(None,), live=True)
+        self.assertEqual(self.label_writes(), [])
+
+    def test_nothing_named_takes_it_off(self):
+        self.next_labelled()
+        self.tick([], live=True)
+        self.assertEqual(self.label_writes(), [])
+        held = labelled(pr(7, T1, reviews=[]), "Merger:next")
+        self.tick([held], live=True)
+        self.assertIsNone(self.next_json()["pr"])
+        self.assertEqual(self.label_writes(), [
+            ("DELETE", "repos/example/widget/issues/7/labels/Merger%3Anext",
+             {})])
+
+    def test_a_dry_run_changes_no_label(self):
+        self.next_labelled()
+        self.tick([self.item()], conclusions=(None,))
+        self.assertEqual(self.github.writes, [])
+
+    def test_off_without_the_key(self):
+        self.tick([labelled(self.other_pr(), "Merger:next"), self.item()],
+                  conclusions=(None,), live=True)
+        self.assertEqual(self.label_writes(), [])
+
+    def test_a_refused_label_is_logged(self):
+        self.next_labelled()
+        lines = []
+        github = FakeGitHub({}, refuse="HTTP 403: forbidden")
+        m.mark_next(github, [pr(5, T1), labelled(pr(6, T1), "Merger:next")],
+                    5, [], lines.append)
+        self.assertEqual(lines, [
+            "MERGER-NEXT refused: Merger:next off #6: HTTP 403: forbidden",
+            "MERGER-NEXT refused: Merger:next on #5: HTTP 403: forbidden"])
+
+    def test_one_merged_this_tick_is_not_labelled(self):
+        self.next_labelled()
+        lines = []
+        github = FakeGitHub({})
+        m.mark_next(github, [labelled(pr(5, T1), "Merger:next")], 5,
+                    [{"pr": 5, "action": "MERGE", "result": "done"}],
+                    lines.append)
+        self.assertEqual(github.writes, [(
+            "DELETE", "repos/example/widget/issues/5/labels/Merger%3Anext",
+            {})])
+        self.assertEqual(lines, ["MERGER-NEXT: took Merger:next off #5"])
+
     # Fetching main.
 
     def test_a_lost_race_for_the_main_ref_is_retried_once(self):

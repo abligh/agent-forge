@@ -414,7 +414,13 @@ starts their heads after other approved ones. Then, as `"unblocks"`,
 the numbers those wait on, which the build check starts first among
 unapproved heads with `checks.order` "merge" (designs/0052). With `checks.merger_first` on, the build check (`forge-pr-check`)
 reads it and checks that pull request's head before any other, since
-the next merge waits on that verdict.
+the next merge waits on that verdict. With `labels.merger_next` set
+(designs/0043), a live tick also puts that label on the pull request
+`next.json` names and takes it off any other open one (off all of them
+when it names none, or the one it names merged this tick), logging
+`MERGER-NEXT`, so that a build check instance on another host, which
+has no `next.json`, knows it too. Labels are read with the pull
+requests, so a tick whose front hasn't changed writes nothing.
 
 **With `merge.stall_alert`, a stall is told to people, not only
 logged.** A `STALLED` line reaches nobody unless something reads the
@@ -1103,6 +1109,10 @@ URGENT_LABEL = None
 # branch without cutting the trains again (a pin, a configuration
 # change). Their commits are looked up once and kept in KEEP_FILE.
 KEEP_LABEL = None
+# labels.merger_next (designs/0043): the label the Merger keeps on the
+# pull request next.json names, and on no other open one, so a build
+# check instance on another host knows it too. None: off.
+MERGER_NEXT_LABEL = None
 KEEP_FILE = "keep.json"
 # At most this many such commits under one set of trains; more, and
 # they are cut again as before.
@@ -1595,7 +1605,7 @@ def configure(project):
     global TEST_AHEAD, AHEAD_DEPTH, AHEAD_BATCH, HOLD_CONFLICTING, YIELD_PLACES
     global YIELD_CAP, YIELD_IGNORES_CONFLICTS, RIGHT_OF_WAY, ROW_AFTER
     global ROW_FOR, CODE_OWNERS, CHANGERS, EARLY_CONFLICTS, URGENT_LABEL
-    global KEEP_LABEL
+    global KEEP_LABEL, MERGER_NEXT_LABEL
     global STACKS, STACK_MAX_RUN, STACK_WAIT, RESOLVE, HOLD_LABELS, BLOCKED_BY
     global UNION, RESOLVE_SLOTS, RESOLVE_SLOT_MINUTES, RESOLVE_SLOT_ON
     global SAID_AUTHOR, SAID_APPROVALS, UPDATE_ONCE, CI_NEVER_STARTED
@@ -1671,6 +1681,7 @@ def configure(project):
                                                   DEFAULT_WAITING_OWNER)
     URGENT_LABEL = project.section("labels").get("urgent")
     KEEP_LABEL = project.section("labels").get("keep_trains")
+    MERGER_NEXT_LABEL = project.section("labels").get("merger_next") or None
     RERUN_LABEL = project.section("labels").get("rerun")
     ahead = config.test_ahead(project.data)   # designs/0050
     TEST_AHEAD = ahead is not None
@@ -4138,6 +4149,39 @@ def label_path(number, label=None):
     space or a slash."""
     path = "repos/%s/issues/%d/labels" % (REPO_SLUG, number)
     return path + "/" + urllib.parse.quote(label, safe="") if label else path
+
+
+def mark_next(github, prs, number, decisions, out):
+    """designs/0043: with MERGER_NEXT_LABEL, put it on open pull request
+    `number`, the one next.json names, if it lacks it, and take it off
+    every other open pull request in `prs` that has it; with `number`
+    None, or merged by this tick's `decisions`, off all of them. The
+    labels are those `prs` was fetched with, so a tick whose front
+    hasn't changed writes nothing. A refused write is logged, and the
+    next tick tries again."""
+    merged = {d.get("pr") for d in decisions
+              if d.get("action") == "MERGE" and d.get("result") == "done"}
+    if number in merged:
+        number = None
+    for pr in prs:
+        if pr["number"] == number \
+                or MERGER_NEXT_LABEL not in label_names(pr):
+            continue
+        ok, why = github.write("DELETE", label_path(pr["number"],
+                                                    MERGER_NEXT_LABEL))
+        out("MERGER-NEXT: took %s off #%d" % (MERGER_NEXT_LABEL,
+                                               pr["number"]) if ok
+            else "MERGER-NEXT refused: %s off #%d: %s"
+            % (MERGER_NEXT_LABEL, pr["number"], why))
+    for pr in prs:
+        if pr["number"] != number \
+                or MERGER_NEXT_LABEL in label_names(pr):
+            continue
+        ok, why = github.write("POST", label_path(number),
+                               **{"labels[]": MERGER_NEXT_LABEL})
+        out("MERGER-NEXT: put %s on #%d" % (MERGER_NEXT_LABEL, number)
+            if ok else "MERGER-NEXT refused: %s on #%d: %s"
+            % (MERGER_NEXT_LABEL, number, why))
 
 
 def end_stall(state_dir, github, alert, decisions, out):
@@ -11456,6 +11500,8 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
                      if d["pr"] == waiting_on]
             said_next["action"] = acted[-1] if acted else None
         save_json(os.path.join(state_dir, "next.json"), said_next)
+        if MERGER_NEXT_LABEL:
+            mark_next(github, prs, waiting_on, record["decisions"], out)
         # A tick that retargets a stack's layer judges nothing, so it
         # predicts nothing. It leaves ahead.json as the last tick wrote
         # it: written empty, the batch the queue is merging was forgotten,

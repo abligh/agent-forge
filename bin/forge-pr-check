@@ -318,6 +318,15 @@ while: holding the slots would stop every other check, the ones
 reviewers approve on included. A `next.json` older than MERGER_FRESH,
 which a Merger that has stopped leaves behind, names nothing.
 
+**With `labels.merger_next`, an instance on another host knows it too**
+(designs/0043; default off). The Merger keeps that label on the pull
+request `next.json` names, and on no other open one. When there is no
+fresh `next.json` (an instance in `checks.instances` has none on its
+host), the one open pull request carrying the label, if exactly one
+does, is the Merger's, and everything above follows from it. The
+labels come with the pull request list each tick reads, so it costs no
+call. `ahead.json`'s predictions stay local.
+
 **With `merge.test_ahead`, it also tests the Merger's predictions**
 (default off; it implies `merger_first`). The Merger writes, in
 `ahead.json` beside `next.json`, the commit each of the next few pull
@@ -1106,6 +1115,9 @@ DEFAULT_MERGER_FIRST = False
 FIRST_AUTHORS = frozenset()
 # labels.urgent: the label that puts a pull request first, or None.
 URGENT_LABEL = None
+# labels.merger_next (designs/0043): the label the Merger keeps on the
+# pull request it waits on, read when there is no fresh next.json.
+MERGER_NEXT_LABEL = None
 # The pull requests that fix a red nightly (designs/0028), put first as
 # if urgent; read from forge-nightly's state by `main`.
 NIGHTLY_FIXES = frozenset()
@@ -1366,6 +1378,7 @@ def configure(project, instance=None):
     global TRACE_STALE_ONLY
     global MATCH_MAIN_UNRECORDED
     global FIRST_AUTHORS, MAX_WAIT, MAIN_EVERY, MAIN_RED_ISSUE, URGENT_LABEL
+    global MERGER_NEXT_LABEL
     global MAIN_NEWEST, MAIN_PATHS
     global RED_COMMENT, RERUN_LABEL, HOST_FAULT_EXTRA, STEP_ALERT
     global OTHER_CONTEXTS
@@ -1466,6 +1479,9 @@ def configure(project, instance=None):
     OWNER_LOGINS = frozenset({project.owner.lower()}) \
         if getattr(project, "owner", None) else frozenset()
     URGENT_LABEL = project.section("labels").get("urgent")
+    # Every instance reads it, since the Merger's host alone has its
+    # next.json; the configuration refuses it without merger_first.
+    MERGER_NEXT_LABEL = project.section("labels").get("merger_next") or None
     ARMED_LABEL = project.section("labels").get("armed")
     # Every instance acts on it, for its own red; one leaves the label
     # on while another context of the project is red on the head, so
@@ -3449,6 +3465,18 @@ def merger_first(merger_dir, when):
         return None
 
 
+def merger_labelled(heads):
+    """designs/0043: the open pull request carrying MERGER_NEXT_LABEL,
+    which the Merger keeps on the one it waits on, from `heads`
+    (open_heads), or None when the label is off or not exactly one
+    carries it."""
+    if not MERGER_NEXT_LABEL:
+        return None
+    got = {head[0] for head in heads
+           if MERGER_NEXT_LABEL in (head[5] if len(head) > 5 else [])}
+    return got.pop() if len(got) == 1 else None
+
+
 def merger_blocked(merger_dir, when):
     """The pull requests the Merger holds until another merges, from its
     next.json's `blocked`, or an empty set when there are none, it can't
@@ -5348,6 +5376,8 @@ def tick(state_dir, token, run=sh, spawn=spawn_worker, out=print, when=None,
         out("NO-PULLS: could not list %s's open pull requests: %s"
             % (REPO_SLUG, why[0] if why else "no reason given"))
         return 2
+    # labels.merger_next: read before the scope drops any (designs/0043).
+    labelled_first = merger_labelled(heads)
     # An instance runs only the pull requests its block names; to the
     # rest of the tick, the others aren't open (designs/0034).
     outside = []
@@ -5619,6 +5649,10 @@ def tick(state_dir, token, run=sh, spawn=spawn_worker, out=print, when=None,
         estimate(state_dir, checkout, busy, run,
                  head_of_main[0] if fresh else None)
     first_pr = merger_first(merger_dir, when)
+    if first_pr is None:
+        # No fresh next.json here (another host's instance, or a stopped
+        # Merger): the pull request it labelled (designs/0043).
+        first_pr = labelled_first
     ahead = (merger_ahead(merger_dir, when, checkout)
              if TEST_AHEAD and merger_dir else [])
     # checks.approved_first: approved heads the Merger can't merge until
