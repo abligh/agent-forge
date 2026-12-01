@@ -168,6 +168,95 @@ class Check(unittest.TestCase):
         self.assertEqual(self.got["stopped_spent"], 0)
 
 
+class Helpers(unittest.TestCase):
+    """agent-forge #703: a helper host's runs, which the home host writes
+    to its verdicts.log with ` host=<helper>`, and its slots."""
+
+    LINES = [
+        "2026-10-12T00:10:00Z VERDICT #2 bbbbbbbbbb: green waited=60s "
+        "ran=1800s tier=quick",
+        "2026-10-12T00:20:00Z VERDICT #4 4444444444: red(vet) waited=600s "
+        "ran=1800s tier=quick host=helper-a",
+        "2026-10-12T00:25:00Z VERDICT #5 5555555555: red(merge) conflicts "
+        "with main at ffffffffff: a.txt tier=quick host=helper-a",
+        "2026-10-12T00:30:00Z RECORD #4 4444444444 from helper-a: red",
+        "2026-10-12T00:40:00Z VERDICT AHEAD #6 6666666666: green "
+        "waited=10s ran=3600s tier=full"]
+
+    def setUp(self):
+        self.got = tool.check_stats(self.LINES, SINCE, UNTIL, 2, 1, (),
+                                    {"helper-a": 3})
+
+    def test_helper_runs_count_once_as_runs(self):
+        self.assertEqual(self.got["runs"], {"pull request": 2,
+                                            "prediction": 1, "conflict": 1})
+        self.assertEqual(self.got["red"], {"pull request": 2})
+        self.assertEqual(self.got["ran"]["n"], 3)
+        self.assertEqual(self.got["waited"]["max"], 600)
+
+    def test_helper_slots_add_to_the_capacity_and_the_quick_tier(self):
+        # 7,200 s over 2 full + 1 quick + 3 helper slots for 2 h.
+        self.assertEqual(self.got["busy_share"], round(7200 / 43200, 3))
+        # The quick tier: 3,600 s over 1 + 3 slots.
+        self.assertEqual(self.got["tiers"]["quick"]["busy_share"], 0.125)
+        self.assertEqual(self.got["tiers"]["full"]["busy_share"], 0.25)
+
+    def test_each_host_apart(self):
+        hosts = self.got["hosts"]
+        self.assertEqual(sorted(hosts), ["helper-a", "here"])
+        self.assertEqual((hosts["helper-a"]["runs"], hosts["helper-a"]["red"],
+                          hosts["helper-a"]["conflict"],
+                          hosts["helper-a"]["slots"]), (1, 1, 1, 3))
+        self.assertEqual((hosts["here"]["runs"], hosts["here"]["slots"]),
+                         (2, 3))
+        self.assertEqual(hosts["helper-a"]["busy_share"], round(
+            1800 / (3 * 7200), 3))
+        text = "\n".join(tool.hosts_text(hosts))
+        self.assertIn("    here: 2 runs, 0 red; 1.5 slot-hours (25% of its "
+                      "3 slots)", text)
+        self.assertIn("    helper-a: 1 run, 1 red, 1 red at once for a "
+                      "conflict; 0.5 slot-hours (8% of its 3 slots)", text)
+        self.assertLess(text.index("here:"), text.index("helper-a:"))
+
+    def test_without_helpers_nothing_changes(self):
+        got = tool.check_stats(VERDICTS, SINCE, UNTIL, 2)
+        self.assertIsNone(got["hosts"])
+        self.assertIsNone(got["helper_slots"])
+        self.assertEqual(tool.hosts_text(None), [])
+
+    def test_a_helper_line_seen_with_no_helpers_configured(self):
+        # A helper since taken out of checks.helpers: still counted, by
+        # its name, with no slots of its own.
+        got = tool.check_stats(self.LINES, SINCE, UNTIL, 2, 1)
+        self.assertEqual(got["hosts"]["helper-a"]["slots"], None)
+        self.assertIsNone(got["hosts"]["helper-a"]["busy_share"])
+
+    def test_helper_slots_from_the_configuration(self):
+        checks = {"helpers": {"hosts": {"helper-a": {"slots": 5},
+                                        "helper-b": {}}}}
+        self.assertEqual(tool.helper_slots(checks, 2),
+                         {"helper-a": 5, "helper-b": 2})
+        self.assertEqual(tool.helper_slots({}, 2), {})
+        self.assertEqual(tool.helper_slots({"helpers": {}}, 2), {})
+
+    def test_without_a_quick_tier_helper_slots_are_full_ones(self):
+        lines = ["2026-10-12T00:20:00Z VERDICT #4 4444444444: green "
+                 "waited=6s ran=3600s tier=full host=helper-a"]
+        got = tool.check_stats(lines, SINCE, UNTIL, 2, 0, (),
+                               {"helper-a": 2})
+        self.assertEqual(got["tiers"]["full"]["busy_share"], 0.125)
+
+    def test_cpu_of_helpers_records(self):
+        results = {
+            "a": {"finished": "2026-10-12T00:30:00Z",
+                  "step_cpu": {"test": 100.0}},
+            "b": {"finished": "2026-10-12T00:40:00Z", "helper": "helper-a",
+                  "step_cpu": {"test": 300.0}}}
+        self.assertEqual(tool.all_cpu_stats(results, SINCE, UNTIL), {
+            "seconds": 400.0, "runs": 2,
+            "helpers": {"helper-a": {"seconds": 300.0, "runs": 1}}})
+
+
 class MainCpu(unittest.TestCase):
     """designs/0024, third amendment: the default branch's CPU."""
 
@@ -724,6 +813,26 @@ class Main(unittest.TestCase):
         return tool.main(["--since", "2026-10-12T00:00Z", "--until",
                           "2026-10-12T02:00Z"] + list(argv),
                          self.out.append, self.env)
+
+    def test_the_report_with_a_helper(self):
+        # agent-forge #703: its runs and slots, and each host apart.
+        self.write()
+        data = json.loads(EXAMPLE.read_text())
+        data["checks"]["helpers"] = {"hosts": {"helper-a": {"slots": 2}}}
+        path = os.path.join(self.dir.name, "config.json")
+        with open(path, "w") as handle:
+            json.dump(data, handle)
+        self.env["FORGE_CONFIG"] = path
+        with open(os.path.join(self.dir.name, "widget", "pr-check",
+                               "verdicts.log"), "a") as handle:
+            handle.write("2026-10-12T01:20:00Z VERDICT #9 9999999999: green "
+                         "waited=5s ran=720s host=helper-a\n")
+        self.assertEqual(self.main("--no-github"), 0)
+        text = self.out[0]
+        self.assertIn("runs: 5 (main 1, prediction 1, pull request 3)", text)
+        self.assertIn("slots busy: 5% of 4 slots (2 on helpers)", text)
+        self.assertIn("    helper-a: 1 run, 0 red; 0.2 slot-hours (5% of "
+                      "its 2 slots)", text)
 
     def test_no_records_is_2(self):
         self.assertEqual(self.main("--no-github"), 2)

@@ -422,7 +422,14 @@ its `results` only when the poster's App's newest final status on the
 head, in the record's context, agrees with it (`success` for green),
 and its `tree` is the head's here (merged with the record's `base`,
 with `merge_default`), the head fetched if it must be; it is logged
-`RECORD #<pr> <sha> from <host>` and the head leaves the queue.
+`RECORD #<pr> <sha> from <host>` and the head leaves the queue. A
+`VERDICT` line follows it in `verdicts.log`, as the helper's run would
+have written it here, ending ` host=<helper>` (agent-forge #703), so
+`forge-stats` and `forge-flow` count the helper's runs: `waited=` is
+from when the head began to wait here to the helper's start, `ran=`
+the helper's run time, and a conflict's line is a conflict's. The
+taken record keeps `helper`, the host's name, which `forge-stats`
+splits the CPU time by.
 Otherwise it is `RECORD-REFUSED`, with why, and not asked about again.
 A helper's running heads are marked `claimed` here until their lease
 lapses, from the ref's commit date, and kept as `helper_running` in
@@ -459,7 +466,10 @@ In the state directory (`--state-dir`):
 
 It reads the Merger's `next.json` and `ahead.json` (`--merger-dir`),
 `forge-nightly`'s state and the quiet holds. A tick's own output goes
-to `~/cron-logs/forge-pr-check.log` through `forge-cron-run`.
+to `~/cron-logs/forge-pr-check.log` through `forge-cron-run`; there,
+its `STARTED`, `RUNNING` and `PLACED` lines, of every kind
+(`STARTED-QUICK` and so on), begin with the time they were written,
+as a `verdicts.log` line does (agent-forge #703).
 
 ## Exit status
 

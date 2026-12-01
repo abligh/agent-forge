@@ -446,7 +446,9 @@ host `hosts` still names, when it has moved. A record is taken into
 newest final status on the head in its context agrees with it, and
 its `tree` is the head's in this object store (with `base`, the merge
 `merge_default` makes), the head fetched if missing: `RECORD #<pr>
-<sha> from <host>`, and the head leaves the queue. Otherwise
+<sha> from <host>`, then the `VERDICT` line its run would have
+written here, ending ` host=<host>` (agent-forge #703), and the head
+leaves the queue. Otherwise
 `RECORD-REFUSED`, remembered per ref so it isn't asked again. A
 helper's running heads are marked `claimed` until the ref's commit
 date plus a lease, and kept as `helper_running`, which the Merger's
@@ -4550,16 +4552,19 @@ def merge_helpers(state_dir, refs, checkout, when, run=sh, out=print,
                 log(state_dir, "RECORD-REFUSED #%s %s from %s: %s"
                     % (record.get("pr"), sha[:10], host, why), when, out)
             else:
-                taken[sha] = dict(record, posted=True)
+                taken[sha] = dict(record, posted=True, helper=host)
         refused[host] = {"commit": commit, "running": heads,
                          "refused": sorted(
                              (old_refused | mine)
                              & set(data.get("records") or {}))}
+    queued = {}
     with state_lock(state_dir):
         state = load(state_dir)
         for sha, record in taken.items():
             state["results"].setdefault(sha, record)
-            state["waiting"].pop(sha, None)
+            entry = state["waiting"].pop(sha, None)
+            if isinstance(entry, dict):
+                queued[sha] = own_wait_start(entry, entry.get("since"))
         refs_known = {h: v for h, v in known.items() if h in hosts}
         refs_known.update(refused)
         state["helper_refs"] = refs_known
@@ -4583,7 +4588,44 @@ def merge_helpers(state_dir, refs, checkout, when, run=sh, out=print,
         log(state_dir, "RECORD #%s %s from %s: %s" % (
             record.get("pr"), sha[:10], record.get("host"),
             "green" if record.get("ok") else "red"), when, out)
+        log(state_dir, helper_verdict(sha, record, queued.get(sha)), when,
+            out)
     return len(taken)
+
+
+def helper_verdict(sha, record, queued):
+    """agent-forge #703: the VERDICT line a helper's taken record adds to
+    this host's verdicts.log, as its own run would have written it, with
+    ` host=<helper>` at the end, so forge-stats and forge-flow count the
+    helper's runs. `waited` is from when the head began to wait here
+    (`queued`, else the record's `seen`) to the helper's start; a
+    conflict's line has none, as here."""
+    word = "green" if record.get("ok") else "red(%s)" % ",".join(
+        str(step) for step in record.get("failed") or ())
+    host = " host=%s" % record.get("helper") if record.get("helper") else ""
+    if record.get("conflicts") is not None:
+        return "VERDICT #%s %s: %s conflicts with %s at %s: %s%s%s" % (
+            record.get("pr"), sha[:10], word, MAIN,
+            str(record.get("base") or "?")[:10],
+            ", ".join(map(str, record["conflicts"])) or "?",
+            tier_note(record), host)
+    try:
+        started = parse(record["started"])
+    except (KeyError, TypeError, ValueError):
+        started = None
+    waited = 0
+    for begun in (queued, record.get("seen")):
+        try:
+            waited = max(0, int((started - parse(begun)).total_seconds()))
+            break
+        except (TypeError, ValueError):
+            continue
+    ran = record.get("seconds")
+    if not isinstance(ran, (int, float)) or isinstance(ran, bool):
+        ran = 0
+    return "VERDICT #%s %s: %s waited=%ds ran=%ds%s%s%s" % (
+        record.get("pr"), sha[:10], word, waited, ran,
+        merge_only_note(record), tier_note(record), host)
 
 
 def judge_record(sha, record, host, refs, checkout, run=sh):
@@ -10692,8 +10734,29 @@ def run_worker(repo, state_dir, sha, pr, run=sh, out=print, clock=now_utc,
         STEPS = saved_steps
 
 
+STAMPED_RE = re.compile(r"^(STARTED|RUNNING|PLACED)\b")
+
+
+def stamped(out, clock=None):
+    """agent-forge #703: `out`, but a STARTED, RUNNING or PLACED line (of
+    any kind: STARTED-QUICK, STARTED-AHEAD and so on) gets the time it
+    was written in front, as a verdicts.log line has, so the cron log
+    can be counted by the hour without pairing each with its tick's
+    header."""
+    clock = clock or now_utc
+
+    def write(line):
+        if isinstance(line, str) and STAMPED_RE.match(line):
+            line = "%s %s" % (iso(clock()), line)
+        out(line)
+    return write
+
+
 def main(argv=None, run=sh, spawn=spawn_worker, out=print, environ=None):
     environ = os.environ if environ is None else environ
+    if out is print:
+        # The cron log's lines; a caller's own `out` is left as it is.
+        out = stamped(out)
     parser = argparse.ArgumentParser(
         prog="forge-pr-check", description=__doc__.splitlines()[0])
     parser.add_argument("--worker", metavar="SHA",
