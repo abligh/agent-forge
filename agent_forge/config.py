@@ -231,7 +231,7 @@ CHECKS = {"context": str, "poster": str, "steps": list, "caches": dict,
           "gate": bool, "flake_issue": dict, "order": str, "quick": dict,
           "main_paths": bool, "reviewed_heads": (bool, dict),
           "tier": str, "train_wait_minutes": int, "helpers": dict,
-          "merge_only": dict}
+          "merge_only": dict, "lower_layers_first": bool}
 # checks.helpers (designs/0066): helper hosts that run heads from the
 # home host's queue. `hosts` maps a hostname to its own resources.
 HELPERS = {"lease_minutes": int, "renew_minutes": int, "toolchain": list,
@@ -312,7 +312,7 @@ INSTANCE_BLOCK_ONLY = ("depends", "tracer", "depends_minutes", "fast_lane",
 INSTANCE_CHECKS_ONLY = ("first_authors", "merger_first",
                         "merger_cpu_weight", "main_cpu_weight",
                         "docker_slices", "flake_issue", "quick",
-                        "merge_only")
+                        "merge_only", "lower_layers_first")
 # And from the block alone, never `checks`: a context the Merger requires
 # can't leave heads unrun (designs/0034). `gate`: the Merger also waits
 # for the instance's context on the pull requests it applies to.

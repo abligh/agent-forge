@@ -308,6 +308,20 @@ is never overdue, and the default branch's traced run still goes first
 when due or urgent. Without it, a queue kept busy by the Merger's head
 and predictions could leave an ordinary head waiting for hours.
 
+**With `checks.lower_layers_first`, a lower layer goes first**
+(designs/0068): each tick, every open pull request's depth, the number
+of open pull requests beneath it in its stack (walking base branches
+down, as the Merger's `layers_below` does), is kept on its waiting
+heads as `depth`. A head with less depth goes first: among approved
+heads after the Merger's own and its predictions, and before the ones
+it holds; among overdue heads before anything else; among the rest,
+and in the fast lane, after `first_authors`, the Merger's own,
+`checks.order` `"merge"`'s terms and a failure to prepare. An upper
+layer can't merge before the layers under it, and its check would
+only go stale under them. It only orders: an upper layer still runs
+when nothing lower waits. Urgent heads keep their order, and an
+instance keeps its own.
+
 **A pull request keeps its place** (designs/0052 §1): a head's age,
 for `max_wait_minutes` and for oldest-first, counts from when the pull
 request's first head started waiting, kept in the state's `pr_since`
@@ -1242,6 +1256,9 @@ APPROVED_FIRST = False
 # checks.order (designs/0052): "merge" starts what the Merger's held
 # pull requests wait on first among unapproved heads, and held ones last.
 ORDER = "age"
+# checks.lower_layers_first (designs/0068): among waiting heads, one
+# with fewer open pull requests beneath it in its stack goes first.
+LOWER_LAYERS_FIRST = False
 # designs/0052 §1: how long a pull request keeps its place in the queue
 # after its last head stopped waiting.
 PR_PLACE_KEPT = datetime.timedelta(hours=24)
@@ -1548,6 +1565,7 @@ def configure(project, instance=None):
     global ARMED_LABEL, REVIEWED_HEADS, EARLY_LABEL
     global SCOPED, SCOPED_S, TIER, TOPS_BRANCH
     global QUICK_CONTEXT, QUICK_SLOTS, TIERS, ALL_STEPS, MERGE_ONLY
+    global LOWER_LAYERS_FIRST
     global HELPERS, TOOLCHAIN, HOME_HOST, HELPER, POSTER_LOGIN
     INSTANCE = instance
     HELPER = None
@@ -1651,6 +1669,10 @@ def configure(project, instance=None):
         if "max_wait_minutes" in checks else None
     APPROVED_FIRST = checks.get("approved_first", False) is True
     ORDER = checks.get("order", "age")
+    # designs/0068; the configuration refuses it in an instance's block,
+    # and an instance keeps its own order.
+    LOWER_LAYERS_FIRST = instance is None \
+        and checks.get("lower_layers_first", False) is True
     REVIEWER_LOGINS = frozenset(project.bot_login(name).lower()
                                 for name in project.reviewers())
     OWNER_LOGINS = frozenset({project.owner.lower()}) \
@@ -2392,15 +2414,17 @@ def armed_prs(heads):
 
 
 def open_heads(token, run=sh, why=None):
-    """[(pr, sha, head repository, draft, author, labels)] for every open
-    pull request, or None if GitHub could not be read, with the reason
-    appended to `why` (a list) when given. A head whose repository is
-    gone reports "" for it, and so does an author GitHub didn't give.
-    `labels` is the list of the pull request's label names."""
+    """[(pr, sha, head repository, draft, author, labels, head branch,
+    base branch)] for every open pull request, or None if GitHub could
+    not be read, with the reason appended to `why` (a list) when given.
+    A head whose repository is gone reports "" for it, and so does an
+    author or a branch GitHub didn't give. `labels` is the list of the
+    pull request's label names."""
     got = gh(["--paginate", "repos/%s/pulls?state=open&per_page=100"
               % REPO_SLUG, "--jq", '.[] | [.number, .head.sha, '
               '(.head.repo.full_name // ""), .draft, (.user.login // ""), '
-              '([(.labels // [])[].name] | tojson)] | @tsv'], token, run)
+              '([(.labels // [])[].name] | tojson), (.head.ref // ""), '
+              '(.base.ref // "")] | @tsv'], token, run)
     if got.returncode != 0:
         if why is not None:
             said = [l.strip() for l in (got.stderr or "").splitlines()
@@ -2411,7 +2435,7 @@ def open_heads(token, run=sh, why=None):
     heads = []
     for line in got.stdout.splitlines():
         fields = line.split("\t")
-        if len(fields) not in (4, 5, 6) or not fields[0].isdigit() \
+        if len(fields) not in (4, 5, 6, 8) or not fields[0].isdigit() \
                 or len(fields[1]) != 40:
             if why is not None:
                 why.append("an unreadable line: %r" % line[:100])
@@ -2424,8 +2448,33 @@ def open_heads(token, run=sh, why=None):
             labels = []
         heads.append((int(fields[0]), fields[1], fields[2],
                       fields[3] == "true", (fields[4:] or [""])[0],
-                      [str(name) for name in labels]))
+                      [str(name) for name in labels],
+                      (fields[6:] or [""])[0], (fields[7:] or [""])[0]))
     return heads
+
+
+def layer_depths(heads):
+    """designs/0068: {pr: depth} for the open pull requests in `heads`
+    (open_heads), a pull request's depth being the number of open pull
+    requests beneath it in its stack, found by walking base branches
+    down, as the Merger's `layers_below` does: 0 for one based on the
+    default branch, or on a branch no open pull request of this
+    repository has as its head. The walk is bounded by the number of
+    open pull requests, so a cycle of bases can't loop."""
+    by_head = {}
+    for head in heads:
+        if len(head) > 7 and head[2] == REPO_SLUG and head[6] \
+                and head[6] != MAIN:
+            by_head.setdefault(head[6], head)
+    depths = {}
+    for head in heads:
+        seen, base = {head[0]}, head[7] if len(head) > 7 else ""
+        while base in by_head and by_head[base][0] not in seen \
+                and len(seen) <= len(heads):
+            seen.add(by_head[base][0])
+            base = by_head[base][7]
+        depths[head[0]] = len(seen) - 1
+    return depths
 
 
 def changed_paths(pr, token, run=sh):
@@ -2928,10 +2977,15 @@ def finish_early_outside(todo, state_dir, token, run=sh, out=print,
                 when or now_utc(), out)
 
 
-def note_heads(state, heads, when, state_dir, out=print, post=None):
+def note_heads(state, heads, when, state_dir, out=print, post=None,
+               depths=None):
     """Queue each open, non-draft head not yet checked, refuse a foreign
     one (posting why, once, with post), and forget a waiting head that
     is no longer any pull request's.
+
+    With checks.lower_layers_first, each waiting head of a pull request
+    in `depths` (layer_depths, of every open pull request) carries its
+    depth as `depth`, recomputed every tick (designs/0068).
 
     A new head that replaces a head of the same pull request still
     waiting here keeps that head's place (its `since`): the pull
@@ -2979,6 +3033,10 @@ def note_heads(state, heads, when, state_dir, out=print, post=None):
             state["waiting"][sha]["approved"] = True
         else:
             state["waiting"][sha].pop("approved", None)
+        if LOWER_LAYERS_FIRST and (depths or {}).get(pr):
+            state["waiting"][sha]["depth"] = depths[pr]
+        else:
+            state["waiting"][sha].pop("depth", None)
     replaced = {}
     for sha in list(state["waiting"]):
         entry = state["waiting"][sha]
@@ -3631,6 +3689,17 @@ def own_overdue(entry, when):
     return wait is not None and wait >= MAX_WAIT
 
 
+def depth(entry):
+    """designs/0068: a waiting head's depth, the number of open pull
+    requests beneath it in its stack, with checks.lower_layers_first;
+    0 without it, or when none is recorded."""
+    if not LOWER_LAYERS_FIRST:
+        return 0
+    got = entry.get("depth", 0)
+    return got if isinstance(got, int) and not isinstance(got, bool) \
+        and got > 0 else 0
+
+
 def order(waiting, sha):
     """A head's place in the queue: one that failed to prepare goes
     behind every one that has not, then an urgent one (`labels.urgent`)
@@ -3647,7 +3716,8 @@ def lane_head(state, cheap, busy=(), when=None):
     live = [s for s in live_heads(state, busy, when) if s in cheap]
     if not live:
         return None
-    sha = min(live, key=lambda s: order(waiting, s))
+    sha = min(live, key=lambda s: (waiting[s].get("errors", 0),
+                                   depth(waiting[s]), order(waiting, s)))
     return sha, waiting[sha]["pr"]
 
 
@@ -3692,7 +3762,14 @@ def next_head(state, busy=(), first_pr=None, when=None, cheap=(),
 
     A head in `slotted`, a resolution holding one of the Merger's resolve
     slots (designs/0053), goes with the approved heads, approved or not:
-    the slot is there to check it."""
+    the slot is there to check it.
+
+    With checks.lower_layers_first (designs/0068), a head with fewer
+    open pull requests beneath it in its stack (`depth`) goes first:
+    among approved heads after the Merger's own and its predictions,
+    before the held ones; among overdue ones before anything else; and
+    among the rest after `first_authors`, the Merger's own and
+    checks.order "merge"'s terms. Urgent heads keep their order."""
     waiting = state["waiting"]
 
     def merge_first(s):
@@ -3741,6 +3818,7 @@ def next_head(state, busy=(), first_pr=None, when=None, cheap=(),
             late = own_overdue(waiting[s], when)
             return (waiting[s]["pr"] != first_pr,
                     waiting[s]["pr"] not in queued,
+                    depth(waiting[s]),
                     waiting[s]["pr"] in blocked,
                     not late,
                     (-own_wait(waiting[s], when).total_seconds(), s)
@@ -3754,15 +3832,16 @@ def next_head(state, busy=(), first_pr=None, when=None, cheap=(),
     # a deep queue every head falls due and the cap would keep it last.
     late = [s for s in heads if overdue(waiting[s], when)]
     if late and not mine:
-        sha = min(late, key=lambda s: (merge_first(s), waiting[s]["since"],
-                                       s))
+        sha = min(late, key=lambda s: (depth(waiting[s]), merge_first(s),
+                                       waiting[s]["since"], s))
         return sha, waiting[sha]["pr"]
     # checks.first_authors go even before the Merger's pull request,
     # unless they failed to prepare.
     top = [s for s in heads
            if first(waiting[s]) and not waiting[s].get("errors")]
     sha = min(top or mine or heads, key=lambda s: (
-        () if top or mine else merge_first(s), order(waiting, s)))
+        () if top or mine else merge_first(s),
+        waiting[s].get("errors", 0), depth(waiting[s]), order(waiting, s)))
     return sha, waiting[sha]["pr"]
 
 
@@ -6619,6 +6698,9 @@ def tick(state_dir, token, run=sh, spawn=spawn_worker, out=print, when=None,
         return 2
     # labels.merger_next: read before the scope drops any (designs/0043).
     labelled_first = merger_labelled(heads)
+    # designs/0068: every open pull request counts as a layer beneath,
+    # in scope or not, so the depths are read before the scope too.
+    depths = layer_depths(heads) if LOWER_LAYERS_FIRST else None
     # An instance runs only the pull requests its block names; to the
     # rest of the tick, the others aren't open (designs/0034).
     outside = []
@@ -6713,7 +6795,7 @@ def tick(state_dir, token, run=sh, spawn=spawn_worker, out=print, when=None,
         # One left out after it was queued here has a pending status
         # that would otherwise never end.
         unrun = [(pr, sha) for pr, sha in dropped if sha in state["waiting"]]
-        note_heads(state, heads, when, state_dir, out, post)
+        note_heads(state, heads, when, state_dir, out, post, depths)
         restarted = take_restarts(state, boot, when, state_dir, out)
         carried = carry is not None and carry_main(
             state, head_of_main[0], carry[0], carry[1], when, state_dir,
