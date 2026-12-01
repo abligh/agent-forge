@@ -341,6 +341,102 @@ class Worker(StateCase):
         self.assertNotIn("tier=", self.logged())
 
 
+class StopOnRed(StateCase):
+    """checks.quick.stop_on_red (designs/0069): a quick run stops at its
+    first red step; a full run and the default branch's keep every
+    step."""
+
+    logged, quick, steps_run = Worker.logged, Worker.quick, Worker.steps_run
+    queue, post, ahead = Worker.queue, Worker.post, Worker.ahead
+
+    def setUp(self):
+        super().setUp()
+        quick_on(self, stop_on_red=True)
+        self.posts = []
+
+    def red(self, step="vet"):
+        """`prepare`'s git faked, every tree TREE_1, and `step` red."""
+        return FakeRun((lambda a: a[-1].endswith("^{tree}"),
+                        done([], 0, TREE_1 + "\n")),
+                       (lambda a: "FETCH_HEAD" in a,
+                        done([], 0, SHA_A + "\n")),
+                       (lambda a: a[0] == "make" and a[-1] == step,
+                        done([], 1, "", "it broke\n")))
+
+    def test_the_switch_is_read(self):
+        self.assertTrue(pc.QUICK_STOP_ON_RED)
+        quick_on(self)
+        self.assertFalse(pc.QUICK_STOP_ON_RED)
+        # Without checks.quick there is no quick run to stop.
+        pc.configure(config.Project(example(), None))
+        self.assertFalse(pc.QUICK_STOP_ON_RED)
+
+    def test_the_steps_after_a_red_one_do_not_run(self):
+        self.queue()
+        run = self.red()
+        self.assertEqual(self.quick(run), 1)
+        self.assertEqual(self.steps_run(run), ["fmt-check", "vet"])
+        record = self.state()["results"][SHA_A]
+        self.assertEqual((record["ok"], record["failed"], record["not_run"]),
+                         (False, ["vet"], ["doc-check"]))
+        self.assertIn("STOPPED-ON-RED #7 aaaaaaaaaa: vet red; not run: "
+                      "doc-check", self.logged())
+        self.assertEqual(self.posts[-1], (SHA_A, "failure", QUICK_CONTEXT))
+
+    def test_a_red_last_step_has_nothing_left_to_stop(self):
+        self.queue()
+        run = self.red("doc-check")
+        self.assertEqual(self.quick(run), 1)
+        self.assertEqual(self.steps_run(run),
+                         ["fmt-check", "vet", "doc-check"])
+        self.assertNotIn("not_run", self.state()["results"][SHA_A])
+        self.assertNotIn("STOPPED-ON-RED", self.logged())
+
+    def test_a_green_quick_run_runs_every_step(self):
+        self.queue()
+        run = self.red("nothing")
+        self.assertEqual(self.quick(run), 0)
+        self.assertEqual(self.steps_run(run),
+                         ["fmt-check", "vet", "doc-check"])
+
+    def test_a_full_run_keeps_every_step(self):
+        # merge.test_ahead.stop_on_red is a prediction's own switch.
+        run = self.red()
+        self.assertEqual(self.ahead(run), 1)
+        self.assertEqual(self.steps_run(run), ["vet", "test", "doc-check"])
+        self.assertNotIn("not_run", self.state()["results"][SHA_P])
+
+    def test_without_the_switch_every_step_runs(self):
+        quick_on(self)
+        self.queue()
+        run = self.red()
+        self.assertEqual(self.quick(run), 1)
+        self.assertEqual(self.steps_run(run),
+                         ["fmt-check", "vet", "doc-check"])
+        self.assertNotIn("STOPPED-ON-RED", self.logged())
+
+    def test_which_runs_stop(self):
+        self.assertEqual([pc.stops_on_red(ahead, main, quick)
+                          for ahead, main, quick in (
+                              (False, False, True), (False, False, False),
+                              (False, True, True), (True, False, False))],
+                         [True, False, False, pc.STOP_ON_RED])
+
+
+class RedComment(unittest.TestCase):
+    """The red comment names the steps a stopped run didn't run."""
+
+    def test_the_steps_not_run_are_named(self):
+        text = pc.red_comment_text(SHA_A, [("vet", "it broke\n")],
+                                   ["test", "doc-check"])
+        self.assertIn("\n\nNot run, since `vet` was red: `test`, "
+                      "`doc-check`.\n", text)
+
+    def test_a_run_that_ran_everything_says_nothing_more(self):
+        self.assertNotIn("Not run", pc.red_comment_text(
+            SHA_A, [("vet", "it broke\n")]))
+
+
 class Tick(StateCase):
     """The quick slots take pull requests' heads; a full slot takes one
     only when no full run wants it."""

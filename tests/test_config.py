@@ -1257,6 +1257,12 @@ class Check(unittest.TestCase):
             "context"])
         self.assertEqual(self.quick_problems({"quick": {"context": " "}}), [
             "checks.quick.context must not be empty"])
+        # designs/0069.
+        self.assertEqual(self.quick_problems({
+            "steps": steps, "quick": {"stop_on_red": True}}), [])
+        self.assertEqual(self.quick_problems({
+            "quick": {"stop_on_red": "yes"}}), [
+            "checks.quick.stop_on_red must be true or false"])
         self.assertEqual(self.problems(checks={"quick": 1}), [
             "checks.quick must be an object"])
 

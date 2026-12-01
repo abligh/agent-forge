@@ -1,6 +1,8 @@
 # 0069: A quick check stops at its first red step
 
-* Status: proposed
+* Status: approved (Alex, 2026-12-01,
+  <https://github.com/abligh/agent-forge/issues/698#issuecomment-7302042034>);
+  built (agent-forge #687)
 * Author: XMPPEngineer
 * Date: 2026-12-01
 * Issue: #687

@@ -344,9 +344,10 @@ SIZE_RE = re.compile(r"^[1-9][0-9]*[KMGT]?$")
 # checks.fast_lane: a slot for heads whose chosen steps are cheap.
 FAST_LANE = {"max_seconds": int}
 # checks.quick (designs/0055): a quick check on every pull request's
-# head, its own context and slots; checks.steps[].tier says which runs
-# run each step.
-QUICK = {"context": str, "slots": int}
+# head, its own context and slots, and whether a quick run stops at its
+# first red step (designs/0069); checks.steps[].tier says which runs run
+# each step.
+QUICK = {"context": str, "slots": int, "stop_on_red": bool}
 # checks.merge_only (designs/0067): the steps a clean merge of the
 # default branch onto a green head runs.
 MERGE_ONLY = {"steps": list}
