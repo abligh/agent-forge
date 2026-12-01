@@ -1344,6 +1344,9 @@ FAST_LANE_S = None
 QUICK_CONTEXT = None
 DEFAULT_QUICK_SLOTS = 1
 QUICK_SLOTS = 0
+# checks.quick.stop_on_red (designs/0069): a quick run stops at its
+# first red step, as a prediction's does with merge.test_ahead's.
+QUICK_STOP_ON_RED = False
 # A quick slot's number: QUICK_SLOT + 1 for the first, and so on.
 QUICK_SLOT = 1000
 # Each step's checks.steps[].tier, "head", "train" or "both": a quick run
@@ -1548,6 +1551,7 @@ def configure(project, instance=None):
     global ARMED_LABEL, REVIEWED_HEADS, EARLY_LABEL
     global SCOPED, SCOPED_S, TIER, TOPS_BRANCH
     global QUICK_CONTEXT, QUICK_SLOTS, TIERS, ALL_STEPS, MERGE_ONLY
+    global QUICK_STOP_ON_RED
     global HELPERS, TOOLCHAIN, HOME_HOST, HELPER, POSTER_LOGIN
     INSTANCE = instance
     HELPER = None
@@ -1582,6 +1586,8 @@ def configure(project, instance=None):
         if isinstance(quick, dict) else None
     QUICK_SLOTS = quick.get("slots", DEFAULT_QUICK_SLOTS) \
         if QUICK_CONTEXT is not None else 0
+    QUICK_STOP_ON_RED = QUICK_CONTEXT is not None \
+        and quick.get("stop_on_red") is True
     TIERS = {s["name"]: s.get("tier", "both")
              for s in checks.get("steps", [])} \
         if QUICK_CONTEXT is not None else {}
@@ -5379,13 +5385,18 @@ def fence(text):
     return "`" * max([3] + [n + 1 for n in runs])
 
 
-def red_comment_text(sha, failed):
+def red_comment_text(sha, failed, not_run=()):
     """The comment a red pull request head gets (checks.red_comment):
     which steps failed, and the end of each one's output, colour codes
-    removed and cut to RED_COMMENT_CHARS."""
+    removed and cut to RED_COMMENT_CHARS. A run stopped at its first red
+    step (designs/0069) also names the steps it didn't run."""
     lines = [NOT_A_REVIEW + "%s is red at %s%s: %s." % (
         STATUS_CONTEXT, sha[:10], on_host(),
         ", ".join(n for n, _ in failed) or "a step failed")]
+    if not_run:
+        lines += ["", "Not run, since %s was red: %s." % (
+            ", ".join("`%s`" % n for n, _ in failed) or "a step",
+            ", ".join("`%s`" % n for n in not_run))]
     for name, text in failed:
         text = ANSI_RE.sub("", text).rstrip()
         if len(text) > RED_COMMENT_CHARS:
@@ -5397,14 +5408,14 @@ def red_comment_text(sha, failed):
     return "\n".join(lines)
 
 
-def report_pr(state_dir, pr, sha, failed, write, out=print):
+def report_pr(state_dir, pr, sha, failed, write, out=print, not_run=()):
     """checks.red_comment: comment once on pull request pr that its
     head sha is red, quoting each failed step's tail. A write GitHub
     refuses is logged REPORT-FAILED, not retried."""
     when = now_utc()
     got, body = write("POST", "/repos/%s/issues/%d/comments"
                       % (REPO_SLUG, pr), {"body": red_comment_text(
-                          sha, failed)})
+                          sha, failed, not_run)})
     if got != 201:
         log(state_dir, "REPORT-FAILED #%d %s: commenting: HTTP %s %s"
             % (pr, sha[:10], got, (body or {}).get("message", "")),
@@ -7955,6 +7966,18 @@ def read_env_file(path, uid=None):
     return values, None, False
 
 
+def stops_on_red(ahead, main, quick):
+    """Whether a run stops at its first red step: a prediction's with
+    merge.test_ahead.stop_on_red (agent-forge #506), a quick run's with
+    checks.quick.stop_on_red (designs/0069). The default branch's runs
+    keep every step, since later heads reuse their results."""
+    if main:
+        return False
+    if ahead:
+        return STOP_ON_RED
+    return QUICK_STOP_ON_RED and quick
+
+
 def check(wt, env, run=sh, steps=None, prefix=(), wrap=None, kept=None,
           cpu=children_cpu, logs=None, stream=None, share=None,
           caches=None, side_by_side=None, front=None, deadline=None,
@@ -7991,7 +8014,7 @@ def check(wt, env, run=sh, steps=None, prefix=(), wrap=None, kept=None,
     `out` and the step runs without it. No value is ever written out.
     With `quota` (checks.cpu_quota, slot_quota), it is given the slot's
     CPUs (quota_cpus) as each step starts. With `stop_on_red`
-    (merge.test_ahead.stop_on_red, agent-forge #506), the first red step
+    (stops_on_red), the first red step
     ends the run: the steps still running are stopped and none starts
     after it, and only the steps that finished have results. Returns
     (ok, results), the results in the steps' order."""
@@ -10224,7 +10247,7 @@ def run_worker(repo, state_dir, sha, pr, run=sh, out=print, clock=now_utc,
                        or main else lambda: front(clock()),
                        main_weight=MAIN_CPU_WEIGHT if main
                        and slot != LANE else None,
-                       stop_on_red=STOP_ON_RED and ahead and not main)
+                       stop_on_red=stops_on_red(ahead, main, quick))
             ok, results = check(wt, env, run, steps=steps, **how)
             if scoped_steps and ok:
                 ok, more = check(wt, env, run, steps=scoped_steps,
@@ -10347,8 +10370,8 @@ def run_worker(repo, state_dir, sha, pr, run=sh, out=print, clock=now_utc,
             not_run = [s[0] for s in applicable(wt, planned)
                        if s[0] not in ran]
             if not_run:
-                log(state_dir, "STOPPED-ON-RED AHEAD %s %s: %s red; not run: "
-                    "%s" % (name, sha[:10],
+                log(state_dir, "STOPPED-ON-RED%s %s %s: %s red; not run: "
+                    "%s" % (" AHEAD" if ahead else "", name, sha[:10],
                             ", ".join(r["name"] for r in results
                                       if r["rc"] != 0),
                             ", ".join(not_run)), now_utc(), out)
@@ -10551,7 +10574,8 @@ def run_worker(repo, state_dir, sha, pr, run=sh, out=print, clock=now_utc,
                 finished, out)
             if report is not None and not ok and not ahead:
                 report(sha, ok, [(r["name"], r.get("tail", ""))
-                                 for r in results if r["rc"] != 0], None)
+                                 for r in results if r["rc"] != 0], None,
+                       not_run)
             if flake is not None and retried and retried["ok"] \
                     and first_red:
                 flake(sha, pr, first_red)
@@ -10784,13 +10808,13 @@ def main(argv=None, run=sh, spawn=spawn_worker, out=print, environ=None):
         if args.main and args.post and MAIN_RED_ISSUE is not None \
                 and not args.warm:
             write = make_writer(project, out)
-            report = lambda sha, ok, failed, same: report_main(
+            report = lambda sha, ok, failed, same, not_run=(): report_main(
                 state_dir, repo, sha, ok, failed, same, write, out, run)
         elif RED_COMMENT and args.post and not args.main \
                 and not args.ahead and args.pr:
             write = make_writer(project, out)
-            report = lambda sha, ok, failed, same: report_pr(
-                state_dir, args.pr, sha, failed, write, out)
+            report = lambda sha, ok, failed, same, not_run=(): report_pr(
+                state_dir, args.pr, sha, failed, write, out, not_run)
         flake = None
         if FLAKE_ISSUE is not None and RETRY_RED and args.post \
                 and args.ahead and not args.warm:

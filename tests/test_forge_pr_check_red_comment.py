@@ -80,6 +80,14 @@ class ReportPr(StateCase):
         self.assertIn("boom", body["body"])
         self.assertIn("COMMENTED #7: red at %s" % SHA_A[:10], self.lines[-1])
 
+    def test_a_stopped_run_names_what_it_did_not_run(self):
+        # designs/0069.
+        write = Writer()
+        pc.report_pr(self.state_dir, 7, SHA_A, [("vet", "boom")], write,
+                     self.lines.append, ["test"])
+        (_, _, body), = write.writes
+        self.assertIn("Not run, since `vet` was red: `test`.", body["body"])
+
     def test_a_refused_comment_is_logged(self):
         pc.report_pr(self.state_dir, 7, SHA_A, [("vet", "boom")],
                      Writer(403), self.lines.append)
@@ -98,8 +106,8 @@ class ReportPr(StateCase):
         return said
 
     def test_the_worker_reports_a_red_head_with_its_failed_tails(self):
-        (sha, ok, failed, same), = self.told(("vet",))
-        self.assertEqual((sha, ok, same), (SHA_A, False, None))
+        (sha, ok, failed, same, not_run), = self.told(("vet",))
+        self.assertEqual((sha, ok, same, not_run), (SHA_A, False, None, []))
         self.assertEqual([n for n, _ in failed], ["vet"])
         self.assertIn("it broke", failed[0][1])
 
