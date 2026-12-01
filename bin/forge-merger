@@ -744,8 +744,10 @@ red top, and a train GitHub refused this tick are updated as before.
 With `tell_boarded` (agent-forge #286), each pull request that boards a
 live train is told once, in a `Not-a-review` comment, not to push to it
 unless it is handed back (`TOLD-BOARDED #<pr> <sha>`, the record's
-`told_boarded`); the Merger's own updates don't repeat it, and one that
-leaves the trains is told again when it reboards.
+`told_boarded`); the Merger's own updates don't repeat it. One that
+leaves the trains still open, by any road, is told once that the note
+no longer stands (`TOLD-RELEASED #<pr> <sha>`, agent-forge #700), and
+is told again when it reboards.
 
 **With `merge.test_ahead.bypass_search`, one train runs past a red
 train's search** (designs/0060; default off; with `trains: "live"`,
@@ -1253,6 +1255,12 @@ TOLD_BOARDED_NOTE = ("Not-a-review\n\nIn the Merger's train at %s: please "
                      "again for every pull request after it. If it needs "
                      "a fix, open a new pull request stacked on this "
                      "branch; don't push here.\n\n%s")
+# agent-forge #700: one told that leaves the trains unmerged, by any
+# road (TRAIN-LEFT, a hand-back, a hold), is told once that the note no
+# longer stands, so its author doesn't keep off a branch nothing rides.
+TOLD_RELEASED_NOTE = ("Not-a-review\n\nNo longer in the Merger's trains: "
+                      "the note not to push to this branch no longer "
+                      "stands, and you may push to it again.\n\n%s")
 # merge.test_ahead.unstable_after_recuts and batches_when_unstable
 # (designs/0044, rule 5): when more than UNSTABLE_AFTER ticks in the
 # last UNSTABLE_WINDOW re-cut a batch whose top's run had started, only
@@ -10145,8 +10153,10 @@ def tell_boarded(github, state_dir, entries, heads, live):
     result}] for each pull request in `entries` (this tick's live
     trains) not yet told since it boarded; when `live`,
     TOLD_BOARDED_NOTE is posted on it and TOLD_BOARDED_FILE records it.
-    A pull request no longer in the trains is forgotten, so it is told
-    again if it reboards. `heads` are the open pull requests' heads by
+    A pull request no longer in the trains is told once, while it is
+    still open, that the note no longer stands (TOLD_RELEASED_NOTE,
+    agent-forge #700; an item with "released"), and forgotten, so it is
+    told again if it reboards. `heads` are the open pull requests' heads by
     number."""
     path = os.path.join(state_dir, TOLD_BOARDED_FILE)
     told_before = load_json(path, {})
@@ -10157,6 +10167,20 @@ def tell_boarded(github, state_dir, entries, heads, live):
     kept = {key: head for key, head in told_before.items()
             if int(key) in riding}
     told = []
+    # agent-forge #700: told before, and now open but riding nothing.
+    for key in sorted(told_before, key=int):
+        number = int(key)
+        if number in riding or number not in heads:
+            continue
+        item = {"pr": number, "head": heads[number][:10], "released": True}
+        if live:
+            ok, why = github.write(
+                "POST", "repos/%s/issues/%d/comments" % (REPO_SLUG, number),
+                body=TOLD_RELEASED_NOTE % SIGNATURE)
+            item["result"] = "done" if ok else "refused: " + why
+            if not ok:
+                kept[key] = told_before[key]
+        told.append(item)
     for number in riding:
         if str(number) in kept or number not in heads:
             continue
@@ -12233,6 +12257,18 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
                 if TRAIN_GATED else None)
             files, note = {}, {}
             red_top = False
+            if TELL_BOARDED and TRAINS == "live" and not searching \
+                    and not boarding:
+                # agent-forge #700: the trains emptied; release the told.
+                for item in tell_boarded(
+                        github, state_dir, [],
+                        {pr["number"]: pr["headRefOid"] for pr in prs},
+                        live):
+                    record.setdefault("told_boarded", []).append(item)
+                    out("TOLD-RELEASED #%d %s%s" % (
+                        item["pr"], item["head"],
+                        "" if item.get("result", "done") == "done"
+                        else ": " + item["result"]))
             if TRAINS == "live" and not searching and boarding:
                 # designs/0047: trains, cut once and kept.
                 entries, sizes, events = cut(trains_before(last))
@@ -12244,8 +12280,9 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
                     if told:
                         record["told_boarded"] = told
                     for item in told:
-                        out("TOLD-BOARDED #%d %s%s" % (
-                            item["pr"], item["head"],
+                        out("%s #%d %s%s" % (
+                            "TOLD-RELEASED" if item.get("released")
+                            else "TOLD-BOARDED", item["pr"], item["head"],
                             "" if item.get("result", "done") == "done"
                             else ": " + item["result"]))
                 if live and (RESOLVE or UNION):
