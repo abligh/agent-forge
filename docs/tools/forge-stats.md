@@ -79,7 +79,15 @@ lane's slot is not counted) and whether there is a `nightly` section
 * the wait for a slot, the run time, and a pull-request head's wait
   and run together;
 * the slots busy: the run time of runs that finished in the window,
-  over `checks.slots` times the window. Near 100% means heads queue;
+  over `checks.slots` times the window. Near 100% means heads queue.
+  With `checks.helpers` (designs/0066), each helper's runs count, from
+  the `VERDICT` lines ending ` host=<helper>` that the home host writes
+  when it takes a helper's record, and so do its slots (its block's
+  `slots`, else `checks.slots`), in the quick tier when there is one;
+  each host's runs, reds, slot time, busy share over its own slots and
+  waits are shown apart too (`hosts`, the home host as `here`), and
+  the CPU time of the helpers' runs apart (`cpu_all`'s `helpers`)
+  (agent-forge #703);
 * the default branch's CPU seconds per run, and per step, from the
   check's `state.json` (`main_cpu`);
 * the scoped steps' time, when some ran (`scoped_seconds`);

@@ -99,11 +99,57 @@ class MergeHelpers(StateCase):
         self.assertNotIn(SHA_A, state["waiting"])
         self.assertEqual(state["helper_refs"]["build-2"]["commit"], "r" * 40)
         self.assertIn("RECORD #7 aaaaaaaaaa from build-2: green",
-                      self.lines[-1])
+                      self.lines[-2])
+        self.assertEqual(state["results"][SHA_A]["helper"], "build-2")
         # An unmoved ref isn't read again.
         self.merge(refs)
         self.assertEqual(refs.reads[-1], ("build-2", "records.json",
                                           "r" * 40))
+
+    def test_a_taken_record_writes_a_verdict_line_with_its_host(self):
+        # agent-forge #703: as the helper's own run would have, with
+        # waited from when the head began to wait here.
+        queued = T0 - datetime.timedelta(minutes=10)
+        self.write_state({"waiting": {SHA_A: {
+            "pr": 7, "since": pc.iso(queued), "queued": pc.iso(queued)}}})
+        refs = FakeRefs({SHA_A: record(
+            ok=False, started=pc.iso(T0 - datetime.timedelta(minutes=4)),
+            seconds=200, tier="quick")}, statuses={SHA_A: [
+                final("failure")]})
+        self.merge(refs)
+        self.assertEqual(self.lines[-1], "%s VERDICT #7 aaaaaaaaaa: "
+                         "red(test) waited=360s ran=200s host=build-2"
+                         % pc.iso(T0))
+        with open(os.path.join(self.state_dir, "verdicts.log")) as handle:
+            self.assertIn(self.lines[-1] + "\n", handle.read())
+
+    def test_a_helpers_verdict_line_carries_its_tier(self):
+        old = pc.QUICK_CONTEXT
+        pc.QUICK_CONTEXT = "vm/quick"
+        try:
+            line = pc.helper_verdict(SHA_A, record(
+                started=pc.iso(T0), seen=pc.iso(
+                    T0 - datetime.timedelta(seconds=30)),
+                seconds=90, tier="quick", helper="build-2"), None)
+        finally:
+            pc.QUICK_CONTEXT = old
+        # No queued time here: waited counts from when it was seen.
+        self.assertEqual(line, "VERDICT #7 aaaaaaaaaa: green waited=30s "
+                         "ran=90s tier=quick host=build-2")
+
+    def test_a_helpers_conflict_is_written_as_one(self):
+        line = pc.helper_verdict(SHA_A, record(
+            ok=False, failed=["merge"], base="f" * 40,
+            conflicts=["src/a.rs"], seconds=0, helper="build-2"), None)
+        self.assertEqual(line, "VERDICT #7 aaaaaaaaaa: red(merge) "
+                         "conflicts with %s at ffffffffff: src/a.rs "
+                         "host=build-2" % pc.MAIN)
+
+    def test_a_record_without_times_still_gets_a_line(self):
+        line = pc.helper_verdict(SHA_A, {"pr": 7, "ok": True,
+                                         "helper": "build-2"}, None)
+        self.assertEqual(line, "VERDICT #7 aaaaaaaaaa: green waited=0s "
+                         "ran=0s host=build-2")
 
     def test_a_record_whose_status_disagrees_is_refused(self):
         refs = FakeRefs({SHA_A: record()}, statuses={SHA_A: [
@@ -237,6 +283,31 @@ class Merger(unittest.TestCase):
         self.assertEqual(text.splitlines()[0], "line 10")
         self.assertEqual(m.step_log_tail({"dir": self._tmp.name}, result,
                                          "vet"), "")
+
+
+class Stamped(unittest.TestCase):
+    """agent-forge #703: the cron log's STARTED, RUNNING and PLACED lines
+    carry the time they were written."""
+
+    def test_those_lines_get_a_time_and_others_dont(self):
+        lines = []
+        write = pc.stamped(lines.append, lambda: T0)
+        for line in ("STARTED #7 aaaaaaaaaa; 0 waiting",
+                     "STARTED-QUICK #8 bbbbbbbbbb; 0 waiting",
+                     "RUNNING #7 aaaaaaaaaa since x",
+                     "PLACED #7 aaaaaaaaaa in slot 2",
+                     "%s VERDICT #7 aaaaaaaaaa: green" % pc.iso(T0),
+                     "RESTARTED #7", "NO-PULLS: x"):
+            write(line)
+        stamp = pc.iso(T0) + " "
+        self.assertEqual(lines[:4], [
+            stamp + "STARTED #7 aaaaaaaaaa; 0 waiting",
+            stamp + "STARTED-QUICK #8 bbbbbbbbbb; 0 waiting",
+            stamp + "RUNNING #7 aaaaaaaaaa since x",
+            stamp + "PLACED #7 aaaaaaaaaa in slot 2"])
+        self.assertEqual(lines[4:], [
+            "%s VERDICT #7 aaaaaaaaaa: green" % pc.iso(T0), "RESTARTED #7",
+            "NO-PULLS: x"])
 
 
 if __name__ == "__main__":
