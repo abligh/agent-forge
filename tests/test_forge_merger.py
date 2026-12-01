@@ -12588,6 +12588,42 @@ class ToldBoarded(unittest.TestCase):
         self.github.refuse = None
         self.assertEqual(self.tell([5], {5: "a" * 40})[0]["result"], "done")
 
+    def test_one_that_leaves_open_is_released_once(self):
+        # agent-forge #700: #6 leaves the trains still open.
+        self.tell([5, 6], {5: "a" * 40, 6: "b" * 40})
+        told = self.tell([5], {5: "a" * 40, 6: "b" * 40})
+        self.assertEqual([(t["pr"], t.get("released")) for t in told],
+                         [(6, True)])
+        method, path, fields = self.github.writes[-1]
+        self.assertEqual(path, "repos/%s/issues/6/comments" % m.REPO_SLUG)
+        self.assertTrue(fields["body"].startswith("Not-a-review\n"))
+        self.assertIn("may push to it again", fields["body"])
+        self.assertEqual(self.tell([5], {5: "a" * 40, 6: "b" * 40}), [])
+        self.assertEqual(len(self.github.writes), 3)
+        # Reboarding tells it afresh.
+        self.assertEqual([t["pr"] for t in self.tell(
+            [5, 6], {5: "a" * 40, 6: "b" * 40})], [6])
+
+    def test_one_merged_or_closed_is_not_released(self):
+        self.tell([5, 6], {5: "a" * 40, 6: "b" * 40})
+        self.assertEqual(self.tell([5], {5: "a" * 40}), [])
+        self.assertEqual(len(self.github.writes), 2)
+
+    def test_emptied_trains_release_everyone(self):
+        self.tell([5, 6], {5: "a" * 40, 6: "b" * 40})
+        told = self.tell([], {5: "a" * 40, 6: "b" * 40})
+        self.assertEqual([t["pr"] for t in told], [5, 6])
+
+    def test_a_refused_release_is_tried_again(self):
+        self.tell([5, 6], {5: "a" * 40, 6: "b" * 40})
+        self.github.refuse = "403"
+        told = self.tell([5], {5: "a" * 40, 6: "b" * 40})
+        self.assertEqual(told[0]["result"], "refused: 403")
+        self.github.refuse = None
+        told = self.tell([5], {5: "a" * 40, 6: "b" * 40})
+        self.assertEqual([(t["pr"], t["result"]) for t in told],
+                         [(6, "done")])
+
     def test_a_layer_and_its_base_in_one_train_are_each_told_once(self):
         told = self.tell([5, 5, 9], {5: "a" * 40, 9: "e" * 40})
         self.assertEqual([t["pr"] for t in told], [5, 9])
