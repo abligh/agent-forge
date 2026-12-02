@@ -46,14 +46,21 @@ def blockers(text):
 
 def parse_time(value):
     """A `Defer-until:` value as an aware datetime, or None if it is not
-    one of DEFER_FORMATS. A value without a zone is UTC."""
-    for fmt in DEFER_FORMATS:
-        try:
-            when = datetime.datetime.strptime(value.replace("Z", "+0000"), fmt)
-        except ValueError:
-            continue
-        return when if when.tzinfo else when.replace(
-            tzinfo=datetime.timezone.utc)
+    one of DEFER_FORMATS. A value without a zone is UTC. Words after the
+    time are a note and are ignored ("2026-12-03T12:00Z (waits for #635)"):
+    the whole value is tried first, then its first word, so a line read
+    one way here and another by a project's own tools never differs on
+    whether it holds (the Router nagged under such a line, 12-02)."""
+    words = value.split()
+    for candidate in [value] + words[:1]:
+        for fmt in DEFER_FORMATS:
+            try:
+                when = datetime.datetime.strptime(
+                    candidate.replace("Z", "+0000"), fmt)
+            except ValueError:
+                continue
+            return when if when.tzinfo else when.replace(
+                tzinfo=datetime.timezone.utc)
     return None
 
 

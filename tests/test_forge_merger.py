@@ -399,6 +399,9 @@ class Deferral(unittest.TestCase):
         self.assertEqual(m.parse_defer("2026-10-08T06:00+01:00"),
                          m.parse_defer("2026-10-08T05:00:00Z"))
         self.assertIsNone(m.parse_defer("08/10/2026"))
+        self.assertEqual(m.parse_defer("2026-10-08T05:00Z (a note)"),
+                         m.parse_defer("2026-10-08T05:00:00Z"))
+        self.assertIsNone(m.parse_defer("soon, 2026-10-08"))
 
     def test_none_at_all(self):
         self.assertIsNone(self.deferred())
