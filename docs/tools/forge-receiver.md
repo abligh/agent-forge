@@ -94,7 +94,9 @@ read once, at start, and never printed.
 **Checking a delivery.** It faces the internet, so nothing is parsed
 before the signature. In order:
 
-1. A `POST` to `path`, or `404` / `405`.
+1. A `POST` to `path`, or `404` / `405`. The one exception is a `GET`
+   on `path` + `/health`, for a proxy's health check: it answers `200`
+   with `forge-receiver <project>` and no newline, and logs nothing.
 2. A `Content-Length` of at most `max_body` (default 1 MiB), at most
    eight ASCII digits, or `411` / `413`, before the body is read.
 3. `X-Hub-Signature-256`, an HMAC-SHA256 of the body under the secret,
