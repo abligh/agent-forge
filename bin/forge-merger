@@ -1192,7 +1192,8 @@ STALL_ALERT_NAME = "stall-alert.json"
 # `merge.test_ahead`: whether the next pull requests' commits are
 # predicted for the build check to test ahead, and how many behind the
 # one acted on. The predictions are local commits under AHEAD_REF<k>,
-# with a fixed identity and date so the same inputs give the same SHA.
+# with a fixed identity, dated by their inputs (`ahead_date`), so the
+# same inputs give the same SHA.
 DEFAULT_AHEAD_DEPTH = config.DEFAULT_AHEAD_DEPTH
 TEST_AHEAD = False
 AHEAD_DEPTH = DEFAULT_AHEAD_DEPTH
@@ -6172,13 +6173,33 @@ def tell_undated(state_dir, github, prs, undated, live):
     return told
 
 
-def ahead_env():
-    """The environment for a prediction's commits: AHEAD_IDENTITY and
-    AHEAD_DATE, so that the same inputs give the same commit."""
+def ahead_date(repo, commits, run=sh):
+    """The date for a prediction's commit made from `commits` (only
+    commits its SHA already depends on, such as its parents): the
+    newest of their committer dates, so the same inputs still give
+    the same commit. A train that
+    lands fast-forwards the default branch onto these commits, so a
+    fixed date put hundreds of them on main dated 2000, outside every
+    date range a search asks for. AHEAD_DATE when none can be read."""
+    commits = [c for c in commits if c]
+    if repo and commits:
+        got = run(["git", "-C", repo, "show", "-s", "--format=%ct"]
+                  + commits)
+        stamps = [int(x) for x in (got.stdout or "").split() if x.isdigit()]
+        if got.returncode == 0 and len(stamps) == len(commits):
+            return "@%d +0000" % max(stamps)
+    return AHEAD_DATE
+
+
+def ahead_env(repo=None, commits=(), run=sh):
+    """The environment for a prediction's commits: AHEAD_IDENTITY, and
+    `ahead_date` of `commits`, so that the same inputs give the same
+    commit."""
     name, email = AHEAD_IDENTITY
+    date = ahead_date(repo, commits, run)
     return dict(os.environ, GIT_AUTHOR_NAME=name, GIT_AUTHOR_EMAIL=email,
                 GIT_COMMITTER_NAME=name, GIT_COMMITTER_EMAIL=email,
-                GIT_AUTHOR_DATE=AHEAD_DATE, GIT_COMMITTER_DATE=AHEAD_DATE)
+                GIT_AUTHOR_DATE=date, GIT_COMMITTER_DATE=date)
 
 
 def restacked_tree(repo, base, head, lower, run=sh):
@@ -6201,7 +6222,8 @@ def restacked_tree(repo, base, head, lower, run=sh):
             return None, "git"
         made = run(["git", "-C", repo, "commit-tree", "--no-gpg-sign",
                     merged.stdout.split()[0], "-p", head, "-p", lower, "-m",
-                    "forge-merger: restack ahead"], env=ahead_env())
+                    "forge-merger: restack ahead"],
+                   env=ahead_env(repo, [head, lower], run))
         layer = (made.stdout or "").strip()
         if made.returncode != 0 or len(layer) != 40:
             return None, "git"
@@ -6418,7 +6440,11 @@ def predict_one(repo, parent, pr, restacks=None, run=sh, graph=None):
     tree = restacked or merged.stdout.split()[0]
     made = run(["git", "-C", repo, "commit-tree", "--no-gpg-sign", tree,
                 "-p", parent, "-m", "forge-merger: #%d ahead"
-                % pr["number"]], env=ahead_env())
+                % pr["number"]],
+               # Dated by its parent alone, as its SHA must depend on
+               # the tree and parent only: a member that pushes the
+               # same tree again keeps its prediction and its run.
+               env=ahead_env(repo, [parent], run))
     sha = (made.stdout or "").strip()
     if made.returncode != 0 or len(sha) != 40:
         return None, "git"
@@ -6427,7 +6453,8 @@ def predict_one(repo, parent, pr, restacks=None, run=sh, graph=None):
         made = run(["git", "-C", repo, "commit-tree", "--no-gpg-sign",
                     tree, "-p", graph, "-p", head, "-m",
                     "forge-merger: #%d ahead, with its head"
-                    % pr["number"]], env=ahead_env())
+                    % pr["number"]],
+                   env=ahead_env(repo, [graph, head], run))
         joined = (made.stdout or "").strip()
         if made.returncode != 0 or len(joined) != 40:
             return None, "git"
@@ -7167,11 +7194,11 @@ def top_place(top):
 def top_commit(repo, top, run=sh):
     """The commit published for a train's top: its top's tree on its
     base, with `top_message`, made as a prediction is (AHEAD_IDENTITY,
-    AHEAD_DATE), so the same train gives the same commit tick after
+    `ahead_date`), so the same train gives the same commit tick after
     tick and is pushed once. None when git fails."""
     made = run(["git", "-C", repo, "commit-tree", "--no-gpg-sign",
                 top["tree"], "-p", top["base"], "-m", top_message(top)],
-               env=ahead_env())
+               env=ahead_env(repo, [top["base"]], run))
     sha = (made.stdout or "").strip()
     return sha if made.returncode == 0 and len(sha) == 40 else None
 
