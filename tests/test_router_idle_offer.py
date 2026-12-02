@@ -336,6 +336,17 @@ class Actionable(unittest.TestCase):
             issues=[owned(30, body="Defer-until: 2000-01-01\n")]))[0][0]
             ["number"], 30)
 
+    def test_deferred_with_a_note_after_the_time(self):
+        # 12-02: "Defer-until: 2026-12-03T12:00Z (Monitoring: ...)" was
+        # read as no time at all, and its owner was told nothing blocked
+        # the issue. Words after the time are a note.
+        self.assertEqual(self.offer([
+            owned(30, body="Defer-until: 2099-01-01T12:00Z (waits for #29)\n")
+        ]), [])
+        self.assertEqual(rules.owned_issues("LeadDev", context(
+            issues=[owned(30, body="Defer-until: 2099-01-01T12:00Z (a note)\n")
+                    ]))[2], 1)
+
     def test_not_waiting_on_anything_else(self):
         # A parked item (Status:waiting-backlog) is a wait too: it was
         # offered as idle work.
