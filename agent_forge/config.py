@@ -231,7 +231,7 @@ CHECKS = {"context": str, "poster": str, "steps": list, "caches": dict,
           "gate": bool, "flake_issue": dict, "order": str, "quick": dict,
           "main_paths": bool, "reviewed_heads": (bool, dict),
           "tier": str, "train_wait_minutes": int, "helpers": dict,
-          "merge_only": dict}
+          "merge_only": dict, "write_refused_alert": dict}
 # checks.helpers (designs/0066): helper hosts that run heads from the
 # home host's queue. `hosts` maps a hostname to its own resources.
 HELPERS = {"lease_minutes": int, "renew_minutes": int, "toolchain": list,
@@ -261,6 +261,10 @@ SIDE_BY_SIDE = {"max_steps": int}
 # checks.step_alert (designs/0019): an issue when a step gets slower.
 STEP_ALERT = {"growth": (int, float), "min_seconds": int, "window_days": int,
               "min_runs": int, "labels": list, "owner": str}
+# checks.write_refused_alert (agent-forge #707): whom the build check
+# messages when GitHub goes on refusing its writes.
+WRITE_REFUSED_ALERT = {"tell": list, "after_minutes": int,
+                       "retell_minutes": int}
 # checks.instances (designs/0021): more instances of the check, each on
 # its own host with its own context and steps. A block's keys come from
 # the block alone (OWN), from the block or else `checks` (INHERITED),
@@ -306,7 +310,8 @@ INSTANCE_INHERITED = ("slots", "memory_max", "cpu_weight", "cpu_quota",
                       "red_comment", "max_wait_minutes", "host_fault_text",
                       "cache_fault_text", "cache_fault_crash",
                       "step_alert", "cpu_share",
-                      "side_by_side", "warm", "approved_first", "order")
+                      "side_by_side", "warm", "approved_first", "order",
+                      "write_refused_alert")
 INSTANCE_BLOCK_ONLY = ("depends", "tracer", "depends_minutes", "fast_lane",
                        "reuse", "fresh", "main", "main_red_issue")
 INSTANCE_CHECKS_ONLY = ("first_authors", "merger_first",
@@ -1356,6 +1361,24 @@ def _check_step_alert(alert, data, problems, where):
         problems.append("%s.owner %r is not an agent" % (where, owner))
 
 
+def _check_write_refused_alert(alert, data, problems, where):
+    """checks.write_refused_alert (agent-forge #707): only agents can be
+    told, as with merge.stall_alert, and at least one must be."""
+    if not _fields(where, alert, WRITE_REFUSED_ALERT, problems):
+        return
+    tell = alert.get("tell")
+    if not tell:
+        problems.append("%s.tell must name at least one agent" % where)
+    elif isinstance(tell, list):
+        for name in tell:
+            if not isinstance(name, str) or name not in (
+                    data.get("agents") or {}):
+                problems.append("%s.tell: %r is not an agent" % (where, name))
+    for key in ("after_minutes", "retell_minutes"):
+        if _is(alert.get(key), int) and alert[key] < 1:
+            problems.append("%s.%s must be at least 1" % (where, key))
+
+
 def _check_flake_issue(flake, data, problems, where):
     """checks.flake_issue (agent-forge #287): its labels are label
     names, its owner an agent, and it needs merge.test_ahead.retry_red,
@@ -1478,6 +1501,9 @@ def _check_checks(checks, data, problems, where="checks"):
     if isinstance(checks.get("step_alert"), dict):
         _check_step_alert(checks["step_alert"], data, problems,
                           where + ".step_alert")
+    if isinstance(checks.get("write_refused_alert"), dict):
+        _check_write_refused_alert(checks["write_refused_alert"], data,
+                                   problems, where + ".write_refused_alert")
     if isinstance(checks.get("flake_issue"), dict):
         _check_flake_issue(checks["flake_issue"], data, problems,
                            where + ".flake_issue")
