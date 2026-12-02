@@ -1434,6 +1434,28 @@ STEP_ALERT_DEFAULTS = {"growth": 1.5, "min_seconds": 30, "window_days": 7,
 # slow steps, not a slow host.
 STEP_ALERT_HOST_MIN = 3
 STEP_ALERT_HOST = "*host*"
+# checks.write_refused_alert (agent-forge #707): {"tell", "after", "retell"},
+# whom to message, through the relay, when GitHub has refused the
+# poster's writes for `after` with none taken in between, and how often
+# again while it goes on (timedeltas); None when off.
+WRITE_REFUSED_ALERT = None
+DEFAULT_WRITE_REFUSED_AFTER_MINUTES = 30
+DEFAULT_WRITE_REFUSED_RETELL_MINUTES = 240
+# Where this process records the writes GitHub refused: the state
+# directory's WRITE_REFUSED_NAME, set by `main` when the alert is on.
+# None records nothing, which is what every test that doesn't set it
+# gets.
+WRITE_LOG = None
+WRITE_REFUSED_NAME = "write-refused.json"
+# The statuses that say the App may not write there, as opposed to a
+# write that was wrong (404, 422) or a GitHub that didn't answer (0, 5xx).
+WRITE_REFUSED_STATUSES = (401, 403)
+# What a write's path is called in the message: the last of these in it,
+# up to one followed by a name (a label's, a ref's, a file's).
+WRITE_KINDS = ("issues", "pulls", "comments", "labels", "statuses",
+               "reviews", "requested_reviewers", "assignees", "git",
+               "refs", "commits", "trees", "blobs", "contents", "merges")
+WRITE_KINDS_NAMED = ("labels", "refs", "contents")
 # checks.red_comment: say on a pull request why its head is red, with
 # the end of each failed step's output, for those who can't read
 # worker.log on the host.
@@ -1517,7 +1539,8 @@ def configure(project, instance=None):
     `cache_limit`, `results_max`, `reuse`, `fresh`, `first_authors`,
     `max_wait_minutes`,
     `keep_ignored`, `cpu_share`, `side_by_side`, `warm`,
-    `scoped_minutes`, each step's `always`, `pull_requests`,
+    `scoped_minutes`, `write_refused_alert`, each step's `always`,
+    `pull_requests`,
     `version`, `outputs`, `after`, `alone`, `light` and `caches`),
     each with the
     default above, and `merge.test_ahead` (`max_age_hours`), which
@@ -1555,6 +1578,7 @@ def configure(project, instance=None):
     global QUICK_CONTEXT, QUICK_SLOTS, TIERS, ALL_STEPS, MERGE_ONLY
     global QUICK_STOP_ON_RED
     global HELPERS, TOOLCHAIN, HOME_HOST, HELPER, POSTER_LOGIN
+    global WRITE_REFUSED_ALERT, WRITE_LOG
     INSTANCE = instance
     HELPER = None
     if instance is None:
@@ -1715,6 +1739,17 @@ def configure(project, instance=None):
         STEP_ALERT["owner_label"] = (
             project.section("labels").get("owner_prefix", "Owner:")
             + STEP_ALERT["owner"]) if STEP_ALERT.get("owner") else None
+    # agent-forge #707; `main` sets WRITE_LOG once it knows the state
+    # directory.
+    WRITE_LOG = None
+    alert = checks.get("write_refused_alert")
+    WRITE_REFUSED_ALERT = {
+        "tell": tuple(alert.get("tell") or ()),
+        "after": datetime.timedelta(minutes=alert.get(
+            "after_minutes", DEFAULT_WRITE_REFUSED_AFTER_MINUTES)),
+        "retell": datetime.timedelta(minutes=alert.get(
+            "retell_minutes", DEFAULT_WRITE_REFUSED_RETELL_MINUTES)),
+    } if isinstance(alert, dict) else None
     # The configuration refuses fresh without depends.
     FRESH_WAIT = datetime.timedelta(minutes=checks["fresh"].get(
         "wait_minutes", DEFAULT_FRESH_MINUTES)) if "fresh" in checks else None
@@ -2252,7 +2287,9 @@ def mint(run=sh):
 
 
 def gh(args, token, run=sh):
-    return run(["gh", "api"] + args, env=dict(os.environ, GH_TOKEN=token))
+    got = run(["gh", "api"] + args, env=dict(os.environ, GH_TOKEN=token))
+    note_gh(args, got)
+    return got
 
 
 def closing_keywords():
@@ -4276,6 +4313,7 @@ def make_claimer(project, call=None, timer=time.monotonic):
     """A claims.Claimer posting as POSTER's App (designs/0066), its
     token minted in this process and reused for TOKEN_REUSE_S."""
     held = {}
+    call = recording(call or github.api_call)  # agent-forge #707
 
     def token():
         if held and timer() - held["at"] < TOKEN_REUSE_S:
@@ -4661,6 +4699,7 @@ def judge_record(sha, record, host, refs, checkout, run=sh):
 def make_refs(project, call=None, timer=time.monotonic):
     """A Refs whose token is POSTER's, minted in this process."""
     held = {}
+    call = recording(call or github.api_call)  # agent-forge #707
 
     def token():
         if held and timer() - held["at"] < TOKEN_REUSE_S:
@@ -5280,6 +5319,7 @@ def make_poster(run=sh, out=print, project=None, call=None,
     reused for TOKEN_REUSE_S, so the pending post and the verdict's
     usually share one."""
     held = {}
+    call = recording(call or github.api_call)  # agent-forge #707
     guard = threading.Lock()
 
     def token():
@@ -5365,8 +5405,10 @@ def post_verdict(post, sha, record):
 def make_writer(project, out=print, call=None):
     """A write(method, path, body) -> (status, body) to GitHub's REST API
     as POSTER's App (checks.poster), minting its token when first used.
-    A token that can't be minted is status 0."""
+    A token that can't be minted is status 0. Each write is noted for
+    checks.write_refused_alert."""
     held = {}
+    call = recording(call or github.api_call)
 
     def write(method, path, body=None):
         if "token" not in held:
@@ -5380,6 +5422,211 @@ def make_writer(project, out=print, call=None):
         return github.rest(held["token"], method, path, body,
                            call or github.api_call)
     return write
+
+
+def write_kind(path):
+    """What a write to `path` (a REST path or URL) is called in the
+    write-refused message: a coarse word such as `labels`, `comments`,
+    `issues` or `statuses`, never the path itself, whose numbers and
+    names would make every refusal look different. "other" for a path
+    outside a repository."""
+    path = urllib.parse.urlsplit(path).path if "://" in path else path
+    parts = [p for p in path.split("/") if p]
+    if "repos" not in parts:
+        return "other"
+    parts = parts[parts.index("repos") + 3:]
+    kind = "repository"
+    for part in parts:
+        if part in WRITE_KINDS:
+            kind = part
+            if part in WRITE_KINDS_NAMED:
+                break
+    return kind
+
+
+def load_write_log(path):
+    try:
+        with open(path) as handle:
+            got = json.load(handle)
+    except (OSError, ValueError):
+        return {}
+    return got if isinstance(got, dict) else {}
+
+
+def save_write_log(path, log):
+    """Written whole and renamed into place, as state.json is; an empty
+    record is no file."""
+    if not log:
+        if os.path.exists(path):
+            os.remove(path)
+        return
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path),
+                               prefix=".write-refused.")
+    with os.fdopen(fd, "w") as handle:
+        json.dump(log, handle, indent=1, sort_keys=True)
+    os.replace(tmp, path)
+
+
+def note_write(method, path, status, message="", when=None):
+    """agent-forge #707: record one write to GitHub (`method` not GET)
+    in WRITE_LOG, for `tell_write_refused`. A 401 or 403 is a refusal:
+    the poster's App may not write there, which nothing else here
+    notices, since every caller only logs it and carries on, and the
+    App can't open an issue about it because that is what it can't do.
+    The record keeps the streak's first time and count and the latest
+    refusal's kind, status and message. Any write GitHub took (2xx) ends
+    the streak, and, if the streak was told, leaves `recovered` for the
+    tick to say so. Anything else (a 404, a 422, no answer) is neither.
+
+    Workers and the tick both write, so the record is read and written
+    under its own lock. A success with no record, by far the usual
+    case, costs one stat(). Never raises: a record that can't be kept
+    must not cost the write's caller anything."""
+    if WRITE_LOG is None or (method or "GET").upper() == "GET":
+        return
+    try:
+        status = int(status)
+    except (TypeError, ValueError):
+        return
+    refused = status in WRITE_REFUSED_STATUSES
+    if not refused and not (200 <= status < 300):
+        return
+    if not refused and not os.path.exists(WRITE_LOG):
+        return
+    when = when or now_utc()
+    try:
+        with locks.locked(WRITE_LOG + ".lock"):
+            log = load_write_log(WRITE_LOG)
+            if refused:
+                streak = log.setdefault("streak", {
+                    "first": iso(when), "count": 0})
+                streak.update(
+                    count=streak.get("count", 0) + 1, last=iso(when),
+                    kind=write_kind(path), method=method.upper(),
+                    status=status, message=(message or "").strip()[:300])
+            elif "streak" in log:
+                if log.pop("streak").get("told"):
+                    log["recovered"] = iso(when)
+            else:
+                return
+            save_write_log(WRITE_LOG, log)
+    except OSError:
+        pass
+
+
+def recording(call):
+    """`call`, github.api_call's shape, with every write it makes noted
+    (note_write). Only a path inside a repository counts: minting the
+    token is a POST too, and its failures are the mint's to report."""
+    def recorded(url, *args, **kwargs):
+        got = call(url, *args, **kwargs)
+        method = kwargs.get("method", args[2] if len(args) > 2 else "GET")
+        if "/repos/" in url and isinstance(got, tuple) and len(got) == 2:
+            status, body = got
+            note_write(method, url, status, body.get("message", "")
+                       if isinstance(body, dict) else "")
+        return got
+    return recorded
+
+
+GH_HTTP_RE = re.compile(r"\(HTTP (\d{3})\)")
+
+
+def note_gh(args, got):
+    """note_write for a `gh api` write: its method from -X/--method, its
+    path the first argument naming a repository, its status 2xx when gh
+    exited 0, else the `(HTTP nnn)` gh ends its error with (nothing is
+    noted without one: gh never reached GitHub)."""
+    method = None
+    for flag in ("-X", "--method"):
+        if flag in args[:-1]:
+            method = args[args.index(flag) + 1]
+    if not method or method.upper() == "GET":
+        return
+    path = next((a for a in args if isinstance(a, str)
+                 and a.lstrip("/").startswith("repos/")), None)
+    if path is None:
+        return
+    if getattr(got, "returncode", None) == 0:
+        note_write(method, path, 200)
+        return
+    err = str(getattr(got, "stderr", "") or "").strip()
+    match = GH_HTTP_RE.search(err)
+    if match:
+        message = err[:match.start()].strip()
+        if message.startswith("gh: "):
+            message = message[4:]
+        note_write(method, path, int(match.group(1)), message)
+
+
+def write_refused_text(streak, recovered=None):
+    """The message to WRITE_REFUSED_ALERT's agents: what GitHub refuses
+    and since when, or, with `recovered`, that it takes writes again."""
+    who = ("forge-pr-check" + ("" if INSTANCE is None
+                               else " instance %s" % INSTANCE)
+           + " (`%s`)%s" % (STATUS_CONTEXT, on_host()))
+    if recovered:
+        return ("%s: GitHub takes %s's writes again, since %s."
+                % (who, POSTER, recovered))
+    return ("%s: GitHub has refused %d write(s) by %s since %s, with none "
+            "taken in between. The latest: %s %s, HTTP %s: %s. The App "
+            "probably lacks a write permission (Issues, Pull requests); "
+            "commit statuses may still post, so checks look healthy while "
+            "labels and comments are lost."
+            % (who, streak.get("count", 0), POSTER, streak.get("first"),
+               streak.get("method", "?"), streak.get("kind", "?"),
+               streak.get("status", "?"),
+               streak.get("message") or "no message"))
+
+
+def tell_write_refused(state_dir, when, send, out):
+    """checks.write_refused_alert (agent-forge #707), once per tick:
+    when GitHub has refused the poster's writes for `after` with none
+    taken in between, message each agent in `tell` (send: (name, text)
+    -> None when the relay took it, else why not; None, as in a run
+    without --post, messages nobody), again every `retell` while it
+    goes on, and once more, saying writes work again, after the first
+    write GitHub takes. A message nobody took is tried again on the
+    next tick, as the Merger's stall_alert's is."""
+    if WRITE_REFUSED_ALERT is None or send is None:
+        return
+    path = os.path.join(state_dir, WRITE_REFUSED_NAME)
+    if not os.path.exists(path):
+        return
+    tell = WRITE_REFUSED_ALERT["tell"]
+
+    def told(text, what):
+        confirmed, problems = [], []
+        for name in tell:
+            problem = send(name, text)
+            if problem:
+                problems.append("%s: %s" % (name, problem))
+            else:
+                confirmed.append(name)
+        out("%s: %s%s" % (what, ",".join(confirmed) or "nobody",
+                          "; " + "; ".join(problems) if problems else ""))
+        return bool(confirmed)
+
+    with locks.locked(path + ".lock"):
+        log = load_write_log(path)
+        if log.get("recovered") and told(
+                write_refused_text(None, log["recovered"]),
+                "WRITES-WORK-TOLD"):
+            del log["recovered"]
+        streak = log.get("streak")
+        if streak:
+            try:
+                due = when - parse(streak["first"]) \
+                    >= WRITE_REFUSED_ALERT["after"]
+                if due and streak.get("told"):
+                    due = when - parse(streak["told"]) \
+                        >= WRITE_REFUSED_ALERT["retell"]
+            except (KeyError, TypeError, ValueError):
+                due = False
+            if due and told(write_refused_text(streak),
+                            "WRITE-REFUSED-TOLD"):
+                streak["told"] = iso(when)
+        save_write_log(path, log)
 
 
 REOPENED_TEXT = ("Reopened: this was closed while `%s` is still red for "
@@ -10752,7 +10999,37 @@ def stamped(out, clock=None):
     return write
 
 
-def main(argv=None, run=sh, spawn=spawn_worker, out=print, environ=None):
+def relay_sender(project, environ):
+    """The Merger's relay sender (forge-merger's `relay_sender`): a
+    function (agent name, text) -> None when the relay took the message,
+    else why not. forge-merger is loaded only when called."""
+    import importlib.machinery
+    import importlib.util
+    loader = importlib.machinery.SourceFileLoader(
+        "forge_merger", os.path.join(BIN, "forge-merger"))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module.relay_sender(project, environ)
+
+
+def lazy_sender(make):
+    """A send(name, text) that calls make() for the real one only when
+    first used: most ticks have nothing to tell, and loading the
+    Merger's relay sender costs a second."""
+    held = []
+
+    def send(name, text):
+        if not held:
+            held.append(make())
+        return held[0](name, text)
+    return send
+
+
+def main(argv=None, run=sh, spawn=spawn_worker, out=print, environ=None,
+         sender=None):
+    """`sender`, (project, environ) -> send, stands in for relay_sender:
+    only a real run messages a real agent."""
     environ = os.environ if environ is None else environ
     if out is print:
         # The cron log's lines; a caller's own `out` is left as it is.
@@ -10851,6 +11128,20 @@ def main(argv=None, run=sh, spawn=spawn_worker, out=print, environ=None):
         project.name, "pr-check" if args.instance is None
         else "pr-check-" + args.instance, environ)
     os.makedirs(state_dir, exist_ok=True)
+    global WRITE_LOG
+    if WRITE_REFUSED_ALERT is not None:
+        WRITE_LOG = os.path.join(state_dir, WRITE_REFUSED_NAME)
+    # Only a posting tick tells of refused writes: a run without --post
+    # messages nobody.
+    def tell():
+        if WRITE_REFUSED_ALERT is None or not args.post:
+            return
+        try:
+            tell_write_refused(state_dir, now_utc(), lazy_sender(
+                lambda: (sender or relay_sender)(project, environ)), out)
+        except (OSError, RuntimeError, KeyError, TypeError,
+                ValueError) as err:
+            out("WRITE-REFUSED-TELL-FAILED: %s" % err)
     if args.relabel_host:
         changed = relabel_host(state_dir, args.relabel_host)
         out("RELABELLED: %d verdict(s) from host %s are now %s's"
@@ -10913,9 +11204,11 @@ def main(argv=None, run=sh, spawn=spawn_worker, out=print, environ=None):
             project.name, "merger", environ)
     thaw_untimed(project.section("quiet"), environ, now_utc(), run, out)
     if HELPER is not None:
-        return helper_tick(state_dir, token, run, spawn, out, post=post,
+        done = helper_tick(state_dir, token, run, spawn, out, post=post,
                            slots=slots_from_env(environ), checkout=repo,
                            claims=claims, refs=make_refs(project))
+        tell()
+        return done
     done = tick(state_dir, token, run, spawn, out, post=post,
                 slots=slots_from_env(environ), checkout=repo,
                 merger_dir=merger_dir, suspects_dir=suspects_dir,
@@ -10930,6 +11223,7 @@ def main(argv=None, run=sh, spawn=spawn_worker, out=print, environ=None):
                    + [LANE] + quick_slots()]
         publish_queue(state_dir, make_refs(project), merger_dir, now_utc(),
                       out, {h[1] for h in holders if h})
+    tell()
     return done
 
 
