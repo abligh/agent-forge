@@ -2482,8 +2482,9 @@ def fresh_armed(heads, state_dir, token, when, run=sh, out=print):
     never a time the head's author sets, such as its commit's committer
     date: an author could backdate one to make an old label cover new
     code. A head with no first sighting (one already open when the
-    record began) counts as stale, so after an upgrade a reviewer puts
-    the label on again. The label's time is its last `labeled` event,
+    record began) counts as first seen when the record began: a label
+    put on before then is stale, so after an upgrade a reviewer puts the
+    label on again, and that one counts (agent-forge #740). The label's time is its last `labeled` event,
     and it counts only if a reviewer agent (REVIEWER_LOGINS) or the
     owner put it on, logged ARMED-NOT-REVIEWER once otherwise. The
     owner's orders a head but releases nothing (#578).
@@ -2537,7 +2538,8 @@ def fresh_armed(heads, state_dir, token, when, run=sh, out=print):
                 labeled = parse(got[1])
             except ValueError:
                 labeled = None
-            arrived = seen.get(sha)
+            # Open when the record began: it arrived by then (#740).
+            arrived = seen.get(sha) or started
             by = (got[0] or "").lower()
             if labeled is not None and by not in (REVIEWER_LOGINS
                                                   | OWNER_LOGINS):
@@ -2560,8 +2562,9 @@ def fresh_armed(heads, state_dir, token, when, run=sh, out=print):
                     log(state_dir, "ARMED-STALE #%d %s: %s put on at %s, "
                         "not after the head was first seen (%s); not "
                         "counted" % (pr, sha[:10], ARMED_LABEL,
-                                     iso(labeled), arrived or
-                                     "before %s" % started), when, out)
+                                     iso(labeled), arrived if
+                                     seen.get(sha) else "before %s"
+                                     % started), when, out)
                     entry["logged"] = True
         if was.get("logged"):
             entry["logged"] = True
