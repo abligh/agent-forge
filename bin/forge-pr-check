@@ -2456,7 +2456,9 @@ def fresh_armed(heads, state_dir, token, when, run=sh, out=print):
     date: an author could backdate one to make an old label cover new
     code. A head with no first sighting (one already open when the
     record began) counts as stale, so after an upgrade a reviewer puts
-    the label on again. The label's time is its last `labeled` event.
+    the label on again. The label's time is its last `labeled` event,
+    and it counts only if a reviewer agent (REVIEWER_LOGINS) or the
+    owner put it on, logged ARMED-NOT-REVIEWER once otherwise.
 
     Answers are kept per head in ARMED_FILE (`heads`): a fresh one for
     good while the pull request is open, a stale or unread one asked
@@ -2505,7 +2507,19 @@ def fresh_armed(heads, state_dir, token, when, run=sh, out=print):
             except ValueError:
                 labeled = None
             arrived = seen.get(sha)
-            if labeled is not None:
+            by = (got[0] or "").lower()
+            if labeled is not None and by not in (REVIEWER_LOGINS
+                                                  | OWNER_LOGINS):
+                # Only a reviewer agent's or the owner's label is a
+                # review: an author whose App can label its own pull
+                # request must not arm it.
+                if not was.get("logged"):
+                    log(state_dir, "ARMED-NOT-REVIEWER #%d %s: %s put on "
+                        "by %s, not a reviewer agent or the owner; not "
+                        "counted" % (pr, sha[:10], ARMED_LABEL, got[0]),
+                        when, out)
+                    entry["logged"] = True
+            elif labeled is not None:
                 entry["fresh"] = arrived is not None \
                     and labeled > parse(arrived)
                 if not entry["fresh"] and not was.get("logged"):

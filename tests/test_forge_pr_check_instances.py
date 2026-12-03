@@ -706,6 +706,7 @@ class ReviewedCase(StateCase):
         # When each pull request's labels were last put on (#665): after
         # T0, when this instance first sees the heads, unless a test says.
         self.labelled = {}
+        self.labeller = {}
         self.posts = []
         # The first-sighting record began before these tests' heads.
         with open(os.path.join(self.state_dir, pc.ARMED_FILE), "w") as f:
@@ -723,10 +724,13 @@ class ReviewedCase(StateCase):
                                                              ())))
 
         def events(args):
+            if any('"run-early"' in a for a in args):
+                return base.done(args, 0, "alice\t2026-10-09T11:00:00Z\n")
             at = self.labelled.get(pr_of(args), "2026-10-09T12:05:00Z")
             if at is None:
                 return base.done(args, 1, "", "boom")
-            return base.done(args, 0, "alice\t%s\n" % at)
+            return base.done(args, 0, "%s\t%s\n" % (
+                self.labeller.get(pr_of(args), self.REVIEWER), at))
         self.run = base.FakeRun(
             (base.is_pulls, base.done([], 0, rows)), (is_reviews, reviews),
             (is_events, events),
@@ -876,6 +880,22 @@ class ReviewedHeads(ReviewedCase):
             "at": pc.iso(T0), "fresh": True, "pr": 7}})
         self.assertEqual(kept["seen"], {base.SHA_A: pc.iso(T0),
                                         base.SHA_B: pc.iso(T0)})
+
+    def test_a_label_only_a_reviewer_or_the_owner_put_on_counts(self):
+        # An author whose App can label its own pull request mustn't arm
+        # it (corp Security, on agent-forge #731).
+        self.labeller[7] = "authorwidgetagent[bot]"
+        self.tick([(7, base.SHA_A, "false", ["Review:armed"])])
+        self.assertEqual(self.spawned, [])
+        self.assertEqual(self.said("ARMED-NOT-REVIEWER"), [
+            "ARMED-NOT-REVIEWER mac #7 aaaaaaaaaa: Review:armed put on by "
+            "authorwidgetagent[bot], not a reviewer agent or the owner; "
+            "not counted"])
+        self.labeller[8] = "Example-Owner"
+        self.labelled[8] = "2026-10-09T12:06:00Z"
+        self.tick([(8, base.SHA_B, "false", ["Review:armed"])],
+                  when=T0 + pc.APPROVED_FRESH)
+        self.assertEqual([s[1] for s in self.spawned], [base.SHA_B])
 
     def test_a_label_github_cant_date_counts_as_not_armed(self):
         self.labelled[7] = None
