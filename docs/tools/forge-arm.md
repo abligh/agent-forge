@@ -72,7 +72,8 @@ when it was put on after the check first saw the head (agent-forge
 on, the label comes off and it refuses (exit 1), so the label never
 stays on a head the reviewer didn't read (agent-forge #732); if taking
 it off fails then, it exits 2 saying the label is on a head nobody
-read, to be taken off by hand. It records the pull request, head, body and `--also` contexts in
+read, to be taken off by hand. It records the pull request, head,
+body and `--also` contexts in
 `<state>/<project>/arm/<agent>.json` and prints `ARMED #<pr> <sha>`.
 Arming the same pull request again replaces its record.
 
