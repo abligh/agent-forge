@@ -1229,6 +1229,11 @@ WAIT_RUNS = 6
 # merged as a train when green. The search then stays on its base; its
 # green members are cut again on the new tip when it ends.
 BYPASS_SEARCH = False
+# merge.test_ahead.urgent_spare (designs/0070): an urgent pull request
+# that waits because every train is full rides a spare train, cut on the
+# last train's top, rather than waiting for a train to land and then a
+# whole run of its own. No started train is cut again for it.
+URGENT_SPARE = False
 # The bypass train's predictions, as AHEAD_REF's are the search's.
 BYPASS_REF = "refs/agent-forge-merger/bypass/"
 # merge.test_ahead.window (designs/0056 item 4): {"floor", "grow",
@@ -1692,7 +1697,7 @@ def configure(project):
     global RERUN_LABEL, TRAINS, TRAINS_WITHIN, GATED, OWN_HEAD_GREEN
     global TRAIN_MERGE, TRAIN_BRANCH, STALL_RUN_FACTOR, LAYERS_OWN_GREEN
     global AREA_GENERAL
-    global LEFT_TOP_COVERS, BYPASS_SEARCH
+    global LEFT_TOP_COVERS, BYPASS_SEARCH, URGENT_SPARE
     global OWN_GREEN_TO_BOARD, APPROVAL
     global GATE_TIER, HEAD_CONTEXT, STEP_TIERS, GREENS_FILE
     global TRAIN_GATED, TOPS_BRANCH, TRAIN_WAIT
@@ -1781,6 +1786,7 @@ def configure(project):
     TRAIN_MERGE = (ahead or {}).get("train_merge") is True
     LEFT_TOP_COVERS = (ahead or {}).get("left_top_covers") is not False
     BYPASS_SEARCH = (ahead or {}).get("bypass_search") is True
+    URGENT_SPARE = (ahead or {}).get("urgent_spare") is True
     LAYERS_OWN_GREEN = (ahead or {}).get("layers_need_own_green") \
         is not False
     OWN_GREEN_TO_BOARD = (ahead or {}).get("own_green_to_board") \
@@ -6735,7 +6741,7 @@ def cut_trains(repo, main_tip, carriages, last, heads, open_numbers,
                trains=None, red=frozenset(), restacks=None, run=sh,
                files=None, note=None, force_merges=True, started=None,
                acting=None, length=None, unreviewed=frozenset(),
-               live_main=None, scoped=None):
+               live_main=None, scoped=None, spare=False):
     """designs/0047: (entries, sizes, events) for the trains this tick,
     end to end from `main_tip`: the predictions as `predict_ahead` makes
     them, each with `train` (its train's place) and `carriage` (its
@@ -6799,7 +6805,16 @@ def cut_trains(repo, main_tip, carriages, last, heads, open_numbers,
     `scoped(pr)` (designs/0057 §5), when given, says whether `pr` is in
     the scope of an instance that checks trains (`train_scope`): each
     new train's carriages are then ordered with those that have no such
-    member first (`out_of_scope_first`)."""
+    member first (`out_of_scope_first`).
+
+    4. With `spare` (merge.test_ahead.urgent_spare, designs/0070), when
+       every train is full and urgent pull requests still wait for one,
+       they ride one more train, a spare, cut on the last train's top
+       (their stacks with them, in the queue's order; those that rode it
+       last time first, so its run isn't spent by a newcomer). It is no
+       train that counts against `trains`, and no train is cut again
+       for it. Its place is `note["spare"]`. When a train ahead lands,
+       it is the last of the trains `last` cut and is kept as any is."""
     trains = AHEAD_BATCHES if trains is None else trains
     # designs/0056 item 4: new trains are cut at `length` (the window),
     # AHEAD_BATCH without one; trains already cut keep theirs.
@@ -6872,7 +6887,20 @@ def cut_trains(repo, main_tip, carriages, last, heads, open_numbers,
         and e.get("on") is not None}
     for e in (e for t in prior for c in t for e in c):
         was[e.get("pr")], before = before, e.get("sha")
-    for k, train in enumerate(prior[:trains]):
+    # designs/0070: the spare train `last` cut, while every train is
+    # still ahead of it. Once one has landed it is within `trains`, and
+    # kept below as an ordinary train.
+    spare_was = [e.get("pr") for c in prior[trains] for e in c] \
+        if spare and len(prior) > trains else []
+    kept_n = trains
+    if spare_was and any(all(e.get("pr") not in by_number
+                             and e.get("pr") not in open_numbers
+                             for c in t for e in c)
+                         for t in prior[:trains]):
+        # A train ahead has landed: the spare is a train like any, and
+        # its run is kept, as a train's is.
+        kept_n, spare_was = trains + 1, []
+    for k, train in enumerate(prior[:kept_n]):
         start, departed = len(entries), 0
         for carriage in train:
             # What leaves takes the layers on it with it, and only them:
@@ -7104,6 +7132,24 @@ def cut_trains(repo, main_tip, carriages, last, heads, open_numbers,
             parent, graph = entries[-1]["sha"], entries[-1].get("graph")
         sizes.append(len(entries) - start)
         cut.append(entries[start:])
+    if spare and trains and len(sizes) >= trains:
+        made = spare_train(repo, parent, graph, carriages, used, behind,
+                           waits, red, unreviewed, acting, spare_was,
+                           length, len(sizes), restacks, run)
+        if made:
+            if note is not None:
+                note["spare"] = len(sizes)
+            numbers = [e["pr"] for e in made]
+            if numbers != spare_was:
+                events.append(("spare", "SPARE %d: %s; every train is "
+                               "full, so it rides a spare train on train "
+                               "%d's top" % (
+                                   len(sizes) + 1, " ".join(
+                                       "#%d" % n for n in numbers),
+                                   len(sizes))))
+            entries += made
+            used.update(numbers)
+            sizes.append(len(made))
     if note is not None:
         boarded = {e["pr"] for e in entries}
         for n in by_number:
@@ -7115,6 +7161,53 @@ def cut_trains(repo, main_tip, carriages, last, heads, open_numbers,
             train[0]["train"] + 1, " ".join(
                 "#%d" % e["pr"] for e in train))))
     return entries, sizes, events
+
+
+def spare_train(repo, parent, graph, carriages, used, behind, waits, red,
+                unreviewed, acting, was, length, place, restacks=None,
+                run=sh):
+    """designs/0070: the entries of a spare train cut on `parent` (the
+    last train's top, `graph` its history, as `predict_one` takes it),
+    at train `place`: the urgent carriages of `carriages` (the queue's,
+    in its order) none of whose members boarded (`used`) or waits for
+    anything but room in a train (`waits`, `behind`), none red, none whose
+    resolution waits for its review, nor the one the Merger acts on.
+    Those in `was` (last time's spare) go first, in its order. A layer
+    that won't merge stays behind with the layers on it, as in a train.
+    Carriages are added up to `length`; a longer stack goes alone."""
+    order = {n: k for k, n in enumerate(was)}
+    pool = [c for c in carriages if c and urgent(c[0])]
+    pool.sort(key=lambda c: (c[0]["number"] not in order,
+                             order.get(c[0]["number"], 0)))
+    made, top, top_graph = [], parent, graph
+    for carriage in pool:
+        numbers = {pr["number"] for pr in carriage}
+        members = [pr for pr in carriage if pr["number"] not in used]
+        if not members or numbers & (set(behind) | set(red)
+                                     | set(unreviewed)) \
+                or acting in numbers or not str(waits.get(
+                    members[0]["number"], "no room")).startswith(
+                    ("no room", "touches a file")):
+            # Only one that waits for room rides: any other wait (a
+            # conflict, its review) is its own, and a spare won't end it.
+            continue
+        if made and len(made) + len(members) > length:
+            break
+        bases = carriage_bases(carriage)
+        failing = set()
+        for pr in members:
+            if pr["number"] in failing:
+                continue
+            entry, _failed = predict_one(repo, top, pr, restacks, run,
+                                         top_graph)
+            if entry is None:
+                failing |= {pr["number"]} | stacked_on(pr["number"], bases)
+                continue
+            entry.update(train=place, carriage=members[0]["number"],
+                         on=bases.get(pr["number"]))
+            made.append(entry)
+            top, top_graph = entry["sha"], entry.get("graph")
+    return made
 
 
 def out_of_scope_first(repo, base, graph, made, by_number, scoped,
@@ -7830,7 +7923,7 @@ def trains_gone(last, open_numbers):
     return whole
 
 
-def train_batches(entries, sizes, verdict, fold=None):
+def train_batches(entries, sizes, verdict, fold=None, spare=None):
     """designs/0047: (size, red, later) for trains as `batch_size` and
     `later_batches` give them for batches: the first train's size, that
     size again when its top is red (else None), and the trains after it
@@ -7841,7 +7934,8 @@ def train_batches(entries, sizes, verdict, fold=None):
     whatever their own tops say. `fold(n)`, when given, says whether the
     first `n` entries may be folded so (designs/0057: not while one of
     them waits for an instance's verdict on its own train's top, which
-    folding would take away)."""
+    folding would take away). `spare`, the place in `sizes` of a spare
+    train (designs/0070), marks it `"spare": true` in `later`."""
     if not sizes or sizes[0] > len(entries):
         # Fixed trains longer than what is left (a member handed back
         # since they were cut): none of them holds; the next cut says.
@@ -7862,12 +7956,14 @@ def train_batches(entries, sizes, verdict, fold=None):
             size, first = at, k + 1
     red = size if verdict(entries[size - 1]["tree"]) is False else None
     later, at = [], size
-    for n in sizes[first:] if red is None else ():
+    for k, n in enumerate(sizes[first:] if red is None else (), first):
         if at + n > len(entries):
             break
         later.append({"size": n, "trees": [e["tree"] for e in
                                            entries[at:at + n]],
                       "fixed": True})
+        if spare is not None and k == spare:
+            later[-1]["spare"] = True
         if verdict(entries[at + n - 1]["tree"]) is False:
             break
         at += n
@@ -12304,7 +12400,7 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
                 unreviewed=frozenset(UNREVIEWED), live_main=main_tip,
                 scoped=(lambda pr: bool(train_scope(
                     repo, pr, main_tip, gated_files, run)))
-                if TRAIN_GATED else None)
+                if TRAIN_GATED else None, spare=URGENT_SPARE)
             files, note = {}, {}
             red_top = False
             if TELL_BOARDED and TRAINS == "live" and not searching \
@@ -12416,6 +12512,9 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
                 if note.get("urgent_cut"):
                     said_ahead["urgent_cut"] = note["urgent_cut"]
                 record["trains"] = train_lists(entries, sizes)
+                if note.get("spare") is not None:
+                    # designs/0070: the last of them is a spare train.
+                    record["spare"] = True
                 if note.get("waits"):
                     # Why each that didn't board waits (2026-11-12: four
                     # waited an hour, and nothing said why).
@@ -12574,7 +12673,7 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
                 size, red, later = train_batches(
                     entries, sizes, verdict, instance_fold(
                         repo, entries, prs, main_tip, gated_files, run)
-                    if TRAIN_GATED else None) \
+                    if TRAIN_GATED else None, note.get("spare")) \
                     if sizes is not None else batch_size(
                         entries, (last or {}).get("batch"), verdict,
                         (last or {}).get("later") or (), urgents) + (None,)

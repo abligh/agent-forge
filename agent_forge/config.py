@@ -190,6 +190,7 @@ TEST_AHEAD = {"depth": int, "max_age_hours": int, "spare_slots_only": bool,
               "own_green_to_board": bool, "left_top_covers": bool,
               "search_cuts": int, "window": dict,
               "bypass_search": bool, "wait_runs": int,
+              "urgent_spare": bool,
               "blocked_by": bool}
 TRAINS = ("dry-run", "live", "off")
 # agent-forge #454: the most prefixes a red batch's search runs at once.
@@ -2042,6 +2043,24 @@ def _check_test_ahead(ahead, checks, problems):
             problems.append("%s.bypass_search needs hand_back_red_suspect: "
                             "a search it ends early hands back the one "
                             "found red" % where)
+    if ahead.get("urgent_spare") is True:
+        # designs/0070: a spare train rides behind live trains (`ahead`
+        # is as it applies, defaults included).
+        if ahead.get("trains") != "live":
+            problems.append("%s.urgent_spare needs trains \"live\": the "
+                            "spare train rides behind the trains" % where)
+        # Until the build check knows a spare top (designs/0070 step 2)
+        # it runs it as any later batch's: in a slot train_slots keeps
+        # for the trains' tops, or before a waiting head with
+        # later_first; either way the trains ahead would lose by it.
+        batches = ahead.get("batches", DEFAULT_AHEAD_BATCHES)
+        if _is(ahead.get("train_slots"), int) and ahead["train_slots"] > 0 \
+                or _is(ahead.get("later_first"), int) and _is(batches, int) \
+                and ahead["later_first"] >= batches:
+            problems.append("%s.urgent_spare needs train_slots 0 and "
+                            "later_first below batches until the build "
+                            "check runs a spare top only in a free full "
+                            "slot (designs/0070 step 2)" % where)
     if _is(ahead.get("later_first"), int) and ahead["later_first"] < 0:
         problems.append("%s.later_first must be at least 0" % where)
     if _is(ahead.get("wait_runs"), int) and ahead["wait_runs"] < 1:
