@@ -12349,6 +12349,25 @@ class Trains(RepoCase):
         self.assertEqual(m.train_batches(entries, [2, 2, 1], red({"t2"})),
                          (2, 2, []))
 
+    def test_a_spare_train_is_marked_in_later(self):
+        # designs/0070: the spare is the last `later` batch, flagged.
+        entries = [{"pr": n, "tree": "t%d" % n} for n in (1, 2, 3, 4, 5)]
+        none = lambda tree: None
+        self.assertEqual(m.train_batches(entries, [2, 2, 1], none,
+                                         spare=2)[2],
+                         [{"size": 2, "trees": ["t3", "t4"], "fixed": True},
+                          {"size": 1, "trees": ["t5"], "fixed": True,
+                           "spare": True}])
+        # A red train ahead ends it, as any train after a red one.
+        self.assertEqual(m.train_batches(
+            entries, [2, 2, 1], lambda tree: False if tree == "t4" else None,
+            spare=2)[2], [{"size": 2, "trees": ["t3", "t4"], "fixed": True}])
+        # Its green top folds the trains ahead into one merge, after
+        # them, never before.
+        self.assertEqual(m.train_batches(
+            entries, [2, 2, 1], lambda tree: True if tree == "t5" else None,
+            spare=2), (5, None, []))
+
     def test_a_later_trains_green_top_folds_the_trains_in_front(self):
         # Amendment of 2026-11-11: its tree contains them all, so they
         # merge at once rather than waiting for their own tops.
