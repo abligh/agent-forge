@@ -29,7 +29,11 @@ defaults to the last `--hours` (24) up to now.
   count, but not its slot, so near 100% means heads queue. With
   `checks.quick` (designs/0055), its slots count too, as its runs do:
   without them a project checking every head in the quick tier reads
-  over 100% however idle its slots are;
+  over 100% however idle its slots are. With `checks.helpers`
+  (designs/0066), each helper's runs count too (the home host's
+  `VERDICT` lines ending ` host=<helper>`), and so do its slots; each
+  host is shown apart (`hosts`), and the helpers' CPU time
+  (agent-forge #703);
 - the CPU time of the default branch's runs (`main_cpu`, from the
   check's `state.json`, which records each step's CPU seconds): each
   run's total over its steps, and each step's, for the runs that
@@ -120,6 +124,7 @@ import json
 import os
 import re
 import sys
+import zlib
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
@@ -147,6 +152,11 @@ SPENT_RE = re.compile(r"^(\S+) STOPPED-SPENT ")
 # (other notes, such as `place=`, may follow it).
 TIER_RE = re.compile(r" tier=(quick|full)(?=\s|$)")
 TIER_NAMES = ("quick", "full")
+# agent-forge #703: a helper host's run, written to the home host's
+# verdicts.log when its record is taken, ends ` host=<helper>`.
+HOST_RE = re.compile(r" host=(\S+)$")
+# What the home host's own runs are called in the split by host.
+HOME = "here"
 DEFAULT_SLOTS = 2
 # forge-pr-check's default for checks.quick.slots.
 DEFAULT_QUICK_SLOTS = 1
@@ -206,12 +216,29 @@ def read_lines(path):
         return []
 
 
-def check_stats(lines, since, until, slots, quick_slots=0, used=()):
+def helper_slots(checks, slots):
+    """{helper: its slots} from checks.helpers.hosts (designs/0066): a
+    block's `slots`, else checks.slots, as the helper reads them."""
+    helpers = checks.get("helpers")
+    hosts = helpers.get("hosts") if isinstance(helpers, dict) else None
+    if not isinstance(hosts, dict):
+        return {}
+    return {name: (block.get("slots", slots) if isinstance(block, dict)
+                   else slots)
+            for name, block in sorted(hosts.items())}
+
+
+def check_stats(lines, since, until, slots, quick_slots=0, used=(),
+                helper_slots=None):
     """The build check's figures from verdicts.log's lines. `slots` is
     checks.slots, `quick_slots` checks.quick.slots (0 without the quick
     tier): both are the capacity the busy share is over. `used` holds
     more predictions, as (pull request, sha[:10]), that were used
-    (`train_used`)."""
+    (`train_used`). `helper_slots` is {helper: its slots}, from
+    checks.helpers.hosts (agent-forge #703): they add to the capacity,
+    in the quick tier when there is one (a helper runs only quick runs
+    then), and each host's runs are counted apart too (`hosts`)."""
+    helper_slots = dict(helper_slots or {})
     runs = collections.Counter()
     red = collections.Counter()
     waited, ran, pr_total = [], [], []
@@ -221,6 +248,7 @@ def check_stats(lines, since, until, slots, quick_slots=0, used=()):
     used = set(used)
     retried, retried_green, spent = 0, 0, 0
     tiers = {}
+    hosts = {}
     for line in lines:
         hit = RETRIED_RE.match(line)
         if hit and since <= parse_time(hit.group(1)) < until:
@@ -244,6 +272,10 @@ def check_stats(lines, since, until, slots, quick_slots=0, used=()):
         when = parse_time(got.group(1))
         if not since <= when < until:
             continue
+        helper = HOST_RE.search(line)
+        by_host = hosts.setdefault(helper.group(1) if helper else HOME, {
+            "runs": 0, "red": 0, "conflict": 0, "seconds": 0,
+            "waited": [], "ran": []})
         if got.re is MAIN_RE:
             kind, colour = "main", got.group(2).lower()
             w, r = int(got.group(4)), int(got.group(5))
@@ -255,9 +287,15 @@ def check_stats(lines, since, until, slots, quick_slots=0, used=()):
                 # Red at once for a conflict: nothing ran.
                 red[kind] += 1
                 runs["conflict"] += 1
+                by_host["conflict"] += 1
                 continue
             w, r = int(got.group(7)), int(got.group(8))
         runs[kind] += 1
+        by_host["runs"] += 1
+        by_host["red"] += colour == "red"
+        by_host["seconds"] += r
+        by_host["waited"].append(w)
+        by_host["ran"].append(r)
         tier = TIER_RE.search(line)
         if tier:
             got_tier = tiers.setdefault(tier.group(1), {
@@ -277,8 +315,23 @@ def check_stats(lines, since, until, slots, quick_slots=0, used=()):
         busy += r
         if kind == "pull request":
             pr_total.append(w + r)
-    capacity = (slots + quick_slots) * (until - since).total_seconds()
+    extra = sum(helper_slots.values())
+    capacity = (slots + quick_slots + extra) * (until - since).total_seconds()
     hits = [k for k in predictions if k in used]
+    if extra or set(hosts) - {HOME}:
+        own = {HOME: slots + quick_slots}
+        own.update(helper_slots)
+        for name in own:
+            hosts.setdefault(name, {"runs": 0, "red": 0, "conflict": 0,
+                                    "seconds": 0, "waited": [], "ran": []})
+        by_host_out = {
+            name: dict(got, slots=own.get(name), waited=summary(
+                got["waited"]), ran=summary(got["ran"]),
+                busy_share=tier_busy(got["seconds"], own.get(name) or 0,
+                                     since, until))
+            for name, got in sorted(hosts.items())}
+    else:
+        by_host_out = None
     return {"runs": dict(runs), "red": dict(red), "matched": matched,
             "predictions": {
                 "run": len(predictions), "used": len(hits),
@@ -290,15 +343,39 @@ def check_stats(lines, since, until, slots, quick_slots=0, used=()):
             "waited": summary(waited), "ran": summary(ran),
             "pull_request_seen_to_verdict": summary(pr_total),
             "slots": slots, "quick_slots": quick_slots,
+            "helper_slots": helper_slots or None, "hosts": by_host_out,
             "busy_seconds": busy,
             "busy_share": round(busy / capacity, 3) if capacity else None,
             "tiers": {name: dict(got, waited=summary(got["waited"]),
                                  ran=summary(got["ran"]),
                                  busy_share=tier_busy(
                                      got["seconds"],
-                                     quick_slots if name == "quick"
-                                     else slots, since, until))
+                                     quick_slots + extra if name == "quick"
+                                     else slots + (0 if quick_slots
+                                                   else extra),
+                                     since, until))
                       for name, got in sorted(tiers.items())} or None}
+
+
+def hosts_text(hosts):
+    """The report's lines for each host's runs (agent-forge #703), or
+    none without helpers."""
+    if not hosts:
+        return []
+    lines = ["  by host:"]
+    for name, got in sorted(hosts.items(), key=lambda kv: kv[0] != HOME):
+        lines.append("    %s: %d run%s, %d red%s; %.1f slot-hours%s; "
+                     "waited for a slot: %s" % (
+                         name, got["runs"], "" if got["runs"] == 1 else "s",
+                         got["red"],
+                         ", %d red at once for a conflict" % got["conflict"]
+                         if got.get("conflict") else "",
+                         got["seconds"] / 3600,
+                         " (%.0f%% of its %d slots)" % (
+                             100 * got["busy_share"], got["slots"])
+                         if got.get("busy_share") is not None else "",
+                         spread(got["waited"])))
+    return lines
 
 
 def tier_busy(seconds, tier_slots, since, until):
@@ -747,6 +824,7 @@ def all_cpu_stats(results, since, until):
     every run that finished in the window, of every kind, from the
     check's `results`. A run without `step_cpu` is left out."""
     seconds, runs = 0.0, 0
+    helpers = {}
     for result in (results or {}).values():
         if not isinstance(result, dict):
             continue
@@ -759,16 +837,27 @@ def all_cpu_stats(results, since, until):
             continue
         if not since <= when < until:
             continue
-        seconds += sum(v for v in cpu.values()
-                       if isinstance(v, (int, float))
-                       and not isinstance(v, bool))
+        got = sum(v for v in cpu.values()
+                  if isinstance(v, (int, float)) and not isinstance(v, bool))
+        seconds += got
         runs += 1
-    return {"seconds": round(seconds, 2), "runs": runs}
+        if isinstance(result.get("helper"), str):
+            # A helper's record, taken here (agent-forge #703).
+            mine = helpers.setdefault(result["helper"],
+                                      {"seconds": 0.0, "runs": 0})
+            mine["seconds"] += got
+            mine["runs"] += 1
+    return {"seconds": round(seconds, 2), "runs": runs,
+            **({"helpers": {k: dict(v, seconds=round(v["seconds"], 2))
+                            for k, v in sorted(helpers.items())}}
+               if helpers else {})}
 
 
 def step_log(pr_dir, result, step):
     """The lines of one run's step log (gzipped or not), [] without one
-    or for a `logs` or step name that would leave the state directory."""
+    or for a `logs` or step name that would leave the state directory.
+    agent-forge #715: a gzipped log that a run is still writing (empty
+    or cut short) counts as unread too, not as a crash."""
     logs = result.get("logs")
     if not isinstance(logs, str) or not logs or os.path.isabs(logs) \
             or ".." in logs.split("/") or not isinstance(step, str) \
@@ -779,8 +868,10 @@ def step_log(pr_dir, result, step):
         try:
             with opener(name, "rt", errors="replace") as handle:
                 return handle.readlines()
-        except OSError:
+        except FileNotFoundError:
             continue
+        except (OSError, EOFError, zlib.error):
+            return []
     return []
 
 
@@ -1119,15 +1210,27 @@ def report(name, since, until, check, queue, approval, authors,
                      "predicted them: %d" % check["stopped_spent"])
     if check["busy_share"] is not None:
         quick = check.get("quick_slots") or 0
+        extra = sum((check.get("helper_slots") or {}).values())
         lines.append("  slots busy: %.0f%% of %d slots%s (%.1f slot-hours)"
-                     % (100 * check["busy_share"], check["slots"] + quick,
-                        " (%d quick)" % quick if quick else "",
+                     % (100 * check["busy_share"],
+                        check["slots"] + quick + extra,
+                        " (%s)" % "; ".join(filter(None, (
+                            "%d quick" % (quick + extra) if quick else "",
+                            "%d on helpers" % extra if extra else "")))
+                        if quick or extra else "",
                         check["busy_seconds"] / 3600))
+    lines += hosts_text(check.get("hosts"))
     if check.get("main_cpu") is not None:
         lines.append(cpu_text(check["main_cpu"]))
     if check.get("cpu_all") is not None and check["cpu_all"]["runs"]:
-        lines.append("  every run's CPU: %.1f CPU-hours in %d runs%s" % (
+        helpers = check["cpu_all"].get("helpers") or {}
+        lines.append("  every run's CPU: %.1f CPU-hours in %d runs%s%s" % (
             check["cpu_all"]["seconds"] / 3600, check["cpu_all"]["runs"],
+            " (%s)" % ", ".join(
+                "%.1f in %d on %s" % (got["seconds"] / 3600, got["runs"],
+                                      name)
+                for name, got in sorted(helpers.items()))
+            if helpers else "",
             "; %.1f CPU-hours a merge" % (
                 check["cpu_all"]["seconds"] / 3600 / queue["merges"])
             if queue.get("merges") else ""))
@@ -1274,7 +1377,8 @@ def main(argv=None, out=print, environ=None, now=None,
     results = read_results(pr_dir)
     check = check_stats(verdicts, since, until, slots, quick_slots,
                         train_used(read_lines(os.path.join(
-                            merger_dir, "batches.jsonl")), results))
+                            merger_dir, "batches.jsonl")), results),
+                        helper_slots(checks, slots))
     check["main_cpu"] = main_cpu_stats(results, since, until)
     check["cpu_all"] = all_cpu_stats(results, since, until)
     check["quick_cpu"] = quick_cpu_stats(

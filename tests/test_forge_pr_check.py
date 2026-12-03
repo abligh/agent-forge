@@ -7,7 +7,9 @@ whether a fetch of that ref, a checkout and a clean really leave the
 worktree at the head, or whether a moved head is really seen.
 """
 
+import contextlib
 import datetime
+import io
 import json
 import os
 import pathlib
@@ -1115,6 +1117,32 @@ class PrepareRealGit(unittest.TestCase):
                          ("ready", ""))
         self.assertFalse([a for a in calls if "fetch" in a])
         self.assertEqual(git("rev-parse", "HEAD", cwd=self.wt), self.head)
+
+    def missing_ref(self):
+        # agent-forge #716: GitHub sometimes makes no refs/pull/N/head,
+        # yet serves the head by its sha, as any reachable commit.
+        git("update-ref", "refs/heads/kept", self.head, cwd=self.origin)
+        git("update-ref", "-d", "refs/pull/7/head", cwd=self.origin)
+        git("config", "uploadpack.allowAnySHA1InWant", "true",
+            cwd=self.origin)
+
+    def test_a_missing_head_ref_falls_back_to_the_sha(self):
+        self.missing_ref()
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(pc.prepare(self.repo, self.wt, self.head, 7),
+                             ("ready", ""))
+        self.assertEqual(git("rev-parse", "HEAD", cwd=self.wt), self.head)
+        self.assertIn("FETCH-FALLBACK #7: refs/pull/7/head missing; "
+                      "fetched %s directly" % self.head[:10], err.getvalue())
+
+    def test_fetch_head_says_the_ref_fetch_when_neither_works(self):
+        self.missing_ref()
+        lines = []
+        got = pc.fetch_head(self.repo, 7, "e" * 40, out=lines.append)
+        self.assertNotEqual(got.returncode, 0)
+        self.assertIn("refs/pull/7/head", got.stderr)
+        self.assertEqual(lines, [])
 
     def test_a_pull_request_that_does_not_exist_is_an_error(self):
         status, detail = pc.prepare(self.repo, self.wt, "e" * 40, 99)
@@ -4543,6 +4571,15 @@ class ApprovedFirst(StateCase):
             self.assertEqual(pc.armed_prs(heads), frozenset({1}))
         with mock.patch.object(pc, "ARMED_LABEL", None):
             self.assertEqual(pc.armed_prs(heads), frozenset())
+
+    def test_an_armed_label_counts_only_on_a_head_it_went_on_after(self):
+        # agent-forge #665: `fresh` is fresh_armed's set of head shas.
+        heads = [(1, SHA_A, "o/r", False, "a", ["Review:armed"]),
+                 (2, SHA_B, "o/r", False, "b", ["Review:armed"])]
+        with mock.patch.object(pc, "ARMED_LABEL", "Review:armed"):
+            self.assertEqual(pc.armed_prs(heads, frozenset({SHA_B})),
+                             frozenset({2}))
+            self.assertEqual(pc.armed_prs(heads, frozenset()), frozenset())
 
     def test_only_a_reviewer_agents_approval_counts(self):
         run = self.reviews({1: [self.REVIEWER], 2: ["someone"], 3: []})

@@ -379,7 +379,10 @@ head of the same pull request has had no final `vm/build-and-test`
 status, or an unfinished `ci` run, for `STALL_AFTER`, the tick prints a
 `STALLED` line and exits 2. It doesn't hand the pull request back,
 since the author can't fix a stuck check, and the pull request stays
-first in the queue. A write GitHub goes on refusing on the same head
+first in the queue. One that the tick's trains left out says why
+(`train_waits`, such as "every train is full") and to look at the
+trains, since the build check has nothing to run for it then
+(agent-forge #708). A write GitHub goes on refusing on the same head
 for `STALL_AFTER` is `STALLED` too, with the latest refusal quoted; it
 stays first, since the author can't fix the Merger's access either, and
 the line says to look at that access only when GitHub refused it so
@@ -1192,7 +1195,8 @@ STALL_ALERT_NAME = "stall-alert.json"
 # `merge.test_ahead`: whether the next pull requests' commits are
 # predicted for the build check to test ahead, and how many behind the
 # one acted on. The predictions are local commits under AHEAD_REF<k>,
-# with a fixed identity and date so the same inputs give the same SHA.
+# with a fixed identity, dated by their inputs (`ahead_date`), so the
+# same inputs give the same SHA.
 DEFAULT_AHEAD_DEPTH = config.DEFAULT_AHEAD_DEPTH
 TEST_AHEAD = False
 AHEAD_DEPTH = DEFAULT_AHEAD_DEPTH
@@ -1225,6 +1229,11 @@ WAIT_RUNS = 6
 # merged as a train when green. The search then stays on its base; its
 # green members are cut again on the new tip when it ends.
 BYPASS_SEARCH = False
+# merge.test_ahead.urgent_spare (designs/0070): an urgent pull request
+# that waits because every train is full rides a spare train, cut on the
+# last train's top, rather than waiting for a train to land and then a
+# whole run of its own. No started train is cut again for it.
+URGENT_SPARE = False
 # The bypass train's predictions, as AHEAD_REF's are the search's.
 BYPASS_REF = "refs/agent-forge-merger/bypass/"
 # merge.test_ahead.window (designs/0056 item 4): {"floor", "grow",
@@ -1688,7 +1697,7 @@ def configure(project):
     global RERUN_LABEL, TRAINS, TRAINS_WITHIN, GATED, OWN_HEAD_GREEN
     global TRAIN_MERGE, TRAIN_BRANCH, STALL_RUN_FACTOR, LAYERS_OWN_GREEN
     global AREA_GENERAL
-    global LEFT_TOP_COVERS, BYPASS_SEARCH
+    global LEFT_TOP_COVERS, BYPASS_SEARCH, URGENT_SPARE
     global OWN_GREEN_TO_BOARD, APPROVAL
     global GATE_TIER, HEAD_CONTEXT, STEP_TIERS, GREENS_FILE
     global TRAIN_GATED, TOPS_BRANCH, TRAIN_WAIT
@@ -1777,6 +1786,7 @@ def configure(project):
     TRAIN_MERGE = (ahead or {}).get("train_merge") is True
     LEFT_TOP_COVERS = (ahead or {}).get("left_top_covers") is not False
     BYPASS_SEARCH = (ahead or {}).get("bypass_search") is True
+    URGENT_SPARE = (ahead or {}).get("urgent_spare") is True
     LAYERS_OWN_GREEN = (ahead or {}).get("layers_need_own_green") \
         is not False
     OWN_GREEN_TO_BOARD = (ahead or {}).get("own_green_to_board") \
@@ -2104,14 +2114,21 @@ def blockers_of(pr):
 
 def parse_defer(value):
     """A `Defer-until:` value as an aware datetime, or None if it is not
-    one of DEFER_FORMATS. A value without a zone is UTC."""
-    for fmt in DEFER_FORMATS:
-        try:
-            when = datetime.datetime.strptime(value.replace("Z", "+0000"), fmt)
-        except ValueError:
-            continue
-        return when if when.tzinfo else when.replace(
-            tzinfo=datetime.timezone.utc)
+    one of DEFER_FORMATS. A value without a zone is UTC. Words after the
+    time are a note and are ignored ("2026-12-03T12:00Z (waits for #635)"):
+    the whole value is tried first, then its first word, so a line read
+    one way here and another by a project's own tools never differs on
+    whether it holds (the Router nagged under such a line, 12-02)."""
+    words = value.split()
+    for candidate in [value] + words[:1]:
+        for fmt in DEFER_FORMATS:
+            try:
+                when = datetime.datetime.strptime(
+                    candidate.replace("Z", "+0000"), fmt)
+            except ValueError:
+                continue
+            return when if when.tzinfo else when.replace(
+                tzinfo=datetime.timezone.utc)
     return None
 
 
@@ -4136,6 +4153,19 @@ def where_to_look():
         if CI_WORKFLOW else "")
 
 
+def stall_look(stalled):
+    """Where a stall on `stalled` is looked into: the trains, when the
+    tick's trains left it out (`train_wait`, the record's `train_waits`
+    for it; agent-forge #708: an urgent one waited most of an hour on
+    "every train is full", and STALLED sent people to a build check
+    that was fine), else `where_to_look`."""
+    wait = stalled.get("train_wait")
+    if wait:
+        return ("the trains: it is in none (%s), so the build check has "
+                "nothing to run for it until it boards" % wait)
+    return where_to_look()
+
+
 def short(sha):
     return (sha or "?")[:12]
 
@@ -4208,7 +4238,7 @@ def stall_text(stalled, reason=None, batch=None):
                 % (stalled["minutes"], ": " + reason if reason else "",
                    "it is in the Merger's batch %s, whose top `%s` the "
                    "build check runs for it: " % (batch[0], batch[1][:10])
-                   if batch else "", where_to_look()))
+                   if batch else "", stall_look(stalled)))
     if stalled.get("handed_back"):
         then = ("It has gone back to its author, and the queue moves past "
                 "it.")
@@ -6172,13 +6202,33 @@ def tell_undated(state_dir, github, prs, undated, live):
     return told
 
 
-def ahead_env():
-    """The environment for a prediction's commits: AHEAD_IDENTITY and
-    AHEAD_DATE, so that the same inputs give the same commit."""
+def ahead_date(repo, commits, run=sh):
+    """The date for a prediction's commit made from `commits` (only
+    commits its SHA already depends on, such as its parents): the
+    newest of their committer dates, so the same inputs still give
+    the same commit. A train that
+    lands fast-forwards the default branch onto these commits, so a
+    fixed date put hundreds of them on main dated 2000, outside every
+    date range a search asks for. AHEAD_DATE when none can be read."""
+    commits = [c for c in commits if c]
+    if repo and commits:
+        got = run(["git", "-C", repo, "show", "-s", "--format=%ct"]
+                  + commits)
+        stamps = [int(x) for x in (got.stdout or "").split() if x.isdigit()]
+        if got.returncode == 0 and len(stamps) == len(commits):
+            return "@%d +0000" % max(stamps)
+    return AHEAD_DATE
+
+
+def ahead_env(repo=None, commits=(), run=sh):
+    """The environment for a prediction's commits: AHEAD_IDENTITY, and
+    `ahead_date` of `commits`, so that the same inputs give the same
+    commit."""
     name, email = AHEAD_IDENTITY
+    date = ahead_date(repo, commits, run)
     return dict(os.environ, GIT_AUTHOR_NAME=name, GIT_AUTHOR_EMAIL=email,
                 GIT_COMMITTER_NAME=name, GIT_COMMITTER_EMAIL=email,
-                GIT_AUTHOR_DATE=AHEAD_DATE, GIT_COMMITTER_DATE=AHEAD_DATE)
+                GIT_AUTHOR_DATE=date, GIT_COMMITTER_DATE=date)
 
 
 def restacked_tree(repo, base, head, lower, run=sh):
@@ -6201,7 +6251,8 @@ def restacked_tree(repo, base, head, lower, run=sh):
             return None, "git"
         made = run(["git", "-C", repo, "commit-tree", "--no-gpg-sign",
                     merged.stdout.split()[0], "-p", head, "-p", lower, "-m",
-                    "forge-merger: restack ahead"], env=ahead_env())
+                    "forge-merger: restack ahead"],
+                   env=ahead_env(repo, [head, lower], run))
         layer = (made.stdout or "").strip()
         if made.returncode != 0 or len(layer) != 40:
             return None, "git"
@@ -6418,7 +6469,11 @@ def predict_one(repo, parent, pr, restacks=None, run=sh, graph=None):
     tree = restacked or merged.stdout.split()[0]
     made = run(["git", "-C", repo, "commit-tree", "--no-gpg-sign", tree,
                 "-p", parent, "-m", "forge-merger: #%d ahead"
-                % pr["number"]], env=ahead_env())
+                % pr["number"]],
+               # Dated by its parent alone, as its SHA must depend on
+               # the tree and parent only: a member that pushes the
+               # same tree again keeps its prediction and its run.
+               env=ahead_env(repo, [parent], run))
     sha = (made.stdout or "").strip()
     if made.returncode != 0 or len(sha) != 40:
         return None, "git"
@@ -6427,7 +6482,8 @@ def predict_one(repo, parent, pr, restacks=None, run=sh, graph=None):
         made = run(["git", "-C", repo, "commit-tree", "--no-gpg-sign",
                     tree, "-p", graph, "-p", head, "-m",
                     "forge-merger: #%d ahead, with its head"
-                    % pr["number"]], env=ahead_env())
+                    % pr["number"]],
+                   env=ahead_env(repo, [graph, head], run))
         joined = (made.stdout or "").strip()
         if made.returncode != 0 or len(joined) != 40:
             return None, "git"
@@ -6685,7 +6741,7 @@ def cut_trains(repo, main_tip, carriages, last, heads, open_numbers,
                trains=None, red=frozenset(), restacks=None, run=sh,
                files=None, note=None, force_merges=True, started=None,
                acting=None, length=None, unreviewed=frozenset(),
-               live_main=None, scoped=None):
+               live_main=None, scoped=None, spare=False):
     """designs/0047: (entries, sizes, events) for the trains this tick,
     end to end from `main_tip`: the predictions as `predict_ahead` makes
     them, each with `train` (its train's place) and `carriage` (its
@@ -6749,7 +6805,16 @@ def cut_trains(repo, main_tip, carriages, last, heads, open_numbers,
     `scoped(pr)` (designs/0057 §5), when given, says whether `pr` is in
     the scope of an instance that checks trains (`train_scope`): each
     new train's carriages are then ordered with those that have no such
-    member first (`out_of_scope_first`)."""
+    member first (`out_of_scope_first`).
+
+    4. With `spare` (merge.test_ahead.urgent_spare, designs/0070), when
+       every train is full and urgent pull requests still wait for one,
+       they ride one more train, a spare, cut on the last train's top
+       (their stacks with them, in the queue's order; those that rode it
+       last time first, so its run isn't spent by a newcomer). It is no
+       train that counts against `trains`, and no train is cut again
+       for it. Its place is `note["spare"]`. When a train ahead lands,
+       it is the last of the trains `last` cut and is kept as any is."""
     trains = AHEAD_BATCHES if trains is None else trains
     # designs/0056 item 4: new trains are cut at `length` (the window),
     # AHEAD_BATCH without one; trains already cut keep theirs.
@@ -6822,7 +6887,20 @@ def cut_trains(repo, main_tip, carriages, last, heads, open_numbers,
         and e.get("on") is not None}
     for e in (e for t in prior for c in t for e in c):
         was[e.get("pr")], before = before, e.get("sha")
-    for k, train in enumerate(prior[:trains]):
+    # designs/0070: the spare train `last` cut, while every train is
+    # still ahead of it. Once one has landed it is within `trains`, and
+    # kept below as an ordinary train.
+    spare_was = [e.get("pr") for c in prior[trains] for e in c] \
+        if spare and len(prior) > trains else []
+    kept_n = trains
+    if spare_was and any(all(e.get("pr") not in by_number
+                             and e.get("pr") not in open_numbers
+                             for c in t for e in c)
+                         for t in prior[:trains]):
+        # A train ahead has landed: the spare is a train like any, and
+        # its run is kept, as a train's is.
+        kept_n, spare_was = trains + 1, []
+    for k, train in enumerate(prior[:kept_n]):
         start, departed = len(entries), 0
         for carriage in train:
             # What leaves takes the layers on it with it, and only them:
@@ -7054,6 +7132,24 @@ def cut_trains(repo, main_tip, carriages, last, heads, open_numbers,
             parent, graph = entries[-1]["sha"], entries[-1].get("graph")
         sizes.append(len(entries) - start)
         cut.append(entries[start:])
+    if spare and trains and len(sizes) >= trains:
+        made = spare_train(repo, parent, graph, carriages, used, behind,
+                           waits, red, unreviewed, acting, spare_was,
+                           length, len(sizes), restacks, run)
+        if made:
+            if note is not None:
+                note["spare"] = len(sizes)
+            numbers = [e["pr"] for e in made]
+            if numbers != spare_was:
+                events.append(("spare", "SPARE %d: %s; every train is "
+                               "full, so it rides a spare train on train "
+                               "%d's top" % (
+                                   len(sizes) + 1, " ".join(
+                                       "#%d" % n for n in numbers),
+                                   len(sizes))))
+            entries += made
+            used.update(numbers)
+            sizes.append(len(made))
     if note is not None:
         boarded = {e["pr"] for e in entries}
         for n in by_number:
@@ -7065,6 +7161,53 @@ def cut_trains(repo, main_tip, carriages, last, heads, open_numbers,
             train[0]["train"] + 1, " ".join(
                 "#%d" % e["pr"] for e in train))))
     return entries, sizes, events
+
+
+def spare_train(repo, parent, graph, carriages, used, behind, waits, red,
+                unreviewed, acting, was, length, place, restacks=None,
+                run=sh):
+    """designs/0070: the entries of a spare train cut on `parent` (the
+    last train's top, `graph` its history, as `predict_one` takes it),
+    at train `place`: the urgent carriages of `carriages` (the queue's,
+    in its order) none of whose members boarded (`used`) or waits for
+    anything but room in a train (`waits`, `behind`), none red, none whose
+    resolution waits for its review, nor the one the Merger acts on.
+    Those in `was` (last time's spare) go first, in its order. A layer
+    that won't merge stays behind with the layers on it, as in a train.
+    Carriages are added up to `length`; a longer stack goes alone."""
+    order = {n: k for k, n in enumerate(was)}
+    pool = [c for c in carriages if c and urgent(c[0])]
+    pool.sort(key=lambda c: (c[0]["number"] not in order,
+                             order.get(c[0]["number"], 0)))
+    made, top, top_graph = [], parent, graph
+    for carriage in pool:
+        numbers = {pr["number"] for pr in carriage}
+        members = [pr for pr in carriage if pr["number"] not in used]
+        if not members or numbers & (set(behind) | set(red)
+                                     | set(unreviewed)) \
+                or acting in numbers or not str(waits.get(
+                    members[0]["number"], "no room")).startswith(
+                    ("no room", "touches a file")):
+            # Only one that waits for room rides: any other wait (a
+            # conflict, its review) is its own, and a spare won't end it.
+            continue
+        if made and len(made) + len(members) > length:
+            break
+        bases = carriage_bases(carriage)
+        failing = set()
+        for pr in members:
+            if pr["number"] in failing:
+                continue
+            entry, _failed = predict_one(repo, top, pr, restacks, run,
+                                         top_graph)
+            if entry is None:
+                failing |= {pr["number"]} | stacked_on(pr["number"], bases)
+                continue
+            entry.update(train=place, carriage=members[0]["number"],
+                         on=bases.get(pr["number"]))
+            made.append(entry)
+            top, top_graph = entry["sha"], entry.get("graph")
+    return made
 
 
 def out_of_scope_first(repo, base, graph, made, by_number, scoped,
@@ -7167,11 +7310,11 @@ def top_place(top):
 def top_commit(repo, top, run=sh):
     """The commit published for a train's top: its top's tree on its
     base, with `top_message`, made as a prediction is (AHEAD_IDENTITY,
-    AHEAD_DATE), so the same train gives the same commit tick after
+    `ahead_date`), so the same train gives the same commit tick after
     tick and is pushed once. None when git fails."""
     made = run(["git", "-C", repo, "commit-tree", "--no-gpg-sign",
                 top["tree"], "-p", top["base"], "-m", top_message(top)],
-               env=ahead_env())
+               env=ahead_env(repo, [top["base"]], run))
     sha = (made.stdout or "").strip()
     return sha if made.returncode == 0 and len(sha) == 40 else None
 
@@ -7780,7 +7923,7 @@ def trains_gone(last, open_numbers):
     return whole
 
 
-def train_batches(entries, sizes, verdict, fold=None):
+def train_batches(entries, sizes, verdict, fold=None, spare=None):
     """designs/0047: (size, red, later) for trains as `batch_size` and
     `later_batches` give them for batches: the first train's size, that
     size again when its top is red (else None), and the trains after it
@@ -7791,7 +7934,8 @@ def train_batches(entries, sizes, verdict, fold=None):
     whatever their own tops say. `fold(n)`, when given, says whether the
     first `n` entries may be folded so (designs/0057: not while one of
     them waits for an instance's verdict on its own train's top, which
-    folding would take away)."""
+    folding would take away). `spare`, the place in `sizes` of a spare
+    train (designs/0070), marks it `"spare": true` in `later`."""
     if not sizes or sizes[0] > len(entries):
         # Fixed trains longer than what is left (a member handed back
         # since they were cut): none of them holds; the next cut says.
@@ -7812,12 +7956,14 @@ def train_batches(entries, sizes, verdict, fold=None):
             size, first = at, k + 1
     red = size if verdict(entries[size - 1]["tree"]) is False else None
     later, at = [], size
-    for n in sizes[first:] if red is None else ():
+    for k, n in enumerate(sizes[first:] if red is None else (), first):
         if at + n > len(entries):
             break
         later.append({"size": n, "trees": [e["tree"] for e in
                                            entries[at:at + n]],
                       "fixed": True})
+        if spare is not None and k == spare:
+            later[-1]["spare"] = True
         if verdict(entries[at + n - 1]["tree"]) is False:
             break
         at += n
@@ -12254,7 +12400,7 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
                 unreviewed=frozenset(UNREVIEWED), live_main=main_tip,
                 scoped=(lambda pr: bool(train_scope(
                     repo, pr, main_tip, gated_files, run)))
-                if TRAIN_GATED else None)
+                if TRAIN_GATED else None, spare=URGENT_SPARE)
             files, note = {}, {}
             red_top = False
             if TELL_BOARDED and TRAINS == "live" and not searching \
@@ -12366,6 +12512,9 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
                 if note.get("urgent_cut"):
                     said_ahead["urgent_cut"] = note["urgent_cut"]
                 record["trains"] = train_lists(entries, sizes)
+                if note.get("spare") is not None:
+                    # designs/0070: the last of them is a spare train.
+                    record["spare"] = True
                 if note.get("waits"):
                     # Why each that didn't board waits (2026-11-12: four
                     # waited an hour, and nothing said why).
@@ -12524,7 +12673,7 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
                 size, red, later = train_batches(
                     entries, sizes, verdict, instance_fold(
                         repo, entries, prs, main_tip, gated_files, run)
-                    if TRAIN_GATED else None) \
+                    if TRAIN_GATED else None, note.get("spare")) \
                     if sizes is not None else batch_size(
                         entries, (last or {}).get("batch"), verdict,
                         (last or {}).get("later") or (), urgents) + (None,)
@@ -12600,6 +12749,10 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
                         " (%s)" % d["result"] if "result" in d else "")
         for d in record["decisions"]) or "nothing to do"))
     stalled = record.get("stalled")
+    wait = (record.get("train_waits") or {}).get(str((stalled or {}).get(
+        "pr")))
+    if stalled and wait and "refused" not in stalled:
+        stalled["train_wait"] = wait
     if stalled and "refused" in stalled:
         out("STALLED: GitHub has refused the Merger's write to #%d at %s "
             "for %d minutes, most recently %s. %s; %s" % (
@@ -12613,7 +12766,7 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
         out("STALLED: #%d has waited %d minutes on %s: %s. It stays "
             "first in the queue and is not handed back; look at %s" % (
                 stalled["pr"], stalled["minutes"], stalled["head"][:10],
-                waiting["reason"], where_to_look()))
+                waiting["reason"], stall_look(stalled)))
     if live and STALL_ALERT:
         tell_stall(state_dir, github, stalled, record["decisions"], when,
                    send, out, (waiting or {}).get("reason"))

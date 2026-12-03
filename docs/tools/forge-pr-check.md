@@ -57,7 +57,7 @@ for the memory limit and CPU weight, and, with
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `--post` | off | Post each verdict as the commit status, as `checks.poster`'s App. Without it nothing is written to GitHub. Only a posting tick acts on `labels.rerun`, `checks.step_alert`, `checks.main_red_issue` and `checks.red_comment`. |
+| `--post` | off | Post each verdict as the commit status, as `checks.poster`'s App. Without it nothing is written to GitHub. Only a posting tick acts on `labels.rerun`, `checks.step_alert`, `checks.main_red_issue` and `checks.red_comment`, and only one sends `checks.write_refused_alert`'s messages. |
 | `--worker SHA` | none: a tick | Check SHA now, in this process. Needs `--pr`. |
 | `--pr N` | none | With `--worker`: the pull request SHA heads. `0` for the default branch's head (the default with `--main`). |
 | `--slot K` | `1` | With `--worker`: the slot to run in. `0` is the fast lane. |
@@ -83,6 +83,7 @@ for the memory limit and CPU weight, and, with
 | `FORGE_QUIET_DIR` | Overrides `quiet.dir`, for a host where it can't exist. |
 | `FORGE_STATE_DIR`, `XDG_STATE_HOME` | Where state directories live ([Where state lives](../config.md#where-state-lives)). |
 | `FORGE_GITHUB_API` | The GitHub API base used to mint the poster's token. |
+| `FORGE_ROUTER_RELAY` | Overrides `relay.url` for `checks.write_refused_alert`'s messages. |
 | `FORGE_INSTALL_LOCK_FD` | Set by `forge-cron-run`: the installation's lock, handed on to each worker so a run never spans two releases. |
 
 A step gets the host's environment less `GH_TOKEN`, `GITHUB_TOKEN`,
@@ -112,6 +113,7 @@ every `FORGE_` variable and `checks.drop_env`, plus the variables in
   `first_authors`), `machinery`, `key_dir` ([Keys](../config.md#keys)).
 * **`labels`**: `urgent`, `rerun` and `owner_prefix`.
 * **`quiet`**: `dir`, read for live holds.
+* **`relay`**: `url` and `token_file`, only with `checks.write_refused_alert`.
 * **`nightly`**: through `forge-nightly`'s state, which pull requests
   fix a red nightly.
 
@@ -151,6 +153,9 @@ for `labels.rerun`, `main_red_issue`, `step_alert` and `red_comment`.
    no slot is free or nothing can start (`STARTED`, `STARTED-AHEAD`,
    `STARTING`, `IDLE`).
 7. With `step_alert` and `--post`, judges whether any step got slower.
+8. With `write_refused_alert` and `--post`, messages its agents if
+   GitHub has refused the poster's writes for too long, or works again
+   after doing so (see Reports and labels).
 
 ### The order heads start in
 
@@ -328,6 +333,14 @@ records `retried`.
 * **`step_alert`** opens an issue when a step gets slower (`FILED`),
   and closes it when it is back (`CLOSED`). A refused write is
   `REPORT-FAILED`, tried again next time.
+* **`write_refused_alert`** counts every write GitHub refuses with
+  HTTP 401 or 403, from the tick and its workers alike, and messages
+  its agents through the relay once they have gone on for
+  `after_minutes` with no write taken (`WRITE-REFUSED-TOLD`), again
+  every `retell_minutes`, and once when a write is taken again
+  (`WRITES-WORK-TOLD`). It is how a poster that lost a permission is
+  noticed: the refusals are otherwise only lines in the log, and
+  commit statuses, which need another permission, may still post.
 
 Its comments on a pull request (`red_comment`, and the refusal of a
 second `labels.rerun` on one head) start with a `Not-a-review` line, so
@@ -422,7 +435,14 @@ its `results` only when the poster's App's newest final status on the
 head, in the record's context, agrees with it (`success` for green),
 and its `tree` is the head's here (merged with the record's `base`,
 with `merge_default`), the head fetched if it must be; it is logged
-`RECORD #<pr> <sha> from <host>` and the head leaves the queue.
+`RECORD #<pr> <sha> from <host>` and the head leaves the queue. A
+`VERDICT` line follows it in `verdicts.log`, as the helper's run would
+have written it here, ending ` host=<helper>` (agent-forge #703), so
+`forge-stats` and `forge-flow` count the helper's runs: `waited=` is
+from when the head began to wait here to the helper's start, `ran=`
+the helper's run time, and a conflict's line is a conflict's. The
+taken record keeps `helper`, the host's name, which `forge-stats`
+splits the CPU time by.
 Otherwise it is `RECORD-REFUSED`, with why, and not asked about again.
 A helper's running heads are marked `claimed` here until their lease
 lapses, from the ref's commit date, and kept as `helper_running` in
@@ -456,10 +476,14 @@ In the state directory (`--state-dir`):
 | `tracer` | The `preload` tracer, built here. |
 | `approved.json` | Reviews read for `approved_first`. |
 | `scope.json` | An instance's files per pull request. |
+| `write-refused.json`, `write-refused.json.lock` | With `checks.write_refused_alert`: the current run of refused writes (first time, count, the latest's kind, status and message, when it was told) and a pending "writes work again". |
 
 It reads the Merger's `next.json` and `ahead.json` (`--merger-dir`),
 `forge-nightly`'s state and the quiet holds. A tick's own output goes
-to `~/cron-logs/forge-pr-check.log` through `forge-cron-run`.
+to `~/cron-logs/forge-pr-check.log` through `forge-cron-run`; there,
+its `STARTED`, `RUNNING` and `PLACED` lines, of every kind
+(`STARTED-QUICK` and so on), begin with the time they were written,
+as a `verdicts.log` line does (agent-forge #703).
 
 ## Exit status
 

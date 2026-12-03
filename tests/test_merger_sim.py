@@ -506,3 +506,87 @@ class Rules(unittest.TestCase):
         self.assertEqual(
             [l.split(" ", 1)[1] for l in self.sim.monitor.broken],
             ["rule 3: #1 boarded with vm/mac not yet green on its change"])
+
+
+class UrgentSpare(unittest.TestCase):
+    """designs/0070: with merge.test_ahead.urgent_spare, an urgent pull
+    request that waits because every train is full rides a spare train
+    on the last train's top. It merges after every train ahead, never
+    before; a red train ahead spends it; nothing changes without the key
+    or without an urgent one waiting."""
+
+    # Two full trains of four, and #9, urgent, a few minutes after
+    # they were cut.
+    TRAINS = [(0, "open", (n,)) for n in range(1, 9)]
+    URGENT = [(8, "open", (9, None, False, False, True))]
+
+    def simulate(self, scenario, spare=None, **check):
+        ahead = {"train_merge": True}
+        if spare is not None:
+            ahead["urgent_spare"] = spare
+        m = ms.load_merger()
+        m.configure(ms.project({"own_head_green": False}, **ahead))
+        said = []
+        with tempfile.TemporaryDirectory() as root:
+            sim = ms.Sim(m, root, scenario, minutes=20, later_first=0,
+                         slots=8, **check)
+            read = sim.check.ahead
+
+            def ahead_json():
+                # Every spare train ahead.json said, as the build check
+                # read it.
+                path = os.path.join(sim.check.merger_dir, "ahead.json")
+                if os.path.exists(path):
+                    with open(path) as handle:
+                        later = json.load(handle).get("later") or []
+                    said.extend(b for b in later if b.get("spare"))
+                return read()
+            sim.check.ahead = ahead_json
+            got = sim.run(200)
+            merges = [(x["pr"], x["at"]) for x in sim.world.merges]
+        self.assertEqual(got.broken, [], figures(got))
+        return got, dict(merges), said
+
+    def test_it_merges_after_the_trains_ahead_and_sooner(self):
+        scenario = self.TRAINS + self.URGENT
+        got, at, said = self.simulate(scenario, True, own_minutes=4)
+        before, at_before, _ = self.simulate(scenario, False, own_minutes=4)
+        lines = "\n".join(got.lines)
+        self.assertIn("TRAIN-SPARE 3: #9; every train is full", lines)
+        self.assertTrue(said and all(b["spare"] is True for b in said))
+        self.assertEqual(got.merged, 9, figures(got))
+        # Never before a train ahead of it.
+        self.assertGreaterEqual(at[9], max(at[n] for n in range(1, 9)))
+        # Its run was on the trains' tops, so it went in sooner than
+        # when it waited for a train of its own.
+        self.assertLess(at[9], at_before[9], lines)
+        self.assertNotIn("SPARE", "\n".join(before.lines))
+
+    def test_a_red_train_ahead_spends_it(self):
+        # #8, the second train's top, is red: the spare's tree has it,
+        # so #9 never merges on that run, but after the trains, on one
+        # of its own, as without the key.
+        scenario = [(0, "open", (n, None, False, n == 8))
+                    for n in range(1, 9)] + self.URGENT
+        got, at, _ = self.simulate(scenario, True)
+        _, at_before, _ = self.simulate(scenario, False)
+        self.assertIn("TRAIN-SPARE 3: #9", "\n".join(got.lines))
+        self.assertNotIn(8, at)
+        self.assertGreater(at[9], max(at[n] for n in range(1, 8)))
+        self.assertEqual(at, at_before)
+
+    def test_it_is_off_by_default(self):
+        scenario = self.TRAINS + self.URGENT
+        got, at, said = self.simulate(scenario)
+        _, at_off, _ = self.simulate(scenario, False)
+        self.assertFalse(any("SPARE" in l for l in got.lines))
+        self.assertEqual(said, [])
+        self.assertEqual(at, at_off)
+
+    def test_without_an_urgent_one_waiting_there_is_no_spare(self):
+        scenario = self.TRAINS + [(8, "open", (9,))]
+        got, at, said = self.simulate(scenario, True)
+        _, at_off, _ = self.simulate(scenario, False)
+        self.assertFalse(any("SPARE" in l for l in got.lines))
+        self.assertEqual(said, [])
+        self.assertEqual(at, at_off)

@@ -190,6 +190,7 @@ TEST_AHEAD = {"depth": int, "max_age_hours": int, "spare_slots_only": bool,
               "own_green_to_board": bool, "left_top_covers": bool,
               "search_cuts": int, "window": dict,
               "bypass_search": bool, "wait_runs": int,
+              "urgent_spare": bool,
               "blocked_by": bool}
 TRAINS = ("dry-run", "live", "off")
 # agent-forge #454: the most prefixes a red batch's search runs at once.
@@ -231,7 +232,8 @@ CHECKS = {"context": str, "poster": str, "steps": list, "caches": dict,
           "gate": bool, "flake_issue": dict, "order": str, "quick": dict,
           "main_paths": bool, "reviewed_heads": (bool, dict),
           "tier": str, "train_wait_minutes": int, "helpers": dict,
-          "merge_only": dict, "lower_layers_first": bool}
+          "merge_only": dict, "lower_layers_first": bool,
+          "write_refused_alert": dict}
 # checks.helpers (designs/0066): helper hosts that run heads from the
 # home host's queue. `hosts` maps a hostname to its own resources.
 HELPERS = {"lease_minutes": int, "renew_minutes": int, "toolchain": list,
@@ -261,6 +263,10 @@ SIDE_BY_SIDE = {"max_steps": int}
 # checks.step_alert (designs/0019): an issue when a step gets slower.
 STEP_ALERT = {"growth": (int, float), "min_seconds": int, "window_days": int,
               "min_runs": int, "labels": list, "owner": str}
+# checks.write_refused_alert (agent-forge #707): whom the build check
+# messages when GitHub goes on refusing its writes.
+WRITE_REFUSED_ALERT = {"tell": list, "after_minutes": int,
+                       "retell_minutes": int}
 # checks.instances (designs/0021): more instances of the check, each on
 # its own host with its own context and steps. A block's keys come from
 # the block alone (OWN), from the block or else `checks` (INHERITED),
@@ -306,7 +312,8 @@ INSTANCE_INHERITED = ("slots", "memory_max", "cpu_weight", "cpu_quota",
                       "red_comment", "max_wait_minutes", "host_fault_text",
                       "cache_fault_text", "cache_fault_crash",
                       "step_alert", "cpu_share",
-                      "side_by_side", "warm", "approved_first", "order")
+                      "side_by_side", "warm", "approved_first", "order",
+                      "write_refused_alert")
 INSTANCE_BLOCK_ONLY = ("depends", "tracer", "depends_minutes", "fast_lane",
                        "reuse", "fresh", "main", "main_red_issue")
 INSTANCE_CHECKS_ONLY = ("first_authors", "merger_first",
@@ -344,9 +351,10 @@ SIZE_RE = re.compile(r"^[1-9][0-9]*[KMGT]?$")
 # checks.fast_lane: a slot for heads whose chosen steps are cheap.
 FAST_LANE = {"max_seconds": int}
 # checks.quick (designs/0055): a quick check on every pull request's
-# head, its own context and slots; checks.steps[].tier says which runs
-# run each step.
-QUICK = {"context": str, "slots": int}
+# head, its own context and slots, and whether a quick run stops at its
+# first red step (designs/0069); checks.steps[].tier says which runs run
+# each step.
+QUICK = {"context": str, "slots": int, "stop_on_red": bool}
 # checks.merge_only (designs/0067): the steps a clean merge of the
 # default branch onto a green head runs.
 MERGE_ONLY = {"steps": list}
@@ -1355,6 +1363,24 @@ def _check_step_alert(alert, data, problems, where):
         problems.append("%s.owner %r is not an agent" % (where, owner))
 
 
+def _check_write_refused_alert(alert, data, problems, where):
+    """checks.write_refused_alert (agent-forge #707): only agents can be
+    told, as with merge.stall_alert, and at least one must be."""
+    if not _fields(where, alert, WRITE_REFUSED_ALERT, problems):
+        return
+    tell = alert.get("tell")
+    if not tell:
+        problems.append("%s.tell must name at least one agent" % where)
+    elif isinstance(tell, list):
+        for name in tell:
+            if not isinstance(name, str) or name not in (
+                    data.get("agents") or {}):
+                problems.append("%s.tell: %r is not an agent" % (where, name))
+    for key in ("after_minutes", "retell_minutes"):
+        if _is(alert.get(key), int) and alert[key] < 1:
+            problems.append("%s.%s must be at least 1" % (where, key))
+
+
 def _check_flake_issue(flake, data, problems, where):
     """checks.flake_issue (agent-forge #287): its labels are label
     names, its owner an agent, and it needs merge.test_ahead.retry_red,
@@ -1477,6 +1503,9 @@ def _check_checks(checks, data, problems, where="checks"):
     if isinstance(checks.get("step_alert"), dict):
         _check_step_alert(checks["step_alert"], data, problems,
                           where + ".step_alert")
+    if isinstance(checks.get("write_refused_alert"), dict):
+        _check_write_refused_alert(checks["write_refused_alert"], data,
+                                   problems, where + ".write_refused_alert")
     if isinstance(checks.get("flake_issue"), dict):
         _check_flake_issue(checks["flake_issue"], data, problems,
                            where + ".flake_issue")
@@ -2015,6 +2044,24 @@ def _check_test_ahead(ahead, checks, problems):
             problems.append("%s.bypass_search needs hand_back_red_suspect: "
                             "a search it ends early hands back the one "
                             "found red" % where)
+    if ahead.get("urgent_spare") is True:
+        # designs/0070: a spare train rides behind live trains (`ahead`
+        # is as it applies, defaults included).
+        if ahead.get("trains") != "live":
+            problems.append("%s.urgent_spare needs trains \"live\": the "
+                            "spare train rides behind the trains" % where)
+        # Until the build check knows a spare top (designs/0070 step 2)
+        # it runs it as any later batch's: in a slot train_slots keeps
+        # for the trains' tops, or before a waiting head with
+        # later_first; either way the trains ahead would lose by it.
+        batches = ahead.get("batches", DEFAULT_AHEAD_BATCHES)
+        if _is(ahead.get("train_slots"), int) and ahead["train_slots"] > 0 \
+                or _is(ahead.get("later_first"), int) and _is(batches, int) \
+                and ahead["later_first"] >= batches:
+            problems.append("%s.urgent_spare needs train_slots 0 and "
+                            "later_first below batches until the build "
+                            "check runs a spare top only in a free full "
+                            "slot (designs/0070 step 2)" % where)
     if _is(ahead.get("later_first"), int) and ahead["later_first"] < 0:
         problems.append("%s.later_first must be at least 0" % where)
     if _is(ahead.get("wait_runs"), int) and ahead["wait_runs"] < 1:

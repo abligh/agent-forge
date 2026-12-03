@@ -460,7 +460,9 @@ host `hosts` still names, when it has moved. A record is taken into
 newest final status on the head in its context agrees with it, and
 its `tree` is the head's in this object store (with `base`, the merge
 `merge_default` makes), the head fetched if missing: `RECORD #<pr>
-<sha> from <host>`, and the head leaves the queue. Otherwise
+<sha> from <host>`, then the `VERDICT` line its run would have
+written here, ending ` host=<host>` (agent-forge #703), and the head
+leaves the queue. Otherwise
 `RECORD-REFUSED`, remembered per ref so it isn't asked again. A
 helper's running heads are marked `claimed` until the ref's commit
 date plus a lease, and kept as `helper_running`, which the Merger's
@@ -1277,6 +1279,9 @@ ARMED_LABEL = None
 APPROVED_FRESH = datetime.timedelta(minutes=5)
 APPROVED_MAX_CALLS = 30
 APPROVED_FILE = "approved.json"
+# When each open head was first seen, and which armed heads had the
+# label put on after that (#665).
+ARMED_FILE = "armed.json"
 # checks.instances.<name>.reviewed_heads (designs/0064): whether the
 # instance runs a head only once its pull request is released (approved
 # by a reviewer agent, armed, or asked for early), and the block's
@@ -1361,6 +1366,9 @@ FAST_LANE_S = None
 QUICK_CONTEXT = None
 DEFAULT_QUICK_SLOTS = 1
 QUICK_SLOTS = 0
+# checks.quick.stop_on_red (designs/0069): a quick run stops at its
+# first red step, as a prediction's does with merge.test_ahead's.
+QUICK_STOP_ON_RED = False
 # A quick slot's number: QUICK_SLOT + 1 for the first, and so on.
 QUICK_SLOT = 1000
 # Each step's checks.steps[].tier, "head", "train" or "both": a quick run
@@ -1446,6 +1454,28 @@ STEP_ALERT_DEFAULTS = {"growth": 1.5, "min_seconds": 30, "window_days": 7,
 # slow steps, not a slow host.
 STEP_ALERT_HOST_MIN = 3
 STEP_ALERT_HOST = "*host*"
+# checks.write_refused_alert (agent-forge #707): {"tell", "after", "retell"},
+# whom to message, through the relay, when GitHub has refused the
+# poster's writes for `after` with none taken in between, and how often
+# again while it goes on (timedeltas); None when off.
+WRITE_REFUSED_ALERT = None
+DEFAULT_WRITE_REFUSED_AFTER_MINUTES = 30
+DEFAULT_WRITE_REFUSED_RETELL_MINUTES = 240
+# Where this process records the writes GitHub refused: the state
+# directory's WRITE_REFUSED_NAME, set by `main` when the alert is on.
+# None records nothing, which is what every test that doesn't set it
+# gets.
+WRITE_LOG = None
+WRITE_REFUSED_NAME = "write-refused.json"
+# The statuses that say the App may not write there, as opposed to a
+# write that was wrong (404, 422) or a GitHub that didn't answer (0, 5xx).
+WRITE_REFUSED_STATUSES = (401, 403)
+# What a write's path is called in the message: the last of these in it,
+# up to one followed by a name (a label's, a ref's, a file's).
+WRITE_KINDS = ("issues", "pulls", "comments", "labels", "statuses",
+               "reviews", "requested_reviewers", "assignees", "git",
+               "refs", "commits", "trees", "blobs", "contents", "merges")
+WRITE_KINDS_NAMED = ("labels", "refs", "contents")
 # checks.red_comment: say on a pull request why its head is red, with
 # the end of each failed step's output, for those who can't read
 # worker.log on the host.
@@ -1529,7 +1559,8 @@ def configure(project, instance=None):
     `cache_limit`, `results_max`, `reuse`, `fresh`, `first_authors`,
     `max_wait_minutes`,
     `keep_ignored`, `cpu_share`, `side_by_side`, `warm`,
-    `scoped_minutes`, each step's `always`, `pull_requests`,
+    `scoped_minutes`, `write_refused_alert`, each step's `always`,
+    `pull_requests`,
     `version`, `outputs`, `after`, `alone`, `light` and `caches`),
     each with the
     default above, and `merge.test_ahead` (`max_age_hours`), which
@@ -1566,7 +1597,9 @@ def configure(project, instance=None):
     global SCOPED, SCOPED_S, TIER, TOPS_BRANCH
     global QUICK_CONTEXT, QUICK_SLOTS, TIERS, ALL_STEPS, MERGE_ONLY
     global LOWER_LAYERS_FIRST
+    global QUICK_STOP_ON_RED
     global HELPERS, TOOLCHAIN, HOME_HOST, HELPER, POSTER_LOGIN
+    global WRITE_REFUSED_ALERT, WRITE_LOG
     INSTANCE = instance
     HELPER = None
     if instance is None:
@@ -1600,6 +1633,8 @@ def configure(project, instance=None):
         if isinstance(quick, dict) else None
     QUICK_SLOTS = quick.get("slots", DEFAULT_QUICK_SLOTS) \
         if QUICK_CONTEXT is not None else 0
+    QUICK_STOP_ON_RED = QUICK_CONTEXT is not None \
+        and quick.get("stop_on_red") is True
     TIERS = {s["name"]: s.get("tier", "both")
              for s in checks.get("steps", [])} \
         if QUICK_CONTEXT is not None else {}
@@ -1729,6 +1764,17 @@ def configure(project, instance=None):
         STEP_ALERT["owner_label"] = (
             project.section("labels").get("owner_prefix", "Owner:")
             + STEP_ALERT["owner"]) if STEP_ALERT.get("owner") else None
+    # agent-forge #707; `main` sets WRITE_LOG once it knows the state
+    # directory.
+    WRITE_LOG = None
+    alert = checks.get("write_refused_alert")
+    WRITE_REFUSED_ALERT = {
+        "tell": tuple(alert.get("tell") or ()),
+        "after": datetime.timedelta(minutes=alert.get(
+            "after_minutes", DEFAULT_WRITE_REFUSED_AFTER_MINUTES)),
+        "retell": datetime.timedelta(minutes=alert.get(
+            "retell_minutes", DEFAULT_WRITE_REFUSED_RETELL_MINUTES)),
+    } if isinstance(alert, dict) else None
     # The configuration refuses fresh without depends.
     FRESH_WAIT = datetime.timedelta(minutes=checks["fresh"].get(
         "wait_minutes", DEFAULT_FRESH_MINUTES)) if "fresh" in checks else None
@@ -2266,7 +2312,9 @@ def mint(run=sh):
 
 
 def gh(args, token, run=sh):
-    return run(["gh", "api"] + args, env=dict(os.environ, GH_TOKEN=token))
+    got = run(["gh", "api"] + args, env=dict(os.environ, GH_TOKEN=token))
+    note_gh(args, got)
+    return got
 
 
 def closing_keywords():
@@ -2406,11 +2454,129 @@ def approved_prs(state_dir, state, heads, token, when, run=sh, every=(),
     return approved
 
 
-def armed_prs(heads):
+def armed_prs(heads, fresh=None):
     """labels.armed: the pull requests among `heads` (`open_heads`'
-    tuples) that carry it, for checks.approved_first."""
+    tuples) that carry it, for checks.approved_first. With `fresh`
+    (`fresh_armed`'s set of head shas), only those whose head the
+    label was put on after (agent-forge #665)."""
     return frozenset(head[0] for head in heads
-                     if ARMED_LABEL in (head[5] if len(head) > 5 else ()))
+                     if ARMED_LABEL in (head[5] if len(head) > 5 else ())
+                     and (fresh is None or head[1] in fresh))
+
+
+def fresh_armed(heads, state_dir, token, when, run=sh, out=print):
+    """agent-forge #665: the head shas among `heads` whose pull request
+    carries labels.armed put on after this instance first saw the head,
+    so that a label left on from an earlier head (a reviewer's waiter
+    that died, or a re-read that left it on) neither orders the new
+    head as approved nor releases it. A stale one is logged ARMED-STALE
+    once per head.
+
+    A head's arrival is the tick this instance first saw it open
+    (`seen` in ARMED_FILE, recorded for every open head, every tick),
+    never a time the head's author sets, such as its commit's committer
+    date: an author could backdate one to make an old label cover new
+    code. A head with no first sighting (one already open when the
+    record began) counts as stale, so after an upgrade a reviewer puts
+    the label on again. The label's time is its last `labeled` event,
+    and it counts only if a reviewer agent (REVIEWER_LOGINS) or the
+    owner put it on, logged ARMED-NOT-REVIEWER once otherwise. The
+    owner's orders a head but releases nothing (#578).
+
+    Returns (fresh, by_reviewer): the head shas armed fresh, for
+    ordering, and those of them a reviewer agent armed, for release.
+
+    Answers are kept per head in ARMED_FILE (`heads`): a fresh one for
+    good while the pull request is open, a stale or unread one asked
+    again once older than APPROVED_FRESH (the reviewer may put the
+    label on again), at most APPROVED_MAX_CALLS in a tick. A head
+    GitHub can't say for counts as not armed."""
+    path = os.path.join(state_dir, ARMED_FILE)
+    try:
+        with open(path) as handle:
+            known = json.load(handle)
+    except (OSError, ValueError):
+        known = None
+    if not isinstance(known, dict):
+        known = {}
+    seen = known.get("seen") if isinstance(known.get("seen"), dict) else {}
+    answers = known.get("heads") \
+        if isinstance(known.get("heads"), dict) else {}
+    first = bool(seen) or known.get("started") is not None
+    started = known.get("started") or iso(when)
+    open_shas = {head[1] for head in heads}
+    for sha in open_shas:
+        if sha not in seen:
+            # Before the record began, a head's arrival is unknown.
+            seen[sha] = iso(when) if first else None
+    armed = [(head[0], head[1]) for head in heads
+             if ARMED_LABEL in (head[5] if len(head) > 5 else ())]
+    calls = 0
+    for pr, sha in armed:
+        was = answers.get(sha) if isinstance(answers.get(sha), dict) else {}
+        if was.get("fresh"):
+            continue
+        try:
+            age = when - parse(was["at"])
+        except (KeyError, TypeError, ValueError):
+            age = None
+        if age is not None and age < APPROVED_FRESH:
+            continue
+        if calls >= APPROVED_MAX_CALLS:
+            break
+        calls += 1
+        entry = {"pr": pr, "at": iso(when), "fresh": False}
+        got = labelled_by(pr, token, run, ARMED_LABEL)
+        if got is not None:
+            try:
+                labeled = parse(got[1])
+            except ValueError:
+                labeled = None
+            arrived = seen.get(sha)
+            by = (got[0] or "").lower()
+            if labeled is not None and by not in (REVIEWER_LOGINS
+                                                  | OWNER_LOGINS):
+                # Only a reviewer agent's or the owner's label is a
+                # review: an author whose App can label its own pull
+                # request must not arm it.
+                if not was.get("logged"):
+                    log(state_dir, "ARMED-NOT-REVIEWER #%d %s: %s put on "
+                        "by %s, not a reviewer agent or the owner; not "
+                        "counted" % (pr, sha[:10], ARMED_LABEL, got[0]),
+                        when, out)
+                    entry["logged"] = True
+            elif labeled is not None:
+                entry["fresh"] = arrived is not None \
+                    and labeled > parse(arrived)
+                if by not in REVIEWER_LOGINS:
+                    # The owner's: it orders, but releases nothing (#578).
+                    entry["owner"] = True
+                if not entry["fresh"] and not was.get("logged"):
+                    log(state_dir, "ARMED-STALE #%d %s: %s put on at %s, "
+                        "not after the head was first seen (%s); not "
+                        "counted" % (pr, sha[:10], ARMED_LABEL,
+                                     iso(labeled), arrived or
+                                     "before %s" % started), when, out)
+                    entry["logged"] = True
+        if was.get("logged"):
+            entry["logged"] = True
+        answers[sha] = entry
+    armed_shas = {sha for _, sha in armed}
+    known = {"started": started,
+             "seen": {k: v for k, v in seen.items() if k in open_shas},
+             "heads": {k: v for k, v in answers.items() if k in armed_shas}}
+    try:
+        fd, tmp = tempfile.mkstemp(dir=state_dir, prefix=".armed.")
+        with os.fdopen(fd, "w") as handle:
+            json.dump(known, handle, indent=1, sort_keys=True)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+    fresh = frozenset(sha for sha, v in known["heads"].items()
+                      if isinstance(v, dict) and v.get("fresh"))
+    by_reviewer = frozenset(sha for sha in fresh
+                            if not known["heads"][sha].get("owner"))
+    return fresh, by_reviewer
 
 
 def open_heads(token, run=sh, why=None):
@@ -2507,8 +2673,7 @@ def git_changed_paths(pr, sha, checkout, run=sh):
         return run(["git", "-C", checkout, "cat-file", "-e",
                     sha + "^{commit}"]).returncode == 0
     if not have():
-        run(["git", "-C", checkout, "fetch", "-q", "--no-write-fetch-head",
-             "origin", "refs/pull/%d/head" % pr])
+        fetch_head(checkout, pr, sha, run, ["--no-write-fetch-head"])
         if not have():
             return None
     got = run(["git", "-C", checkout, "diff", "--name-only", "--no-renames",
@@ -2516,6 +2681,30 @@ def git_changed_paths(pr, sha, checkout, run=sh):
     if got.returncode != 0:
         return None
     return [line for line in (got.stdout or "").splitlines() if line]
+
+
+def fetch_head(checkout, pr, sha, run=sh, args=(), force=False,
+               out=None):
+    """Fetch pull request pr's head into checkout: `refs/pull/<pr>/head`,
+    or, when GitHub hasn't made that ref (agent-forge #716: it happens,
+    and a push is the only cure), the head sha itself, which GitHub
+    serves as any reachable commit. Returns the ref fetch's result, or
+    the sha fetch's when that one stood in; `args` go before `origin`.
+    A head that moved while the ref was missing runs at sha, and the
+    next tick stops it as superseded, as any head that moves."""
+    def fetch(what):
+        return run(["git", "-C", checkout, "fetch", "-q"] + list(args)
+                   + ["origin", what])
+    got = fetch(("+" if force else "") + "refs/pull/%d/head" % pr)
+    if got.returncode == 0 or not sha:
+        return got
+    by_sha = fetch(sha)
+    if by_sha.returncode != 0:
+        return got
+    (out or (lambda line: print(line, file=sys.stderr, flush=True)))(
+        "FETCH-FALLBACK #%d: refs/pull/%d/head missing; fetched %s "
+        "directly" % (pr, pr, sha[:10]))
+    return by_sha
 
 
 def files_count(pr, token, run=sh):
@@ -2749,8 +2938,7 @@ def updated_from(sha, pr, results, checkout, run=sh):
         return run(["git", "-C", checkout, "cat-file", "-e",
                     sha + "^{commit}"]).returncode == 0
     if not have():
-        run(["git", "-C", checkout, "fetch", "-q", "--no-write-fetch-head",
-             "origin", "refs/pull/%d/head" % pr])
+        fetch_head(checkout, pr, sha, run, ["--no-write-fetch-head"])
         if not have():
             return None
     commit = sha
@@ -2806,12 +2994,15 @@ def awaiting_release(heads, state, state_dir, busy=()):
 
 
 def reviewed(heads, state_dir, approved, by, busy, when, token=None, run=sh,
-             out=print, checkout=None, posting=False):
+             out=print, checkout=None, posting=False, armed=None):
     """checks.instances.<name>.reviewed_heads (designs/0064): `heads`,
     less those this instance holds until their pull request is
     released: approved by a reviewer agent (`approved`, the reviewer
-    named in `by`), carrying labels.armed, or, on a posting tick,
-    carrying EARLY_LABEL, which releases that head only, for good. A
+    named in `by`), carrying labels.armed put on after this
+    instance first saw the head (`armed`, from `fresh_armed`; agent-forge
+    #665), or, on
+    a posting tick, carrying EARLY_LABEL, which releases that head
+    only, for good. A
     draft, another repository's head, a head with a verdict here, one
     a slot is running (a release taken back never stops a run) and one
     labels.rerun queued again are kept as they are. A new head that
@@ -2860,7 +3051,8 @@ def reviewed(heads, state_dir, approved, by, busy, when, token=None, run=sh,
             entry["early"] = why
         elif pr in approved:
             why = "approved by %s" % by.get(pr, "a reviewer")
-        elif ARMED_LABEL and ARMED_LABEL in labels:
+        elif ARMED_LABEL and ARMED_LABEL in labels \
+                and (armed is None or sha in armed):
             why = "armed"
         elif early_on and posting:
             got = labelled_by(pr, token, run, EARLY_LABEL)
@@ -4347,6 +4539,7 @@ def make_claimer(project, call=None, timer=time.monotonic):
     """A claims.Claimer posting as POSTER's App (designs/0066), its
     token minted in this process and reused for TOKEN_REUSE_S."""
     held = {}
+    call = recording(call or github.api_call)  # agent-forge #707
 
     def token():
         if held and timer() - held["at"] < TOKEN_REUSE_S:
@@ -4561,8 +4754,7 @@ def expected_tree(checkout, sha, record, run=sh):
         return run(["git", "-C", checkout, "cat-file", "-e",
                     commit + "^{commit}"]).returncode == 0
     if not have(sha):
-        run(["git", "-C", checkout, "fetch", "-q", "origin",
-             "refs/pull/%d/head" % record.get("pr", 0)])
+        fetch_head(checkout, record.get("pr", 0), sha, run)
     base = record.get("base")
     if base and not have(base):
         run(["git", "-C", checkout, "fetch", "-q", "origin", base])
@@ -4623,16 +4815,19 @@ def merge_helpers(state_dir, refs, checkout, when, run=sh, out=print,
                 log(state_dir, "RECORD-REFUSED #%s %s from %s: %s"
                     % (record.get("pr"), sha[:10], host, why), when, out)
             else:
-                taken[sha] = dict(record, posted=True)
+                taken[sha] = dict(record, posted=True, helper=host)
         refused[host] = {"commit": commit, "running": heads,
                          "refused": sorted(
                              (old_refused | mine)
                              & set(data.get("records") or {}))}
+    queued = {}
     with state_lock(state_dir):
         state = load(state_dir)
         for sha, record in taken.items():
             state["results"].setdefault(sha, record)
-            state["waiting"].pop(sha, None)
+            entry = state["waiting"].pop(sha, None)
+            if isinstance(entry, dict):
+                queued[sha] = own_wait_start(entry, entry.get("since"))
         refs_known = {h: v for h, v in known.items() if h in hosts}
         refs_known.update(refused)
         state["helper_refs"] = refs_known
@@ -4656,7 +4851,44 @@ def merge_helpers(state_dir, refs, checkout, when, run=sh, out=print,
         log(state_dir, "RECORD #%s %s from %s: %s" % (
             record.get("pr"), sha[:10], record.get("host"),
             "green" if record.get("ok") else "red"), when, out)
+        log(state_dir, helper_verdict(sha, record, queued.get(sha)), when,
+            out)
     return len(taken)
+
+
+def helper_verdict(sha, record, queued):
+    """agent-forge #703: the VERDICT line a helper's taken record adds to
+    this host's verdicts.log, as its own run would have written it, with
+    ` host=<helper>` at the end, so forge-stats and forge-flow count the
+    helper's runs. `waited` is from when the head began to wait here
+    (`queued`, else the record's `seen`) to the helper's start; a
+    conflict's line has none, as here."""
+    word = "green" if record.get("ok") else "red(%s)" % ",".join(
+        str(step) for step in record.get("failed") or ())
+    host = " host=%s" % record.get("helper") if record.get("helper") else ""
+    if record.get("conflicts") is not None:
+        return "VERDICT #%s %s: %s conflicts with %s at %s: %s%s%s" % (
+            record.get("pr"), sha[:10], word, MAIN,
+            str(record.get("base") or "?")[:10],
+            ", ".join(map(str, record["conflicts"])) or "?",
+            tier_note(record), host)
+    try:
+        started = parse(record["started"])
+    except (KeyError, TypeError, ValueError):
+        started = None
+    waited = 0
+    for begun in (queued, record.get("seen")):
+        try:
+            waited = max(0, int((started - parse(begun)).total_seconds()))
+            break
+        except (TypeError, ValueError):
+            continue
+    ran = record.get("seconds")
+    if not isinstance(ran, (int, float)) or isinstance(ran, bool):
+        ran = 0
+    return "VERDICT #%s %s: %s waited=%ds ran=%ds%s%s%s" % (
+        record.get("pr"), sha[:10], word, waited, ran,
+        merge_only_note(record), tier_note(record), host)
 
 
 def judge_record(sha, record, host, refs, checkout, run=sh):
@@ -4692,6 +4924,7 @@ def judge_record(sha, record, host, refs, checkout, run=sh):
 def make_refs(project, call=None, timer=time.monotonic):
     """A Refs whose token is POSTER's, minted in this process."""
     held = {}
+    call = recording(call or github.api_call)  # agent-forge #707
 
     def token():
         if held and timer() - held["at"] < TOKEN_REUSE_S:
@@ -5311,6 +5544,7 @@ def make_poster(run=sh, out=print, project=None, call=None,
     reused for TOKEN_REUSE_S, so the pending post and the verdict's
     usually share one."""
     held = {}
+    call = recording(call or github.api_call)  # agent-forge #707
     guard = threading.Lock()
 
     def token():
@@ -5396,8 +5630,10 @@ def post_verdict(post, sha, record):
 def make_writer(project, out=print, call=None):
     """A write(method, path, body) -> (status, body) to GitHub's REST API
     as POSTER's App (checks.poster), minting its token when first used.
-    A token that can't be minted is status 0."""
+    A token that can't be minted is status 0. Each write is noted for
+    checks.write_refused_alert."""
     held = {}
+    call = recording(call or github.api_call)
 
     def write(method, path, body=None):
         if "token" not in held:
@@ -5411,6 +5647,211 @@ def make_writer(project, out=print, call=None):
         return github.rest(held["token"], method, path, body,
                            call or github.api_call)
     return write
+
+
+def write_kind(path):
+    """What a write to `path` (a REST path or URL) is called in the
+    write-refused message: a coarse word such as `labels`, `comments`,
+    `issues` or `statuses`, never the path itself, whose numbers and
+    names would make every refusal look different. "other" for a path
+    outside a repository."""
+    path = urllib.parse.urlsplit(path).path if "://" in path else path
+    parts = [p for p in path.split("/") if p]
+    if "repos" not in parts:
+        return "other"
+    parts = parts[parts.index("repos") + 3:]
+    kind = "repository"
+    for part in parts:
+        if part in WRITE_KINDS:
+            kind = part
+            if part in WRITE_KINDS_NAMED:
+                break
+    return kind
+
+
+def load_write_log(path):
+    try:
+        with open(path) as handle:
+            got = json.load(handle)
+    except (OSError, ValueError):
+        return {}
+    return got if isinstance(got, dict) else {}
+
+
+def save_write_log(path, log):
+    """Written whole and renamed into place, as state.json is; an empty
+    record is no file."""
+    if not log:
+        if os.path.exists(path):
+            os.remove(path)
+        return
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path),
+                               prefix=".write-refused.")
+    with os.fdopen(fd, "w") as handle:
+        json.dump(log, handle, indent=1, sort_keys=True)
+    os.replace(tmp, path)
+
+
+def note_write(method, path, status, message="", when=None):
+    """agent-forge #707: record one write to GitHub (`method` not GET)
+    in WRITE_LOG, for `tell_write_refused`. A 401 or 403 is a refusal:
+    the poster's App may not write there, which nothing else here
+    notices, since every caller only logs it and carries on, and the
+    App can't open an issue about it because that is what it can't do.
+    The record keeps the streak's first time and count and the latest
+    refusal's kind, status and message. Any write GitHub took (2xx) ends
+    the streak, and, if the streak was told, leaves `recovered` for the
+    tick to say so. Anything else (a 404, a 422, no answer) is neither.
+
+    Workers and the tick both write, so the record is read and written
+    under its own lock. A success with no record, by far the usual
+    case, costs one stat(). Never raises: a record that can't be kept
+    must not cost the write's caller anything."""
+    if WRITE_LOG is None or (method or "GET").upper() == "GET":
+        return
+    try:
+        status = int(status)
+    except (TypeError, ValueError):
+        return
+    refused = status in WRITE_REFUSED_STATUSES
+    if not refused and not (200 <= status < 300):
+        return
+    if not refused and not os.path.exists(WRITE_LOG):
+        return
+    when = when or now_utc()
+    try:
+        with locks.locked(WRITE_LOG + ".lock"):
+            log = load_write_log(WRITE_LOG)
+            if refused:
+                streak = log.setdefault("streak", {
+                    "first": iso(when), "count": 0})
+                streak.update(
+                    count=streak.get("count", 0) + 1, last=iso(when),
+                    kind=write_kind(path), method=method.upper(),
+                    status=status, message=(message or "").strip()[:300])
+            elif "streak" in log:
+                if log.pop("streak").get("told"):
+                    log["recovered"] = iso(when)
+            else:
+                return
+            save_write_log(WRITE_LOG, log)
+    except OSError:
+        pass
+
+
+def recording(call):
+    """`call`, github.api_call's shape, with every write it makes noted
+    (note_write). Only a path inside a repository counts: minting the
+    token is a POST too, and its failures are the mint's to report."""
+    def recorded(url, *args, **kwargs):
+        got = call(url, *args, **kwargs)
+        method = kwargs.get("method", args[2] if len(args) > 2 else "GET")
+        if "/repos/" in url and isinstance(got, tuple) and len(got) == 2:
+            status, body = got
+            note_write(method, url, status, body.get("message", "")
+                       if isinstance(body, dict) else "")
+        return got
+    return recorded
+
+
+GH_HTTP_RE = re.compile(r"\(HTTP (\d{3})\)")
+
+
+def note_gh(args, got):
+    """note_write for a `gh api` write: its method from -X/--method, its
+    path the first argument naming a repository, its status 2xx when gh
+    exited 0, else the `(HTTP nnn)` gh ends its error with (nothing is
+    noted without one: gh never reached GitHub)."""
+    method = None
+    for flag in ("-X", "--method"):
+        if flag in args[:-1]:
+            method = args[args.index(flag) + 1]
+    if not method or method.upper() == "GET":
+        return
+    path = next((a for a in args if isinstance(a, str)
+                 and a.lstrip("/").startswith("repos/")), None)
+    if path is None:
+        return
+    if getattr(got, "returncode", None) == 0:
+        note_write(method, path, 200)
+        return
+    err = str(getattr(got, "stderr", "") or "").strip()
+    match = GH_HTTP_RE.search(err)
+    if match:
+        message = err[:match.start()].strip()
+        if message.startswith("gh: "):
+            message = message[4:]
+        note_write(method, path, int(match.group(1)), message)
+
+
+def write_refused_text(streak, recovered=None):
+    """The message to WRITE_REFUSED_ALERT's agents: what GitHub refuses
+    and since when, or, with `recovered`, that it takes writes again."""
+    who = ("forge-pr-check" + ("" if INSTANCE is None
+                               else " instance %s" % INSTANCE)
+           + " (`%s`)%s" % (STATUS_CONTEXT, on_host()))
+    if recovered:
+        return ("%s: GitHub takes %s's writes again, since %s."
+                % (who, POSTER, recovered))
+    return ("%s: GitHub has refused %d write(s) by %s since %s, with none "
+            "taken in between. The latest: %s %s, HTTP %s: %s. The App "
+            "probably lacks a write permission (Issues, Pull requests); "
+            "commit statuses may still post, so checks look healthy while "
+            "labels and comments are lost."
+            % (who, streak.get("count", 0), POSTER, streak.get("first"),
+               streak.get("method", "?"), streak.get("kind", "?"),
+               streak.get("status", "?"),
+               streak.get("message") or "no message"))
+
+
+def tell_write_refused(state_dir, when, send, out):
+    """checks.write_refused_alert (agent-forge #707), once per tick:
+    when GitHub has refused the poster's writes for `after` with none
+    taken in between, message each agent in `tell` (send: (name, text)
+    -> None when the relay took it, else why not; None, as in a run
+    without --post, messages nobody), again every `retell` while it
+    goes on, and once more, saying writes work again, after the first
+    write GitHub takes. A message nobody took is tried again on the
+    next tick, as the Merger's stall_alert's is."""
+    if WRITE_REFUSED_ALERT is None or send is None:
+        return
+    path = os.path.join(state_dir, WRITE_REFUSED_NAME)
+    if not os.path.exists(path):
+        return
+    tell = WRITE_REFUSED_ALERT["tell"]
+
+    def told(text, what):
+        confirmed, problems = [], []
+        for name in tell:
+            problem = send(name, text)
+            if problem:
+                problems.append("%s: %s" % (name, problem))
+            else:
+                confirmed.append(name)
+        out("%s: %s%s" % (what, ",".join(confirmed) or "nobody",
+                          "; " + "; ".join(problems) if problems else ""))
+        return bool(confirmed)
+
+    with locks.locked(path + ".lock"):
+        log = load_write_log(path)
+        if log.get("recovered") and told(
+                write_refused_text(None, log["recovered"]),
+                "WRITES-WORK-TOLD"):
+            del log["recovered"]
+        streak = log.get("streak")
+        if streak:
+            try:
+                due = when - parse(streak["first"]) \
+                    >= WRITE_REFUSED_ALERT["after"]
+                if due and streak.get("told"):
+                    due = when - parse(streak["told"]) \
+                        >= WRITE_REFUSED_ALERT["retell"]
+            except (KeyError, TypeError, ValueError):
+                due = False
+            if due and told(write_refused_text(streak),
+                            "WRITE-REFUSED-TOLD"):
+                streak["told"] = iso(when)
+        save_write_log(path, log)
 
 
 REOPENED_TEXT = ("Reopened: this was closed while `%s` is still red for "
@@ -5458,13 +5899,18 @@ def fence(text):
     return "`" * max([3] + [n + 1 for n in runs])
 
 
-def red_comment_text(sha, failed):
+def red_comment_text(sha, failed, not_run=()):
     """The comment a red pull request head gets (checks.red_comment):
     which steps failed, and the end of each one's output, colour codes
-    removed and cut to RED_COMMENT_CHARS."""
+    removed and cut to RED_COMMENT_CHARS. A run stopped at its first red
+    step (designs/0069) also names the steps it didn't run."""
     lines = [NOT_A_REVIEW + "%s is red at %s%s: %s." % (
         STATUS_CONTEXT, sha[:10], on_host(),
         ", ".join(n for n, _ in failed) or "a step failed")]
+    if not_run:
+        lines += ["", "Not run, since %s was red: %s." % (
+            ", ".join("`%s`" % n for n, _ in failed) or "a step",
+            ", ".join("`%s`" % n for n in not_run))]
     for name, text in failed:
         text = ANSI_RE.sub("", text).rstrip()
         if len(text) > RED_COMMENT_CHARS:
@@ -5476,14 +5922,14 @@ def red_comment_text(sha, failed):
     return "\n".join(lines)
 
 
-def report_pr(state_dir, pr, sha, failed, write, out=print):
+def report_pr(state_dir, pr, sha, failed, write, out=print, not_run=()):
     """checks.red_comment: comment once on pull request pr that its
     head sha is red, quoting each failed step's tail. A write GitHub
     refuses is logged REPORT-FAILED, not retried."""
     when = now_utc()
     got, body = write("POST", "/repos/%s/issues/%d/comments"
                       % (REPO_SLUG, pr), {"body": red_comment_text(
-                          sha, failed)})
+                          sha, failed, not_run)})
     if got != 201:
         log(state_dir, "REPORT-FAILED #%d %s: commenting: HTTP %s %s"
             % (pr, sha[:10], got, (body or {}).get("message", "")),
@@ -6772,12 +7218,17 @@ def tick(state_dir, token, run=sh, spawn=spawn_worker, out=print, when=None,
         if REVIEWED_HEADS else (), by=by, fresh=APPROVED_FIRST) \
         if APPROVED_FIRST or REVIEWED_HEADS else frozenset()
     APPROVED_PRS = approvals if APPROVED_FIRST else frozenset()
+    armed, released_by = fresh_armed(heads, state_dir, token, when, run,
+                                     out) \
+        if ARMED_LABEL and (APPROVED_FIRST or REVIEWED_HEADS) \
+        else (None, None)
     if APPROVED_FIRST and ARMED_LABEL:
-        APPROVED_PRS = APPROVED_PRS | armed_prs(heads)
+        APPROVED_PRS = APPROVED_PRS | armed_prs(heads, armed)
     # A head this instance holds until a release isn't open, to the rest
     # of the tick (designs/0064).
     heads, held = reviewed(heads, state_dir, approvals, by, busy, when,
-                           token, run, out, checkout, post is not None)
+                           token, run, out, checkout, post is not None,
+                           armed=released_by)
     todo = []
     with state_lock(state_dir):
         state = load(state_dir)
@@ -7353,8 +7804,7 @@ def prepare(repo, wt, sha, pr, run=sh):
                                             got.stderr.strip())
     if run(["git", "-C", wt, "cat-file", "-e",
             sha + "^{commit}"]).returncode != 0:
-        got = run(["git", "-C", wt, "fetch", "-q", "origin",
-                   "+refs/pull/%d/head" % pr])
+        got = fetch_head(wt, pr, sha, run, force=True)
         if got.returncode != 0:
             return "error", "fetch pull/%d/head: %s" % (pr,
                                                        got.stderr.strip())
@@ -8037,6 +8487,18 @@ def read_env_file(path, uid=None):
     return values, None, False
 
 
+def stops_on_red(ahead, main, quick):
+    """Whether a run stops at its first red step: a prediction's with
+    merge.test_ahead.stop_on_red (agent-forge #506), a quick run's with
+    checks.quick.stop_on_red (designs/0069). The default branch's runs
+    keep every step, since later heads reuse their results."""
+    if main:
+        return False
+    if ahead:
+        return STOP_ON_RED
+    return QUICK_STOP_ON_RED and quick
+
+
 def check(wt, env, run=sh, steps=None, prefix=(), wrap=None, kept=None,
           cpu=children_cpu, logs=None, stream=None, share=None,
           caches=None, side_by_side=None, front=None, deadline=None,
@@ -8073,7 +8535,7 @@ def check(wt, env, run=sh, steps=None, prefix=(), wrap=None, kept=None,
     `out` and the step runs without it. No value is ever written out.
     With `quota` (checks.cpu_quota, slot_quota), it is given the slot's
     CPUs (quota_cpus) as each step starts. With `stop_on_red`
-    (merge.test_ahead.stop_on_red, agent-forge #506), the first red step
+    (stops_on_red), the first red step
     ends the run: the steps still running are stopped and none starts
     after it, and only the steps that finished have results. Returns
     (ok, results), the results in the steps' order."""
@@ -9311,9 +9773,7 @@ def lane_steps(checkout, sha, pr, state_dir, run=sh, tip=None):
         return run(["git", "-C", checkout, "cat-file", "-e",
                     sha + "^{commit}"]).returncode == 0
     if not have():
-        got = run(["git", "-C", checkout, "fetch", "-q",
-                   "--no-write-fetch-head", "origin",
-                   "refs/pull/%d/head" % pr])
+        got = fetch_head(checkout, pr, sha, run, ["--no-write-fetch-head"])
         if got.returncode != 0:
             return {"every": "could not fetch pull/%d/head: %s"
                     % (pr, (got.stderr or "").strip())}
@@ -10306,7 +10766,7 @@ def run_worker(repo, state_dir, sha, pr, run=sh, out=print, clock=now_utc,
                        or main else lambda: front(clock()),
                        main_weight=MAIN_CPU_WEIGHT if main
                        and slot != LANE else None,
-                       stop_on_red=STOP_ON_RED and ahead and not main)
+                       stop_on_red=stops_on_red(ahead, main, quick))
             ok, results = check(wt, env, run, steps=steps, **how)
             if scoped_steps and ok:
                 ok, more = check(wt, env, run, steps=scoped_steps,
@@ -10429,8 +10889,8 @@ def run_worker(repo, state_dir, sha, pr, run=sh, out=print, clock=now_utc,
             not_run = [s[0] for s in applicable(wt, planned)
                        if s[0] not in ran]
             if not_run:
-                log(state_dir, "STOPPED-ON-RED AHEAD %s %s: %s red; not run: "
-                    "%s" % (name, sha[:10],
+                log(state_dir, "STOPPED-ON-RED%s %s %s: %s red; not run: "
+                    "%s" % (" AHEAD" if ahead else "", name, sha[:10],
                             ", ".join(r["name"] for r in results
                                       if r["rc"] != 0),
                             ", ".join(not_run)), now_utc(), out)
@@ -10633,7 +11093,8 @@ def run_worker(repo, state_dir, sha, pr, run=sh, out=print, clock=now_utc,
                 finished, out)
             if report is not None and not ok and not ahead:
                 report(sha, ok, [(r["name"], r.get("tail", ""))
-                                 for r in results if r["rc"] != 0], None)
+                                 for r in results if r["rc"] != 0], None,
+                       not_run)
             if flake is not None and retried and retried["ok"] \
                     and first_red:
                 flake(sha, pr, first_red)
@@ -10750,8 +11211,59 @@ def run_worker(repo, state_dir, sha, pr, run=sh, out=print, clock=now_utc,
         STEPS = saved_steps
 
 
-def main(argv=None, run=sh, spawn=spawn_worker, out=print, environ=None):
+STAMPED_RE = re.compile(r"^(STARTED|RUNNING|PLACED)\b")
+
+
+def stamped(out, clock=None):
+    """agent-forge #703: `out`, but a STARTED, RUNNING or PLACED line (of
+    any kind: STARTED-QUICK, STARTED-AHEAD and so on) gets the time it
+    was written in front, as a verdicts.log line has, so the cron log
+    can be counted by the hour without pairing each with its tick's
+    header."""
+    clock = clock or now_utc
+
+    def write(line):
+        if isinstance(line, str) and STAMPED_RE.match(line):
+            line = "%s %s" % (iso(clock()), line)
+        out(line)
+    return write
+
+
+def relay_sender(project, environ):
+    """The Merger's relay sender (forge-merger's `relay_sender`): a
+    function (agent name, text) -> None when the relay took the message,
+    else why not. forge-merger is loaded only when called."""
+    import importlib.machinery
+    import importlib.util
+    loader = importlib.machinery.SourceFileLoader(
+        "forge_merger", os.path.join(BIN, "forge-merger"))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module.relay_sender(project, environ)
+
+
+def lazy_sender(make):
+    """A send(name, text) that calls make() for the real one only when
+    first used: most ticks have nothing to tell, and loading the
+    Merger's relay sender costs a second."""
+    held = []
+
+    def send(name, text):
+        if not held:
+            held.append(make())
+        return held[0](name, text)
+    return send
+
+
+def main(argv=None, run=sh, spawn=spawn_worker, out=print, environ=None,
+         sender=None):
+    """`sender`, (project, environ) -> send, stands in for relay_sender:
+    only a real run messages a real agent."""
     environ = os.environ if environ is None else environ
+    if out is print:
+        # The cron log's lines; a caller's own `out` is left as it is.
+        out = stamped(out)
     parser = argparse.ArgumentParser(
         prog="forge-pr-check", description=__doc__.splitlines()[0])
     parser.add_argument("--worker", metavar="SHA",
@@ -10846,6 +11358,20 @@ def main(argv=None, run=sh, spawn=spawn_worker, out=print, environ=None):
         project.name, "pr-check" if args.instance is None
         else "pr-check-" + args.instance, environ)
     os.makedirs(state_dir, exist_ok=True)
+    global WRITE_LOG
+    if WRITE_REFUSED_ALERT is not None:
+        WRITE_LOG = os.path.join(state_dir, WRITE_REFUSED_NAME)
+    # Only a posting tick tells of refused writes: a run without --post
+    # messages nobody.
+    def tell():
+        if WRITE_REFUSED_ALERT is None or not args.post:
+            return
+        try:
+            tell_write_refused(state_dir, now_utc(), lazy_sender(
+                lambda: (sender or relay_sender)(project, environ)), out)
+        except (OSError, RuntimeError, KeyError, TypeError,
+                ValueError) as err:
+            out("WRITE-REFUSED-TELL-FAILED: %s" % err)
     if args.relabel_host:
         changed = relabel_host(state_dir, args.relabel_host)
         out("RELABELLED: %d verdict(s) from host %s are now %s's"
@@ -10866,13 +11392,13 @@ def main(argv=None, run=sh, spawn=spawn_worker, out=print, environ=None):
         if args.main and args.post and MAIN_RED_ISSUE is not None \
                 and not args.warm:
             write = make_writer(project, out)
-            report = lambda sha, ok, failed, same: report_main(
+            report = lambda sha, ok, failed, same, not_run=(): report_main(
                 state_dir, repo, sha, ok, failed, same, write, out, run)
         elif RED_COMMENT and args.post and not args.main \
                 and not args.ahead and args.pr:
             write = make_writer(project, out)
-            report = lambda sha, ok, failed, same: report_pr(
-                state_dir, args.pr, sha, failed, write, out)
+            report = lambda sha, ok, failed, same, not_run=(): report_pr(
+                state_dir, args.pr, sha, failed, write, out, not_run)
         flake = None
         if FLAKE_ISSUE is not None and RETRY_RED and args.post \
                 and args.ahead and not args.warm:
@@ -10908,9 +11434,11 @@ def main(argv=None, run=sh, spawn=spawn_worker, out=print, environ=None):
             project.name, "merger", environ)
     thaw_untimed(project.section("quiet"), environ, now_utc(), run, out)
     if HELPER is not None:
-        return helper_tick(state_dir, token, run, spawn, out, post=post,
+        done = helper_tick(state_dir, token, run, spawn, out, post=post,
                            slots=slots_from_env(environ), checkout=repo,
                            claims=claims, refs=make_refs(project))
+        tell()
+        return done
     done = tick(state_dir, token, run, spawn, out, post=post,
                 slots=slots_from_env(environ), checkout=repo,
                 merger_dir=merger_dir, suspects_dir=suspects_dir,
@@ -10925,6 +11453,7 @@ def main(argv=None, run=sh, spawn=spawn_worker, out=print, environ=None):
                    + [LANE] + quick_slots()]
         publish_queue(state_dir, make_refs(project), merger_dir, now_utc(),
                       out, {h[1] for h in holders if h})
+    tell()
     return done
 
 

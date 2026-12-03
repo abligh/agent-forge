@@ -112,6 +112,32 @@ class Check(unittest.TestCase):
                                        "trains": "off"}
         self.assertEqual(config.check(data), [])
 
+    def test_test_ahead_urgent_spare_needs_live_trains_and_no_kept_slot(self):
+        # designs/0070: until the build check knows a spare top (step 2),
+        # nothing may run it in a kept slot or before a waiting head.
+        data = example()
+        data.setdefault("merge", {})["test_ahead"] = {"urgent_spare": True}
+        self.assertEqual(config.check(data), [])
+        data["merge"]["test_ahead"].update(trains="off")
+        self.assertEqual(config.check(data), [
+            "merge.test_ahead.urgent_spare needs trains \"live\": the spare "
+            "train rides behind the trains"])
+        step_2 = ["merge.test_ahead.urgent_spare needs train_slots 0 and "
+                  "later_first below batches until the build check runs a "
+                  "spare top only in a free full slot (designs/0070 step 2)"]
+        data["merge"]["test_ahead"] = {"urgent_spare": True, "trains": "live",
+                                       "train_slots": 1}
+        self.assertEqual(config.check(data), step_2)
+        data["merge"]["test_ahead"] = {"urgent_spare": True, "later_first": 2}
+        self.assertEqual(config.check(data), step_2)
+        data["merge"]["test_ahead"]["later_first"] = 1
+        self.assertEqual(config.check(data), [])
+        data["merge"]["test_ahead"] = {"urgent_spare": "yes"}
+        self.assertEqual(len(config.check(data)), 1)
+        data["merge"]["test_ahead"] = {"urgent_spare": False,
+                                       "train_slots": 1}
+        self.assertEqual(config.check(data), [])
+
     def test_test_ahead_window_needs_a_floor_within_batch_and_live(self):
         # designs/0056 item 4.
         data = example()
@@ -1257,6 +1283,12 @@ class Check(unittest.TestCase):
             "context"])
         self.assertEqual(self.quick_problems({"quick": {"context": " "}}), [
             "checks.quick.context must not be empty"])
+        # designs/0069.
+        self.assertEqual(self.quick_problems({
+            "steps": steps, "quick": {"stop_on_red": True}}), [])
+        self.assertEqual(self.quick_problems({
+            "quick": {"stop_on_red": "yes"}}), [
+            "checks.quick.stop_on_red must be true or false"])
         self.assertEqual(self.problems(checks={"quick": 1}), [
             "checks.quick must be an object"])
 

@@ -183,6 +183,29 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(self.request(method="GET", path="/x",
                                       length=False)[0], 404)
 
+    def test_health_answers_the_project_name(self):
+        conn = http.client.HTTPConnection(
+            "127.0.0.1", self.server.server_address[1], timeout=5)
+        self.addCleanup(conn.close)
+        conn.request("GET", "/hook/health")
+        got = conn.getresponse()
+        self.assertEqual((got.status, got.read()),
+                         (200, b"forge-receiver " + rc.NAME.encode()))
+        self.assertTrue(rc.NAME)
+        self.assertEqual(self.lines, [])
+        self.assertEqual(self.request(path="/hook/health")[0], 404)
+        self.assertEqual(self.request(method="PUT", path="/hook/health",
+                                      length=False)[0], 404)
+        self.assertEqual(self.request(method="GET", path="/health",
+                                      length=False)[0], 404)
+
+    def test_health_follows_the_path(self):
+        configure(path="/github")
+        self.assertEqual(self.request(method="GET", path="/github/health",
+                                      length=False)[0], 200)
+        self.assertEqual(self.request(method="GET", path="/hook/health",
+                                      length=False)[0], 404)
+
     def test_the_path_is_configured(self):
         configure(path="/github")
         self.assertEqual(self.request(path="/hook")[0], 404)

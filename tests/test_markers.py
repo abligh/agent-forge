@@ -56,6 +56,15 @@ class Defer(unittest.TestCase):
             self.assertEqual(markers.parse_time(value), when)
         self.assertIsNone(markers.parse_time("tomorrow"))
 
+    def test_words_after_the_time_are_a_note(self):
+        self.assertEqual(
+            markers.parse_time("2026-12-03T12:00Z (Monitoring: alerts live)"),
+            datetime.datetime(2026, 12, 3, 12, 0, tzinfo=UTC))
+        self.assertEqual(markers.parse_time("2026-12-03 after the nightly"),
+                         datetime.datetime(2026, 12, 3, tzinfo=UTC))
+        # The first word must be the time: a note first is still no time.
+        self.assertIsNone(markers.parse_time("after 2026-12-03T12:00Z"))
+
     def test_the_newest_line_wins(self):
         texts = [("2026-10-10T10:00:00Z", "Defer-until: 2026-10-10T11:00:00Z"),
                  ("", "Defer-until: 2026-12-01"),

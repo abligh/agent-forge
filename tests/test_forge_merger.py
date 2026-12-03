@@ -399,6 +399,9 @@ class Deferral(unittest.TestCase):
         self.assertEqual(m.parse_defer("2026-10-08T06:00+01:00"),
                          m.parse_defer("2026-10-08T05:00:00Z"))
         self.assertIsNone(m.parse_defer("08/10/2026"))
+        self.assertEqual(m.parse_defer("2026-10-08T05:00Z (a note)"),
+                         m.parse_defer("2026-10-08T05:00:00Z"))
+        self.assertIsNone(m.parse_defer("soon, 2026-10-08"))
 
     def test_none_at_all(self):
         self.assertIsNone(self.deferred())
@@ -10575,6 +10578,20 @@ class BatchTopStall(unittest.TestCase):
         self.assertIn("it is in the Merger's batch #5..#6, whose top `%s` "
                       "the build check runs for it" % ("q" * 10), text)
 
+    def test_a_stall_outside_every_train_says_to_look_at_the_trains(self):
+        # agent-forge #708: an urgent one waited on "every train is
+        # full", and the stall sent people to a build check that was fine.
+        text = m.stall_text({"pr": 5, "head": self.HEAD, "minutes": 40,
+                             "train_wait": "every train is full"},
+                            "vm/build-and-test is pending")
+        self.assertIn("look at the trains: it is in none (every train is "
+                      "full), so the build check has nothing to run for it "
+                      "until it boards.", text)
+        self.assertNotIn("build check on", text)
+
+    def test_a_stall_in_a_train_still_says_the_build_check(self):
+        self.assertEqual(m.stall_look({"pr": 5}), m.where_to_look())
+
     def test_no_batch_for_a_pull_request_outside_it(self):
         self.assertIsNone(m.stall_batch(self.state, 9))
         self.assertNotIn("batch", m.stall_text(
@@ -12331,6 +12348,25 @@ class Trains(RepoCase):
         # follows.
         self.assertEqual(m.train_batches(entries, [2, 2, 1], red({"t2"})),
                          (2, 2, []))
+
+    def test_a_spare_train_is_marked_in_later(self):
+        # designs/0070: the spare is the last `later` batch, flagged.
+        entries = [{"pr": n, "tree": "t%d" % n} for n in (1, 2, 3, 4, 5)]
+        none = lambda tree: None
+        self.assertEqual(m.train_batches(entries, [2, 2, 1], none,
+                                         spare=2)[2],
+                         [{"size": 2, "trees": ["t3", "t4"], "fixed": True},
+                          {"size": 1, "trees": ["t5"], "fixed": True,
+                           "spare": True}])
+        # A red train ahead ends it, as any train after a red one.
+        self.assertEqual(m.train_batches(
+            entries, [2, 2, 1], lambda tree: False if tree == "t4" else None,
+            spare=2)[2], [{"size": 2, "trees": ["t3", "t4"], "fixed": True}])
+        # Its green top folds the trains ahead into one merge, after
+        # them, never before.
+        self.assertEqual(m.train_batches(
+            entries, [2, 2, 1], lambda tree: True if tree == "t5" else None,
+            spare=2), (5, None, []))
 
     def test_a_later_trains_green_top_folds_the_trains_in_front(self):
         # Amendment of 2026-11-11: its tree contains them all, so they
