@@ -173,10 +173,15 @@ stopped this way: it is no pull request's head to begin with.
 commit and tree are in none of `ahead.json`'s entries (later batches'
 included) has been spent by a re-cut: no head or batch will be matched
 to it. Its run is stopped as a superseded head's is, logged
-`STOPPED-SPENT`, and its slot is freed. The old top the Merger keeps as
-`left_top` (`left_top_covers`) is not spent: the members below the one
-that left merge on its green. Nothing is stopped while
-`ahead.json` is stale, unreadable or empty.
+`STOPPED-SPENT`, and its slot is freed. The line ends with what the
+stop cost (agent-forge #706): ` ran=<seconds>s cause=<why> train=<n>`,
+the seconds the run had run, and, from the Merger's ahead.json
+`spent_tops`, why the train changed (`main-moved:<sha>`, `push:#n`,
+`left:#n`, `urgent`, `re-cut`) and its length; `cause=unknown`, and no
+length, when the Merger doesn't say. `STOPPED-TOP` ends the same way.
+The old top the Merger keeps as `left_top` (`left_top_covers`) is not
+spent: the members below the one that left merge on its green. Nothing
+is stopped while `ahead.json` is stale, unreadable or empty.
 
 With it too, once the Merger has folded the trains in front of a later
 train's green top into its batch (amendment of 2026-11-11), a run of a
@@ -4313,6 +4318,43 @@ def merger_spent(merger_dir, when, running, repo=None, run=sh):
     return spent
 
 
+def spent_cost(merger_dir, sha, since, when, tree=lambda: None):
+    """agent-forge #706: what a train top's run stopped because its
+    train changed (STOPPED-SPENT, STOPPED-TOP) cost, said at the end of
+    the stop's line: ` ran=<seconds>s cause=<why>[ train=<n>]`. The
+    seconds run so far are from the run's start, `since`; the cause and
+    the train's length from the Merger's ahead.json `spent_tops`, the
+    entry for the top's commit or, failing that, its tree (`tree()`,
+    asked only then): `main-moved:<sha>`, `push:#n`, `left:#n`, `urgent`
+    or `re-cut`. `unknown`, with no length, when the Merger has none for
+    it (an older Merger, another host's, or a top spent over an hour
+    ago)."""
+    try:
+        ran = max(0, int((when - parse(since)).total_seconds()))
+    except (TypeError, ValueError, AttributeError):
+        ran = None
+    why, size = "unknown", None
+    try:
+        with open(os.path.join(merger_dir, "ahead.json")) as handle:
+            tops = json.load(handle).get("spent_tops") or []
+        found = [t for t in tops if isinstance(t, dict)
+                 and t.get("sha") == sha]
+        if not found and tops:
+            named = tree()
+            found = [t for t in tops if isinstance(t, dict) and named
+                     and t.get("tree") == named]
+        if found and isinstance(found[-1].get("why"), str):
+            why = found[-1]["why"].replace(" ", "-") or why
+            got = found[-1].get("size")
+            if isinstance(got, int) and not isinstance(got, bool):
+                size = got
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
+    return " ran=%ss cause=%s%s" % (
+        "?" if ran is None else ran, why,
+        "" if size is None else " train=%d" % size)
+
+
 def preempt_victim(state, fields, first_pr):
     """(slot, holder fields) of the run to stop for the Merger's batch
     top, or None: of the ordinary pull requests' heads running, the one
@@ -7357,9 +7399,11 @@ def tick(state_dir, token, run=sh, spawn=spawn_worker, out=print, when=None,
             pr, sha, since, pid, _ = got
             sent = stop(pid)
             log(state_dir, "STOPPED-TOP #%d %s: no train's top has its tree "
-                "any more; %s the run in %s (pid %d), since %s"
+                "any more; %s the run in %s (pid %d), since %s;%s"
                 % (pr, sha[:10], "stopping" if sent else "could not stop",
-                   slot_label(slot), pid, since), when, out)
+                   slot_label(slot), pid, since, spent_cost(
+                       merger_dir, sha, since, when,
+                       lambda: tree_of(checkout, sha, run))), when, out)
         elif got and not got[4] and got[1] not in current and got[3]:
             pr, sha, since, pid, _ = got
             sent = stop(pid)
@@ -7402,9 +7446,11 @@ def tick(state_dir, token, run=sh, spawn=spawn_worker, out=print, when=None,
             pr, sha, since, pid, _ = got
             sent = stop(pid)
             log(state_dir, "STOPPED-SPENT #%d %s: the Merger no longer "
-                "predicts its tree; %s the run in %s (pid %d), since %s"
+                "predicts its tree; %s the run in %s (pid %d), since %s;%s"
                 % (pr, sha[:10], "stopping" if sent else "could not stop",
-                   slot_label(slot), pid, since), when, out)
+                   slot_label(slot), pid, since, spent_cost(
+                       merger_dir, sha, since, when,
+                       lambda: tree_of(checkout, sha, run))), when, out)
         elif got:
             out("RUNNING #%d %s since %s%s; %d waiting"
                 % (got[0], got[1][:10], got[2],

@@ -166,6 +166,35 @@ class Check(unittest.TestCase):
         self.assertEqual(got["runs"], self.got["runs"])
         self.assertEqual(self.got["retried"], {"run": 0, "green": 0})
         self.assertEqual(self.got["stopped_spent"], 0)
+        # A line from before agent-forge #706 says nothing of seconds.
+        self.assertIsNone(got["stopped_lost"])
+
+    def test_seconds_lost_to_stopped_train_tops(self):
+        # agent-forge #706: the seconds each stopped top had run, by day
+        # and cause; a run that could not be stopped lost nothing.
+        lines = VERDICTS + [
+            "2026-10-12T01:30:00Z STOPPED-SPENT #7 6666666666: the Merger "
+            "no longer predicts its tree; stopping the run in slot 1 (pid "
+            "9), since 2026-10-12T01:20:00Z; ran=600s cause=push:#6 "
+            "train=4",
+            "2026-10-12T01:40:00Z STOPPED-TOP #8 7777777777: no train's "
+            "top has its tree any more; stopping the run in slot 2 (pid "
+            "10), since 2026-10-12T01:39:00Z; ran=60s cause=main-moved:"
+            "abcdef0123 train=2",
+            "2026-10-12T01:45:00Z STOPPED-SPENT #9 8888888888: the Merger "
+            "no longer predicts its tree; could not stop the run in slot 1 "
+            "(pid 11), since 2026-10-12T01:20:00Z; ran=1500s "
+            "cause=unknown",
+            "2026-10-12T01:50:00Z STOPPED-SPENT #9 9999999999: the Merger "
+            "no longer predicts its tree; stopping the run in slot 1 (pid "
+            "12), since 2026-10-12T01:49:00Z; ran=60s cause=push:#9 "
+            "train=3"]
+        got = tool.check_stats(lines, SINCE, UNTIL, 2)
+        self.assertEqual(got["stopped_spent"], 3)
+        self.assertEqual(got["stopped_lost"], {
+            "stops": 3, "seconds": 720,
+            "by_day": {"2026-10-12": {"stops": 3, "seconds": 720}},
+            "by_cause": {"push": 660, "main-moved": 60}})
 
 
 class Helpers(unittest.TestCase):
@@ -849,6 +878,21 @@ class Main(unittest.TestCase):
         self.assertIn("slots busy: 5% of 4 slots (2 on helpers)", text)
         self.assertIn("    helper-a: 1 run, 0 red; 0.2 slot-hours (5% of "
                       "its 2 slots)", text)
+
+    def test_the_report_with_seconds_lost_to_stopped_tops(self):
+        # agent-forge #706: the day's total, to compare before and after.
+        self.write()
+        with open(os.path.join(self.dir.name, "widget", "pr-check",
+                               "verdicts.log"), "a") as handle:
+            handle.write("2026-10-12T01:30:00Z STOPPED-SPENT #7 6666666666: "
+                         "the Merger no longer predicts its tree; stopping "
+                         "the run in slot 1 (pid 9), since "
+                         "2026-10-12T01:00:00Z; ran=1800s cause=left:#6 "
+                         "train=4\n")
+        self.assertEqual(self.main("--no-github"), 0)
+        self.assertIn("train tops stopped as their trains changed: 1, 0.5 "
+                      "slot-hours lost (left 0.5 h)", self.out[0])
+        self.assertIn("    2026-10-12: 1 stopped, 1800 s lost", self.out[0])
 
     def test_no_records_is_2(self):
         self.assertEqual(self.main("--no-github"), 2)

@@ -3284,6 +3284,49 @@ class TickAhead(Tick):
         self.assertTrue(any("STOPPED-SPENT #3 %s" % SHA_Q[:10] in line
                             for line in self.lines))
 
+    def spent_tick(self, spent_tops):
+        merger = self.merger(entries=[entry(2, SHA_P, TREE_1)])
+        with open(os.path.join(merger, "ahead.json")) as handle:
+            said = json.load(handle)
+        if spent_tops is not None:
+            said["spent_tops"] = spent_tops
+        with open(os.path.join(merger, "ahead.json"), "w") as handle:
+            json.dump(said, handle)
+        self.hold(2, "#3 %s %s pid=4343 ahead" % (
+            SHA_Q, pc.iso(T0 - datetime.timedelta(seconds=754))))
+        stopped = []
+        run = FakeRun((is_pulls, done([], 0, heads_tsv())))
+        old = pc.STOP_SPENT, pc.tree_of
+        pc.STOP_SPENT, pc.tree_of = True, lambda *a: TREE_2
+        try:
+            pc.tick(self.state_dir, "tok", run, lambda *a: None,
+                    self.lines.append, when=T0, slots=2, merger_dir=merger,
+                    stop=lambda pid: stopped.append(pid) or True)
+        finally:
+            pc.STOP_SPENT, pc.tree_of = old
+        self.assertEqual(stopped, [4343])
+        return [line for line in self.lines if "STOPPED-SPENT" in line]
+
+    def test_a_spent_top_logs_its_cause_and_seconds_once(self):
+        # agent-forge #706: what the stop cost, once, on its own line.
+        got = self.spent_tick([{"sha": SHA_Q, "tree": TREE_2, "size": 4,
+                                "why": "push:#6", "at": pc.iso(T0)}])
+        self.assertEqual(len(got), 1)
+        self.assertTrue(got[0].endswith(
+            "; ran=754s cause=push:#6 train=4"), got[0])
+
+    def test_a_spent_top_is_found_by_its_tree_too(self):
+        got = self.spent_tick([{"sha": "9" * 40, "tree": TREE_2, "size": 2,
+                                "why": "main-moved:abcdef0123",
+                                "at": pc.iso(T0)}])
+        self.assertTrue(got[0].endswith(
+            " ran=754s cause=main-moved:abcdef0123 train=2"), got[0])
+
+    def test_a_spent_top_the_merger_says_nothing_of(self):
+        # An older Merger: the seconds still, and no cause.
+        got = self.spent_tick(None)
+        self.assertTrue(got[0].endswith("; ran=754s cause=unknown"), got[0])
+
     def test_a_green_folded_top_stops_the_tops_in_front_of_it(self):
         # Amendment of 2026-11-11: a later train's green top was folded
         # with the train in front of it into the Merger's batch; that
