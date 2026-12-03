@@ -1262,6 +1262,9 @@ ARMED_LABEL = None
 APPROVED_FRESH = datetime.timedelta(minutes=5)
 APPROVED_MAX_CALLS = 30
 APPROVED_FILE = "approved.json"
+# When each open head was first seen, and which armed heads had the
+# label put on after that (#665).
+ARMED_FILE = "armed.json"
 # checks.instances.<name>.reviewed_heads (designs/0064): whether the
 # instance runs a head only once its pull request is released (approved
 # by a reviewer agent, armed, or asked for early), and the block's
@@ -2429,11 +2432,129 @@ def approved_prs(state_dir, state, heads, token, when, run=sh, every=(),
     return approved
 
 
-def armed_prs(heads):
+def armed_prs(heads, fresh=None):
     """labels.armed: the pull requests among `heads` (`open_heads`'
-    tuples) that carry it, for checks.approved_first."""
+    tuples) that carry it, for checks.approved_first. With `fresh`
+    (`fresh_armed`'s set of head shas), only those whose head the
+    label was put on after (agent-forge #665)."""
     return frozenset(head[0] for head in heads
-                     if ARMED_LABEL in (head[5] if len(head) > 5 else ()))
+                     if ARMED_LABEL in (head[5] if len(head) > 5 else ())
+                     and (fresh is None or head[1] in fresh))
+
+
+def fresh_armed(heads, state_dir, token, when, run=sh, out=print):
+    """agent-forge #665: the head shas among `heads` whose pull request
+    carries labels.armed put on after this instance first saw the head,
+    so that a label left on from an earlier head (a reviewer's waiter
+    that died, or a re-read that left it on) neither orders the new
+    head as approved nor releases it. A stale one is logged ARMED-STALE
+    once per head.
+
+    A head's arrival is the tick this instance first saw it open
+    (`seen` in ARMED_FILE, recorded for every open head, every tick),
+    never a time the head's author sets, such as its commit's committer
+    date: an author could backdate one to make an old label cover new
+    code. A head with no first sighting (one already open when the
+    record began) counts as stale, so after an upgrade a reviewer puts
+    the label on again. The label's time is its last `labeled` event,
+    and it counts only if a reviewer agent (REVIEWER_LOGINS) or the
+    owner put it on, logged ARMED-NOT-REVIEWER once otherwise. The
+    owner's orders a head but releases nothing (#578).
+
+    Returns (fresh, by_reviewer): the head shas armed fresh, for
+    ordering, and those of them a reviewer agent armed, for release.
+
+    Answers are kept per head in ARMED_FILE (`heads`): a fresh one for
+    good while the pull request is open, a stale or unread one asked
+    again once older than APPROVED_FRESH (the reviewer may put the
+    label on again), at most APPROVED_MAX_CALLS in a tick. A head
+    GitHub can't say for counts as not armed."""
+    path = os.path.join(state_dir, ARMED_FILE)
+    try:
+        with open(path) as handle:
+            known = json.load(handle)
+    except (OSError, ValueError):
+        known = None
+    if not isinstance(known, dict):
+        known = {}
+    seen = known.get("seen") if isinstance(known.get("seen"), dict) else {}
+    answers = known.get("heads") \
+        if isinstance(known.get("heads"), dict) else {}
+    first = bool(seen) or known.get("started") is not None
+    started = known.get("started") or iso(when)
+    open_shas = {head[1] for head in heads}
+    for sha in open_shas:
+        if sha not in seen:
+            # Before the record began, a head's arrival is unknown.
+            seen[sha] = iso(when) if first else None
+    armed = [(head[0], head[1]) for head in heads
+             if ARMED_LABEL in (head[5] if len(head) > 5 else ())]
+    calls = 0
+    for pr, sha in armed:
+        was = answers.get(sha) if isinstance(answers.get(sha), dict) else {}
+        if was.get("fresh"):
+            continue
+        try:
+            age = when - parse(was["at"])
+        except (KeyError, TypeError, ValueError):
+            age = None
+        if age is not None and age < APPROVED_FRESH:
+            continue
+        if calls >= APPROVED_MAX_CALLS:
+            break
+        calls += 1
+        entry = {"pr": pr, "at": iso(when), "fresh": False}
+        got = labelled_by(pr, token, run, ARMED_LABEL)
+        if got is not None:
+            try:
+                labeled = parse(got[1])
+            except ValueError:
+                labeled = None
+            arrived = seen.get(sha)
+            by = (got[0] or "").lower()
+            if labeled is not None and by not in (REVIEWER_LOGINS
+                                                  | OWNER_LOGINS):
+                # Only a reviewer agent's or the owner's label is a
+                # review: an author whose App can label its own pull
+                # request must not arm it.
+                if not was.get("logged"):
+                    log(state_dir, "ARMED-NOT-REVIEWER #%d %s: %s put on "
+                        "by %s, not a reviewer agent or the owner; not "
+                        "counted" % (pr, sha[:10], ARMED_LABEL, got[0]),
+                        when, out)
+                    entry["logged"] = True
+            elif labeled is not None:
+                entry["fresh"] = arrived is not None \
+                    and labeled > parse(arrived)
+                if by not in REVIEWER_LOGINS:
+                    # The owner's: it orders, but releases nothing (#578).
+                    entry["owner"] = True
+                if not entry["fresh"] and not was.get("logged"):
+                    log(state_dir, "ARMED-STALE #%d %s: %s put on at %s, "
+                        "not after the head was first seen (%s); not "
+                        "counted" % (pr, sha[:10], ARMED_LABEL,
+                                     iso(labeled), arrived or
+                                     "before %s" % started), when, out)
+                    entry["logged"] = True
+        if was.get("logged"):
+            entry["logged"] = True
+        answers[sha] = entry
+    armed_shas = {sha for _, sha in armed}
+    known = {"started": started,
+             "seen": {k: v for k, v in seen.items() if k in open_shas},
+             "heads": {k: v for k, v in answers.items() if k in armed_shas}}
+    try:
+        fd, tmp = tempfile.mkstemp(dir=state_dir, prefix=".armed.")
+        with os.fdopen(fd, "w") as handle:
+            json.dump(known, handle, indent=1, sort_keys=True)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+    fresh = frozenset(sha for sha, v in known["heads"].items()
+                      if isinstance(v, dict) and v.get("fresh"))
+    by_reviewer = frozenset(sha for sha in fresh
+                            if not known["heads"][sha].get("owner"))
+    return fresh, by_reviewer
 
 
 def open_heads(token, run=sh, why=None):
@@ -2824,12 +2945,15 @@ def awaiting_release(heads, state, state_dir, busy=()):
 
 
 def reviewed(heads, state_dir, approved, by, busy, when, token=None, run=sh,
-             out=print, checkout=None, posting=False):
+             out=print, checkout=None, posting=False, armed=None):
     """checks.instances.<name>.reviewed_heads (designs/0064): `heads`,
     less those this instance holds until their pull request is
     released: approved by a reviewer agent (`approved`, the reviewer
-    named in `by`), carrying labels.armed, or, on a posting tick,
-    carrying EARLY_LABEL, which releases that head only, for good. A
+    named in `by`), carrying labels.armed put on after this
+    instance first saw the head (`armed`, from `fresh_armed`; agent-forge
+    #665), or, on
+    a posting tick, carrying EARLY_LABEL, which releases that head
+    only, for good. A
     draft, another repository's head, a head with a verdict here, one
     a slot is running (a release taken back never stops a run) and one
     labels.rerun queued again are kept as they are. A new head that
@@ -2878,7 +3002,8 @@ def reviewed(heads, state_dir, approved, by, busy, when, token=None, run=sh,
             entry["early"] = why
         elif pr in approved:
             why = "approved by %s" % by.get(pr, "a reviewer")
-        elif ARMED_LABEL and ARMED_LABEL in labels:
+        elif ARMED_LABEL and ARMED_LABEL in labels \
+                and (armed is None or sha in armed):
             why = "armed"
         elif early_on and posting:
             got = labelled_by(pr, token, run, EARLY_LABEL)
@@ -7011,12 +7136,17 @@ def tick(state_dir, token, run=sh, spawn=spawn_worker, out=print, when=None,
         if REVIEWED_HEADS else (), by=by, fresh=APPROVED_FIRST) \
         if APPROVED_FIRST or REVIEWED_HEADS else frozenset()
     APPROVED_PRS = approvals if APPROVED_FIRST else frozenset()
+    armed, released_by = fresh_armed(heads, state_dir, token, when, run,
+                                     out) \
+        if ARMED_LABEL and (APPROVED_FIRST or REVIEWED_HEADS) \
+        else (None, None)
     if APPROVED_FIRST and ARMED_LABEL:
-        APPROVED_PRS = APPROVED_PRS | armed_prs(heads)
+        APPROVED_PRS = APPROVED_PRS | armed_prs(heads, armed)
     # A head this instance holds until a release isn't open, to the rest
     # of the tick (designs/0064).
     heads, held = reviewed(heads, state_dir, approvals, by, busy, when,
-                           token, run, out, checkout, post is not None)
+                           token, run, out, checkout, post is not None,
+                           armed=released_by)
     todo = []
     with state_lock(state_dir):
         state = load(state_dir)
