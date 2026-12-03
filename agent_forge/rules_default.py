@@ -511,6 +511,8 @@ DEFAULT_FALLBACK_HOURS = 2
 NIGHTLY_WAKE = None
 # merge.mode manual (agent-forge #274): rule 23.
 MANUAL = False
+# `labels.armed`, set by setup: an armed pull request is no reviewer's turn.
+ARMED = None
 GREEN_APPROVES = False
 # `router.issue_blocked_by`: "body" (the default), or "agents": an
 # issue's `Blocked-by:` lines may be in a comment by the owner or an
@@ -594,12 +596,13 @@ def configure(project, merger_tool):
     global NIGHTLY_WAKE, ISSUE_BLOCKED_BY, BLOCKER_WRITERS, MANUAL
     global GREEN_APPROVES, STALE_BLOCKER, REVIEW_WAITING
     global BUSY_BACKLOG
-    global URGENT, BUG
+    global URGENT, BUG, ARMED
     merger = merger_tool
     MANUAL = project.section("merge").get("mode") == "manual"
     GREEN_APPROVES = project.section("merge").get("approval") == "green"
     PROJECT = project
     labels = project.section("labels")
+    ARMED = labels.get("armed")
     MERGER = merger.ACT_AS
     OWNER = project.owner.lower()
     WAITING_OWNER = labels.get("waiting_on_owner", "Status:waiting-owner")
@@ -1105,6 +1108,14 @@ def route_pr_rules(pr, roster, when=None):
         return turn(n, author, 7, status.get("createdAt") or head,
                     "is green at %s, and nobody but you can review it: "
                     "merge it, close it, or ask the owner" % head[:7])
+    # agent-forge #745: `labels.armed` is a reviewer's approval waiting
+    # for a green check (designs/0064), posted then by the Merger. The
+    # review is done, so no rule 8 turn: with a slow check (one Mac) the
+    # idle offer handed the same armed pull requests back to their
+    # reviewers every 15 minutes for hours.
+    if ARMED and ARMED in labels:
+        return nobody(n, 8, "its approval is armed (%s): it posts at "
+                      "green" % ARMED)
     # Rule 8. A standing request the author has answered (a comment, or
     # a commit that isn't a merge) is its reviewer's to review again.
     if standing:
