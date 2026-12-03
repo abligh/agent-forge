@@ -847,26 +847,33 @@ class ReviewedHeads(ReviewedCase):
         self.assertEqual(len(self.said("ARMED-STALE")), 1)
 
     def test_a_head_open_before_the_record_began_is_stale(self):
-        # After an upgrade nothing knows when an open head arrived, so its
-        # reviewer puts the label on again, once.
+        # After an upgrade nothing knows when an open head arrived, only
+        # that it was open when the record began, so its reviewer puts
+        # the label on again, once, and that label counts (#740).
         os.remove(os.path.join(self.state_dir, pc.ARMED_FILE))
+        self.labelled[7] = "2026-10-09T11:55:00Z"
         self.tick([(7, base.SHA_A, "false", ["Review:armed"])])
         self.assertEqual(self.spawned, [])
         self.assertEqual(self.said("ARMED-STALE"), [
             "ARMED-STALE mac #7 aaaaaaaaaa: Review:armed put on at "
-            "2026-10-09T12:05:00Z, not after the head was first seen "
+            "2026-10-09T11:55:00Z, not after the head was first seen "
             "(before 2026-10-09T12:00:00Z); not counted"])
+        # Put on again after the record began: it counts.
         self.labelled[7] = "2026-10-09T12:07:00Z"
         self.tick([(7, base.SHA_A, "false", ["Review:armed"])],
                   when=T0 + pc.APPROVED_FRESH)
+        self.assertEqual([s[1] for s in self.spawned], [base.SHA_A])
+        self.assertEqual(self.said("RELEASED"), [
+            "RELEASED mac #7 aaaaaaaaaa: armed"])
+
+    def test_a_label_put_on_as_the_record_began_is_still_stale(self):
+        # The record's first tick: a label at that very moment isn't
+        # after it, so it can't have gone on after the head.
+        os.remove(os.path.join(self.state_dir, pc.ARMED_FILE))
+        self.labelled[7] = pc.iso(T0)
+        self.tick([(7, base.SHA_A, "false", ["Review:armed"])])
         self.assertEqual(self.spawned, [])
-        # A head first seen after the record began counts as usual.
-        self.tick([(8, base.SHA_B, "false", ["Review:armed"])],
-                  when=T0 + 2 * pc.APPROVED_FRESH)
-        self.labelled[8] = "2026-10-09T12:12:00Z"
-        self.tick([(8, base.SHA_B, "false", ["Review:armed"])],
-                  when=T0 + 3 * pc.APPROVED_FRESH)
-        self.assertEqual([s[1] for s in self.spawned], [base.SHA_B])
+        self.assertEqual(len(self.said("ARMED-STALE")), 1)
 
     def test_a_fresh_answer_is_kept_and_not_asked_again(self):
         self.tick([(7, base.SHA_A, "false", ["Review:armed"]),

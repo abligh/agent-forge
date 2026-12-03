@@ -106,6 +106,47 @@ class MergeHelpers(StateCase):
         self.assertEqual(refs.reads[-1], ("build-2", "records.json",
                                           "r" * 40))
 
+    def test_a_record_from_before_a_rerun_isnt_taken(self):
+        # agent-forge #741: labels.rerun moved the green aside at T0; the
+        # helper still lists the run it replaced.
+        old = record(finished=pc.iso(T0 - datetime.timedelta(hours=1)))
+        self.write_state({"reruns": {SHA_A: {
+            "pr": 7, "verdict": old, "queued": pc.iso(T0)}},
+            "waiting": {SHA_A: {"pr": 7, "since": pc.iso(T0)}}})
+        refs = FakeRefs({SHA_A: old}, statuses={SHA_A: [final("success")]})
+        self.assertEqual(self.merge(refs), 0)
+        state = self.state()
+        self.assertNotIn(SHA_A, state["results"])
+        self.assertIn(SHA_A, state["waiting"])
+        # A record of the run made after it is taken as usual.
+        new = record(finished=pc.iso(T0 + datetime.timedelta(minutes=20)))
+        refs = FakeRefs({SHA_A: new}, statuses={SHA_A: [final("success")]},
+                        commit="s" * 40)
+        self.assertEqual(self.merge(refs), 1)
+        self.assertEqual(self.state()["results"][SHA_A]["finished"],
+                         new["finished"])
+
+    def test_a_rerun_undone_by_an_old_record_is_queued_again(self):
+        # agent-forge #741: a head stuck before the fix holds the old
+        # record; it is dropped, so the head is queued again.
+        old = dict(record(finished=pc.iso(T0 - datetime.timedelta(
+            hours=1))), helper="build-2", posted=True)
+        self.write_state({"reruns": {SHA_A: {
+            "pr": 7, "verdict": old, "queued": pc.iso(T0)}},
+            "results": {SHA_A: old}})
+        self.merge(FakeRefs({SHA_A: old}))
+        self.assertNotIn(SHA_A, self.state()["results"])
+        self.assertTrue(any("RERUN-RESTORED #7 aaaaaaaaaa: build-2's record"
+                            in line for line in self.lines))
+        # A local verdict, or a helper's of the run after, is kept.
+        newer = dict(old, finished=pc.iso(T0 + datetime.timedelta(
+            minutes=5)))
+        self.write_state({"reruns": {SHA_A: {
+            "pr": 7, "verdict": old, "queued": pc.iso(T0)}},
+            "results": {SHA_A: newer}})
+        self.merge(FakeRefs({SHA_A: old}))
+        self.assertIn(SHA_A, self.state()["results"])
+
     def test_a_taken_record_writes_a_verdict_line_with_its_host(self):
         # agent-forge #703: as the helper's own run would have, with
         # waited from when the head began to wait here.
