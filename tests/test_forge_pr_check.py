@@ -4572,6 +4572,15 @@ class ApprovedFirst(StateCase):
         with mock.patch.object(pc, "ARMED_LABEL", None):
             self.assertEqual(pc.armed_prs(heads), frozenset())
 
+    def test_an_armed_label_counts_only_on_a_head_it_went_on_after(self):
+        # agent-forge #665: `fresh` is fresh_armed's set of head shas.
+        heads = [(1, SHA_A, "o/r", False, "a", ["Review:armed"]),
+                 (2, SHA_B, "o/r", False, "b", ["Review:armed"])]
+        with mock.patch.object(pc, "ARMED_LABEL", "Review:armed"):
+            self.assertEqual(pc.armed_prs(heads, frozenset({SHA_B})),
+                             frozenset({2}))
+            self.assertEqual(pc.armed_prs(heads, frozenset()), frozenset())
+
     def test_only_a_reviewer_agents_approval_counts(self):
         run = self.reviews({1: [self.REVIEWER], 2: ["someone"], 3: []})
         heads = [(1, SHA_A, REPO, False), (2, SHA_B, REPO, False),

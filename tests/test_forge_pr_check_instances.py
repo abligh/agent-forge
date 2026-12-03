@@ -685,6 +685,15 @@ def is_unlabel(args):
     return args[:2] == ["gh", "api"] and "DELETE" in args
 
 
+def is_timeline(args):
+    return args[:2] == ["gh", "api"] and any("/timeline" in a for a in args)
+
+
+# A timeline whose armed label went on after its head arrived (#665).
+FRESH = "committed\t2026-10-09T11:00:00Z\nlabeled\t2026-10-09T11:30:00Z\n"
+STALE = "labeled\t2026-10-09T11:00:00Z\ncommitted\t2026-10-09T11:30:00Z\n"
+
+
 def pr_of(args):
     return int(next(a for a in args if "/pulls/" in a or "/issues/" in a)
                .replace("/issues/", "/pulls/").split("/pulls/")[1]
@@ -703,9 +712,11 @@ class ReviewedCase(StateCase):
             {"early_label": "run-early"}), None), "mac")
         self.addCleanup(pc.configure, config.Project(example(), None))
         self.approvers = {}
+        self.timelines = {}
         self.posts = []
 
-    def tick(self, heads, posting=True, busy=(), checkout=None, git=()):
+    def tick(self, heads, posting=True, busy=(), checkout=None, git=(),
+             when=T0):
         rows = "".join("%d\t%s\t%s\t%s\t\t%s\n" % (pr, sha, base.REPO,
                                                     draft, json.dumps(labels))
                        for pr, sha, draft, labels in heads)
@@ -714,15 +725,19 @@ class ReviewedCase(StateCase):
             return base.done(args, 0, "".join(
                 login + "\n" for login in self.approvers.get(pr_of(args),
                                                              ())))
+
+        def timeline(args):
+            return base.done(args, 0, self.timelines.get(pr_of(args), FRESH))
         self.run = base.FakeRun(
             (base.is_pulls, base.done([], 0, rows)), (is_reviews, reviews),
+            (is_timeline, timeline),
             (is_events, base.done([], 0, "alice\t2026-10-09T11:00:00Z\n")),
             *git)
         self.spawned = []
         post = (lambda *a: self.posts.append(a) or True) if posting else None
         return pc.tick(self.state_dir, "tok", self.run,
                        lambda *a: self.spawned.append(a), self.lines.append,
-                       when=T0, post=post, slots=1, checkout=checkout)
+                       when=when, post=post, slots=1, checkout=checkout)
 
     def said(self, word):
         return [l.split(" ", 1)[1] for l in self.lines
@@ -781,6 +796,57 @@ class ReviewedHeads(ReviewedCase):
         self.assertNotIn(base.SHA_B, self.state()["waiting"])
         self.assertEqual(self.posts[-1], (base.SHA_B, "pending",
                                           pc.HELD_TEXT))
+
+    def test_an_armed_label_older_than_the_head_doesnt_release_it(self):
+        # agent-forge #665: a label left on from an earlier head (a
+        # reviewer's waiter that died) isn't a review of this one.
+        self.timelines[7] = STALE
+        self.tick([(7, base.SHA_A, "false", ["Review:armed"])])
+        self.assertEqual(self.spawned, [])
+        self.assertEqual(self.said("RELEASED"), [])
+        self.assertEqual(self.said("ARMED-STALE"), [
+            "ARMED-STALE mac #7 aaaaaaaaaa: Review:armed put on at "
+            "2026-10-09T11:00:00Z, before the head (2026-10-09T11:30:00Z); "
+            "not counted"])
+        self.assertEqual(len(self.calls(is_timeline)), 1)
+        # Said once; not asked again within APPROVED_FRESH.
+        self.tick([(7, base.SHA_A, "false", ["Review:armed"])])
+        self.assertEqual(len(self.said("ARMED-STALE")), 1)
+        self.assertEqual(self.calls(is_timeline), [])
+
+    def test_the_label_put_on_again_releases_it(self):
+        self.timelines[7] = STALE
+        self.tick([(7, base.SHA_A, "false", ["Review:armed"])])
+        self.timelines[7] = STALE + "labeled\t2026-10-09T11:50:00Z\n"
+        self.tick([(7, base.SHA_A, "false", ["Review:armed"])],
+                  when=T0 + pc.APPROVED_FRESH)
+        self.assertEqual([s[1] for s in self.spawned], [base.SHA_A])
+        self.assertEqual(self.said("RELEASED"), [
+            "RELEASED mac #7 aaaaaaaaaa: armed"])
+        self.assertEqual(len(self.said("ARMED-STALE")), 1)
+
+    def test_a_force_push_after_the_label_makes_it_stale(self):
+        self.timelines[7] = FRESH + "pushed\t2026-10-09T11:40:00Z\n"
+        self.tick([(7, base.SHA_A, "false", ["Review:armed"])])
+        self.assertEqual(self.spawned, [])
+        self.assertEqual(len(self.said("ARMED-STALE")), 1)
+
+    def test_a_fresh_answer_is_kept_and_not_asked_again(self):
+        self.tick([(7, base.SHA_A, "false", ["Review:armed"]),
+                   (8, base.SHA_B, "false", [])])
+        self.tick([(7, base.SHA_A, "false", ["Review:armed"]),
+                   (8, base.SHA_B, "false", [])],
+                  when=T0 + 2 * pc.APPROVED_FRESH)
+        self.assertEqual(self.calls(is_timeline), [])
+        self.assertEqual(
+            json.load(open(os.path.join(self.state_dir, pc.ARMED_FILE))),
+            {base.SHA_A: {"at": pc.iso(T0), "fresh": True, "pr": 7}})
+
+    def test_a_timeline_github_cant_give_counts_as_not_armed(self):
+        self.timelines[7] = ""
+        self.tick([(7, base.SHA_A, "false", ["Review:armed"])])
+        self.assertEqual(self.spawned, [])
+        self.assertEqual(self.said("ARMED-STALE"), [])
 
     def test_a_run_started_is_kept_when_its_release_is_taken_back(self):
         heads = [(7, base.SHA_A, base.REPO, False, "", [])]
