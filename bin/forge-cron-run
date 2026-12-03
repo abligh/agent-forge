@@ -194,6 +194,25 @@ def fetch_env(env, token):
     return out
 
 
+# A ref under one of these is a tool's own cache of something it fetches
+# again (forge-merger's refs/agent-forge-merger/pr/N, for one), so one
+# that points at an object the checkout doesn't have can be dropped. Git
+# refuses every fetch while such a ref exists ("fatal: bad object"), and
+# on 2026-12-03 one stopped a Merger for 32 minutes (issue 724). Refs
+# outside these, branches and tags, are never dropped.
+CACHE_REFS = ("refs/agent-forge-",)
+MAX_BAD_REFS = 20
+BAD_OBJECT = re.compile(r"fatal: bad object (refs/\S+)")
+
+
+def bad_cache_ref(text):
+    """The tool-cache ref a failed fetch's `text` blames, or None."""
+    found = BAD_OBJECT.search(text)
+    if found and found.group(1).startswith(CACHE_REFS):
+        return found.group(1)
+    return None
+
+
 def fetch(repo, branch, write, retry_s, nap=time.sleep, token=None):
     def run():
         if token is None:
@@ -207,6 +226,20 @@ def fetch(repo, branch, write, retry_s, nap=time.sleep, token=None):
         write(text)
         write("RETRY: fetch lost a race for a ref; again in %ss" % retry_s)
         nap(retry_s)
+        got = run()
+        text = (got.stdout + got.stderr).strip()
+    dropped = set()
+    while got.returncode != 0 and len(dropped) < MAX_BAD_REFS:
+        ref = bad_cache_ref(text)
+        if ref is None or ref in dropped:
+            break
+        write(text)
+        if git(repo, "update-ref", "--no-deref", "-d", ref).returncode != 0:
+            break
+        dropped.add(ref)
+        write("DROPPED-BAD-REF: %s pointed at an object the checkout "
+              "doesn't have; a tool's own cache, so dropped and fetched "
+              "again" % ref)
         got = run()
         text = (got.stdout + got.stderr).strip()
     if text:

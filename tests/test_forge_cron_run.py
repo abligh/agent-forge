@@ -405,6 +405,34 @@ if flock -n -x "$LOCK" true; then echo lock=free; else echo lock=held; fi
         self.assertIn("SYNC-FAILED: fetch", self.log())
         self.assertNotIn("cwd=", self.log())
 
+    def bad_ref(self, ref):
+        """`ref` in the checkout, pointing at an object it doesn't have."""
+        path = os.path.join(self.cron, ".git", *ref.split("/"))
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as handle:
+            handle.write("0af7cfa48d3c08fe2f4c112b18e0a377ae1d66a9\n")
+
+    def test_a_tools_cache_ref_to_a_missing_object_is_dropped(self):
+        # Issue 724: git refuses every fetch while such a ref exists.
+        self.bad_ref("refs/agent-forge-merger/pr/7")
+        self.bad_ref("refs/agent-forge-merger/pr/8")
+        self.assertEqual(self.run_tool("report"), 0)
+        log = self.log()
+        self.assertIn("DROPPED-BAD-REF: refs/agent-forge-merger/pr/7", log)
+        self.assertIn("DROPPED-BAD-REF: refs/agent-forge-merger/pr/8", log)
+        self.assertIn("cwd=", log)
+        self.assertEqual(self.r.git(self.cron, "for-each-ref",
+                                    "refs/agent-forge-merger").stdout.strip(), "")
+
+    def test_a_branch_to_a_missing_object_is_never_dropped(self):
+        self.bad_ref("refs/heads/kept")
+        self.assertEqual(self.run_tool("report"), 2)
+        log = self.log()
+        self.assertIn("SYNC-FAILED: fetch", log)
+        self.assertNotIn("DROPPED-BAD-REF", log)
+        self.assertTrue(os.path.exists(
+            os.path.join(self.cron, ".git", "refs", "heads", "kept")))
+
     def test_an_app_token_for_the_job(self):
         self.run_tool("report", env={"FORGE_CRON_APP": "Merger"})
         self.assertIn("as Merger\n", self.log())
