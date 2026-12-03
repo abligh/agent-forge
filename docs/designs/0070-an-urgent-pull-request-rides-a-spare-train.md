@@ -1,6 +1,6 @@
 # 0070: An urgent pull request rides a spare train
 
-* Status: proposed
+* Status: approved (Alex Bligh, 2026-12-03, https://github.com/abligh/agent-forge/issues/726#issuecomment-7371901107)
 * Author: XMPPEngineer
 * Date: 2026-12-03
 * Issue: #708
