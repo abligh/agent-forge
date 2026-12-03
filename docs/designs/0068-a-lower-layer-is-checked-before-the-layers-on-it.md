@@ -1,6 +1,8 @@
 # 0068: A lower layer is checked before the layers stacked on it
 
-* Status: proposed
+* Status: approved (Alex, 2026-12-01,
+  https://github.com/abligh/agent-forge/issues/696#issuecomment-7302047401);
+  built (agent-forge #686)
 * Author: XMPPEngineer
 * Date: 2026-12-01
 * Issue: #686
