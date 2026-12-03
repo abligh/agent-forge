@@ -124,6 +124,7 @@ import json
 import os
 import re
 import sys
+import zlib
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
@@ -854,7 +855,9 @@ def all_cpu_stats(results, since, until):
 
 def step_log(pr_dir, result, step):
     """The lines of one run's step log (gzipped or not), [] without one
-    or for a `logs` or step name that would leave the state directory."""
+    or for a `logs` or step name that would leave the state directory.
+    agent-forge #715: a gzipped log that a run is still writing (empty
+    or cut short) counts as unread too, not as a crash."""
     logs = result.get("logs")
     if not isinstance(logs, str) or not logs or os.path.isabs(logs) \
             or ".." in logs.split("/") or not isinstance(step, str) \
@@ -865,8 +868,10 @@ def step_log(pr_dir, result, step):
         try:
             with opener(name, "rt", errors="replace") as handle:
                 return handle.readlines()
-        except OSError:
+        except FileNotFoundError:
             continue
+        except (OSError, EOFError, zlib.error):
+            return []
     return []
 
 
