@@ -49,6 +49,7 @@ Identity, signing and decisions, which agents run:
 
 | Tool | What it does |
 | --- | --- |
+| [`forge-api-calls`](docs/tools/forge-api-calls.md) | Counts the GitHub calls each cron job made, from forge-cron-run's tally. |
 | [`forge-app-token`](docs/tools/forge-app-token.md) | Mints an installation token for one agent's GitHub App. |
 | [`forge-git-credential`](docs/tools/forge-git-credential.md) | Gives git the stamped agent's App token as its push credential. |
 | [`forge-worktree-identity`](docs/tools/forge-worktree-identity.md) | Stamps a worktree's git identity as an agent's bot, and verifies it. |

@@ -29,6 +29,8 @@ import time
 import urllib.error
 import urllib.request
 
+from agent_forge import calls
+
 # How long one request may take. Without a bound, a connection GitHub
 # stopped answering holds its caller until the kernel gives up, and a
 # scheduled job doing so holds its lock all that time.
@@ -60,6 +62,9 @@ def api_call(url, token, scheme="Bearer", method="GET", body=None):
     """One request, anonymous when `token` is None. Returns (status,
     decoded body or {}); never raises for an HTTP error. Status 0 means no answer: the network failed, or
     GitHub didn't reply within REQUEST_TIMEOUT_S."""
+    calls.note("graphql" if url.rstrip("/").endswith("/graphql") else "rest",
+               method, "/graphql" if url.rstrip("/").endswith("/graphql")
+               else calls.template(url))
     data = None if body is None else json.dumps(body).encode()
     headers = {"Accept": "application/vnd.github+json",
                "X-GitHub-Api-Version": "2022-11-28",

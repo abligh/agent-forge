@@ -1,0 +1,67 @@
+#!/usr/bin/env python3
+"""Which job spent the GitHub calls (agent-forge #736).
+
+    forge-api-calls [--minutes N] [--top K] [--logdir DIR]
+
+Summarises the call tally forge-cron-run keeps (agent_forge/calls.py):
+the calls noted in the last N minutes (default 60), counted by tool, and
+under each tool its K most-called kinds of call (default 8). A
+`gh api --paginate` is counted once, and marked: its pages are more.
+
+The tally is in forge-cron-run's log directory, `$FORGE_CRON_LOGDIR`
+(default ~/cron-logs), unless --logdir names another.
+"""
+import argparse
+import collections
+import datetime
+import os
+import sys
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, os.path.dirname(HERE))
+from agent_forge import calls  # noqa: E402
+
+
+def summary(rows, minutes, top):
+    by_tool = collections.Counter()
+    kinds = collections.defaultdict(collections.Counter)
+    for _when, tool, kind, method, path, paginate in rows:
+        by_tool[tool] += 1
+        kinds[tool][(kind, method, path, paginate)] += 1
+    total = sum(by_tool.values())
+    lines = ["%d calls in the last %d minutes (%.1f a minute)"
+             % (total, minutes, total / max(minutes, 1))]
+    for tool, n in by_tool.most_common():
+        lines.append("")
+        lines.append("%6d  %s" % (n, tool))
+        for (kind, method, path, paginate), m in kinds[tool].most_common(top):
+            lines.append("%6d    %s %s %s%s" % (
+                m, kind, method, path, " (paginated)" if paginate else ""))
+    return lines
+
+
+def main(argv=None, environ=None, out=print, now=None):
+    environ = os.environ if environ is None else environ
+    parser = argparse.ArgumentParser(
+        prog="forge-api-calls",
+        description="Which job spent the GitHub calls.")
+    parser.add_argument("--minutes", type=int, default=60)
+    parser.add_argument("--top", type=int, default=8)
+    parser.add_argument("--logdir")
+    args = parser.parse_args(argv)
+    if args.minutes < 1 or args.top < 1:
+        parser.error("--minutes and --top must be at least 1")
+    logdir = os.path.expanduser(
+        args.logdir or environ.get("FORGE_CRON_LOGDIR")
+        or os.path.join(environ.get("HOME") or os.path.expanduser("~"),
+                        "cron-logs"))
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+    since = now - datetime.timedelta(minutes=args.minutes)
+    rows = list(calls.read(logdir, since, today=now.date()))
+    for line in summary(rows, args.minutes, args.top):
+        out(line)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
