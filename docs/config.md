@@ -2167,6 +2167,8 @@ own.
 | `FORGE_AGENT` | `forge-new-body`, `forge-gh-signed`, `forge-queue`, reads through `agent_forge.github` | The agent a session is: its sign-off, and whose App token reads with. Set it in each agent's session environment; never guessed. |
 | `FORGE_BODY_DIR` | `forge-new-body` | Where body files are written (default `${TMPDIR:-/tmp}/agent-forge-bodies/<agent>`). |
 | `FORGE_GITHUB_API` | every tool that calls GitHub | The API's base URL (default `https://api.github.com`), for GitHub Enterprise Server or a test server. |
+| `FORGE_CALL_LOG_DIR` | `forge-cron-run` (sets it), `libexec/gh`, `agent_forge/github.py` | Where each job's GitHub calls are noted, one line a call, in `api-calls-<date>.log` (agent-forge #736; see forge-cron-run, "The call tally"). Unset, nothing is noted. |
+| `FORGE_CALL_TOOL` | `forge-cron-run` (sets it) | The job's tool, as its calls are noted. |
 | `FORGE_CRON_APP` | `forge-cron-run` | The App (an agent or machinery name) whose token the job gets as `GH_TOKEN`. |
 | `FORGE_CRON_LOGDIR`, `FORGE_CRON_PATH`, `FORGE_CRON_LOCK`, `FORGE_CRON_LOCK_WAIT_S`, `FORGE_CRON_PIN_WAIT_S`, `FORGE_CRON_FETCH_RETRY_S`, `FORGE_CRON_GENERATIONS`, `FORGE_CRON_GEN_DIR` | `forge-cron-run` | Where logs go, the job's `PATH`, its lock, how long to wait for it, how long to wait for `forge-install` after a pin bump, how long to retry a failed fetch, and whether jobs run in generations of the checkout (`0` turns them off) and where those go ([tools/forge-cron-run.md](tools/forge-cron-run.md)). |
 | `FORGE_PR_CHECK_SLOTS`, `FORGE_PR_CHECK_MEMORY_MAX`, `FORGE_PR_CHECK_INSTANCE` | `forge-pr-check` | `checks.slots`, `checks.memory_max` and `--instance`, for one host. |

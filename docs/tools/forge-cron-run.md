@@ -61,10 +61,25 @@ exits 2.
 | `HOME` | the user's | The home directory the defaults are under. |
 
 The caller's `PATH` is discarded. The job's `PATH` is this release's
-`bin`, then `FORGE_CRON_PATH`, then `~/.local/bin`, `/usr/local/bin`,
-`/usr/bin` and `/bin`. The rest of the environment is passed on, so
-variables a tool reads (`FORGE_STATE_DIR`, say) can be set on the
-crontab line too.
+`libexec`, then its `bin`, then `FORGE_CRON_PATH`, then `~/.local/bin`,
+`/usr/local/bin`, `/usr/bin` and `/bin`. The rest of the environment is
+passed on, so variables a tool reads (`FORGE_STATE_DIR`, say) can be set
+on the crontab line too.
+
+**The call tally** (agent-forge #736). An App's installation has 5,000
+REST calls an hour, shared by every job acting as it, and GitHub says
+how many are used but not by whom. So every job gets
+`FORGE_CALL_LOG_DIR` (the log directory) and `FORGE_CALL_TOOL` (its
+tool's name), and `libexec/gh`, first on its `PATH`, writes one line
+for each `gh` the job runs and then execs the real `gh`, the next on
+`PATH`, leaving its input, output and status alone. The tools' own
+requests (`agent_forge/github.py`'s `api_call`) are noted the same way.
+The lines go to `api-calls-<YYYY-MM-DD>.log` in the log directory: the
+time, the tool, `rest`, `graphql` or `gh`, the method and the path as a
+template (no query, numbers as `N`, commit ids as `SHA`), and
+`paginate` for a `gh api --paginate`, whose pages aren't counted. No
+field, body or header is written. Days older than 7 are removed when a
+job starts. [forge-api-calls](forge-api-calls.md) summarises them.
 
 ## Configuration
 

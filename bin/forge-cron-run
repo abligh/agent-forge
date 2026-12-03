@@ -101,7 +101,7 @@ import time
 HERE = os.path.dirname(os.path.realpath(__file__))
 INSTALL = os.path.dirname(HERE)
 sys.path.insert(0, INSTALL)
-from agent_forge import config, github, locks  # noqa: E402
+from agent_forge import calls, config, github, locks  # noqa: E402
 
 
 class Stop(Exception):
@@ -152,7 +152,9 @@ def cron_env(environ):
     # gate's forge-commit-identity) must come from the release the job
     # started on, not through ~/.local/bin and the installation's
     # symlink, which forge-install --versions may move meanwhile.
-    parts = [HERE]
+    # Then, ahead of everything, libexec's `gh`, which notes each call in
+    # the tally (agent_forge/calls.py, #736) and execs the real one.
+    parts = [os.path.join(INSTALL, "libexec"), HERE]
     parts += [p for p in env.get("FORGE_CRON_PATH", "").split(":") if p]
     parts += [os.path.join(home, ".local", "bin"), "/usr/local/bin",
               "/usr/bin", "/bin"]
@@ -451,6 +453,10 @@ def main(argv=None, environ=None, mint=default_mint, clock=time.monotonic,
     pin_wait = float(environ.get("FORGE_CRON_PIN_WAIT_S", "600"))
     os.makedirs(logdir, exist_ok=True)
     name = os.path.basename(tool)
+    # The call tally (#736): every GitHub call the job makes, by tool.
+    env[calls.LOG_DIR_ENV] = logdir
+    env[calls.TOOL_ENV] = name
+    calls.prune(logdir)
     log_path = os.path.join(logdir, name + ".log")
     key = re.sub(r"[^A-Za-z0-9_.-]", "_", os.path.realpath(repo).strip("/"))
     wanted = os.path.join(logdir, ".forge-cron.%s.sync-wanted" % key)

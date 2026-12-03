@@ -99,9 +99,37 @@ class CronRun(unittest.TestCase):
                 if l.startswith("path=")][0][5:].split(":")
         # A tool a job runs by name comes from the release the job
         # started on (designs/0015), not through a symlink that moves.
-        self.assertEqual(path[0], tool.HERE)
-        self.assertEqual(path[1], "/opt/tool/bin")
+        # Ahead of it, libexec's gh, which notes each call (#736).
+        self.assertEqual(path[0], os.path.join(tool.INSTALL, "libexec"))
+        self.assertEqual(path[1], tool.HERE)
+        self.assertEqual(path[2], "/opt/tool/bin")
         self.assertEqual(path[-3:], ["/usr/local/bin", "/usr/bin", "/bin"])
+
+    def test_each_gh_call_is_noted_and_the_real_gh_runs(self):
+        # #736: the shim notes the call with the job's tool, then execs
+        # the next gh on PATH, its output and status unchanged.
+        real = os.path.join(self.r.dir, "realbin")
+        os.makedirs(real)
+        with open(os.path.join(real, "gh"), "w") as handle:
+            handle.write("#!/bin/sh\necho \"real gh $*\"\nexit 3\n")
+        os.chmod(os.path.join(real, "gh"), 0o755)
+        self.add_tool("calls", "#!/bin/sh\n"
+                      "gh api --paginate repos/example/widget/pulls/12\n"
+                      "echo status=$?\n")
+        self.push("calls")
+        self.env["FORGE_CRON_PATH"] = real
+        self.run_tool("calls")
+        self.assertIn("real gh api --paginate repos/example/widget/pulls/12",
+                      self.log("calls"))
+        self.assertIn("status=3", self.log("calls"))
+        days = [n for n in os.listdir(self.logs)
+                if n.startswith("api-calls-")]
+        self.assertEqual(len(days), 1)
+        with open(os.path.join(self.logs, days[0])) as handle:
+            fields = handle.read().split()
+        self.assertEqual(fields[1:], ["calls", "rest", "GET",
+                                      "/repos/example/widget/pulls/N",
+                                      "paginate"])
 
     def test_local_edits_are_reset(self):
         with open(os.path.join(self.cron, "tools", "report"), "a") as handle:
