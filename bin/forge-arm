@@ -16,7 +16,8 @@ unreviewed ones. This does both, from one record.
 **Arming** (`forge-arm PR SHA`) checks that SHA is the open pull
 request's head, puts the label on (taking it off first if it was
 already there, so that its `labeled` event is newer than the head, as
-`forge-pr-check` requires), and records the pull request, head, body
+`forge-pr-check` requires), reads the head again and takes the label
+off, refusing, if it moved meanwhile, and records the pull request, head, body
 and any `--also` contexts in the agent's state. Arming a pull request
 again replaces its record.
 
@@ -43,8 +44,9 @@ the label and still has the armed head; with `--check` it exits 1 if
 any doesn't (drift).
 
 The agent is $FORGE_AGENT, whose App's token is used (else $GH_TOKEN).
-Exit 0 done; 1 refused (the head isn't SHA, the pull request isn't
-open, or --check found drift); 2 GitHub or the configuration failed.
+Exit 0 done; 1 refused (the head isn't SHA, before or just after
+the label goes on, the pull request isn't open, or --check found
+drift); 2 GitHub or the configuration failed.
 """
 import argparse
 import datetime
@@ -139,6 +141,17 @@ class Arm:
             # Its labeled event must be newer than this head (#665).
             self.label_off(pr)
         self.label_on(pr)
+        # A push while the label went on would leave it on a head the
+        # reviewer never read (#732): read the head again, and take the
+        # label off if it moved.
+        state, head, _ = self.pull(pr)
+        if state != "open" or head != sha:
+            self.label_off(pr)
+            self.out("%s: #%d's head moved to %s while %s went on; label "
+                     "taken off, not armed" % (PROG, pr,
+                                              (head or "unknown")[:10],
+                                              self.label))
+            return 1
         records = self.load()
         records[str(pr)] = {"sha": sha, "body": body, "also": also,
                             "armed": iso(when)}

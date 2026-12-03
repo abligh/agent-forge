@@ -23,6 +23,7 @@ class FakeGitHub:
         self.statuses = {}
         self.calls = []
         self.fail = None
+        self.push_on_label = None
 
     def __call__(self, url, token, scheme="Bearer", method="GET", body=None):
         path = url.split("api.github.com", 1)[1]
@@ -39,6 +40,8 @@ class FakeGitHub:
         if method == "POST" and path.endswith("/labels"):
             pr = int(path.split("/issues/")[1].split("/")[0])
             self.pulls[pr]["labels"].update(body["labels"])
+            if self.push_on_label:
+                self.pulls[pr]["sha"] = self.push_on_label
             return 200, []
         if method == "DELETE" and "/labels/" in path:
             pr = int(path.split("/issues/")[1].split("/")[0])
@@ -117,6 +120,14 @@ class Arming(Case):
         self.assertEqual(self.arm(), 1)
         self.assertEqual(self.gh.pulls[7]["labels"], set())
         self.assertEqual(self.records(), {})
+
+    def test_a_push_while_the_label_goes_on_is_refused(self):
+        # The head is read again after labelling (agent-forge #732).
+        self.gh.push_on_label = NEW
+        self.assertEqual(self.arm(), 1)
+        self.assertEqual(self.gh.pulls[7]["labels"], set())
+        self.assertEqual(self.records(), {})
+        self.assertIn("moved to bbbbbbbbbb", self.out[0])
 
     def test_a_closed_pull_request_is_refused(self):
         self.gh.pulls[7]["state"] = "closed"

@@ -68,7 +68,10 @@ request is open and SHA is its head. It then puts the label on. If the
 label was already there it is taken off first, so that its `labeled`
 event is newer than the head: `forge-pr-check` counts the label only
 when it was put on after the check first saw the head (agent-forge
-#665). It records the pull request, head, body and `--also` contexts in
+#665). It then reads the head again: if it moved while the label went
+on, the label comes off and it refuses (exit 1), so the label never
+stays on a head the reviewer didn't read (agent-forge #732). It
+records the pull request, head, body and `--also` contexts in
 `<state>/<project>/arm/<agent>.json` and prints `ARMED #<pr> <sha>`.
 Arming the same pull request again replaces its record.
 
@@ -96,7 +99,7 @@ file.
 | Status | Meaning |
 | --- | --- |
 | 0 | Done. |
-| 1 | Refused: SHA isn't the pull request's head, or it isn't open; or `--list --check` found drift. |
+| 1 | Refused: SHA isn't the pull request's head, before or just after the label goes on, or it isn't open; or `--list --check` found drift. |
 | 2 | A usage error, no `FORGE_AGENT`, no `labels.armed`, no token, the configuration unreadable, another run for the agent holding the lock, or a GitHub call failed. A tick that fails keeps the records it hadn't finished. |
 
 ## See also
