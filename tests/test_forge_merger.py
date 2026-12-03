@@ -12798,9 +12798,17 @@ class ToldLeft(unittest.TestCase):
                                                      m.TRAIN_LEFT_FILE)))
 
     def test_layers_that_go_with_it_are_told_whose_leave_took_them(self):
-        self.assertEqual(m.left_reasons([[6, "left the queue", [7]]]), {
-            6: "left the queue",
-            7: "it is stacked on #6, which left: left the queue"})
+        why = "no longer merges cleanly onto train 2's base"
+        self.assertEqual(m.left_reasons([[6, why, [7]]]), {
+            6: why, 7: "it is stacked on #6, which left: " + why})
+
+    def test_leaves_told_another_way_get_no_reason_comment(self):
+        self.assertEqual(m.left_reasons([
+            [6, "left the queue", [7]],
+            [8, "updated by the Merger to 0123456789; out of the queue "
+                "until its check", []],
+            [9, "pushed 0123456789 mid-train", []]]), {
+            9: "pushed 0123456789 mid-train"})
 
     def test_a_release_carries_the_reason(self):
         m.tell_boarded(self.github, self.state, [{"pr": 6}],

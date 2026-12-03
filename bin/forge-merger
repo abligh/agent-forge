@@ -10391,13 +10391,23 @@ def tell_boarded(github, state_dir, entries, heads, live, reasons=None):
     return told
 
 
+# agent-forge #706: leaves a pull request already hears about another
+# way, so no reason comment is posted for them: one that left the queue
+# (a hand-back, a lost approval or a hold says so itself) and one the
+# Merger updated (its own update notice says so).
+QUIET_LEAVES = ("left the queue", "updated by the Merger to ")
+
+
 def left_reasons(left):
     """agent-forge #706: {pr: why} for `left`, cut_trains'
     `note["left"]` ([pr, why, [layers that went with it]]): each that
     left a train this tick, and each layer that went with it, said as
-    stacked on the one that left."""
+    stacked on the one that left. Leaves in QUIET_LEAVES are left out,
+    with their layers."""
     reasons = {}
     for number, why, layers in left or ():
+        if why.startswith(QUIET_LEAVES):
+            continue
         reasons.setdefault(number, why)
         for layer in layers:
             reasons.setdefault(layer, "it is stacked on #%d, which left: %s"
