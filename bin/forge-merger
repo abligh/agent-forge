@@ -3440,17 +3440,108 @@ def parse_pages(text):
     raise ValueError("%d JSON documents that are not all arrays" % len(docs))
 
 
-class GitHub:
-    """`gh api` with a token, as one place tests replace."""
+# agent-forge #736: a head's statuses, read again each tick, as
+# conditional requests: GitHub answers 304 for an unchanged list, and a
+# 304 doesn't count against the installation's hourly calls. Kept in the
+# state dir as {path: {"etag", "value", "used"}}, an entry dropped once
+# unused for ETAG_KEEP.
+ETAG_FILE = "status-etags.json"
+ETAG_KEEP = datetime.timedelta(hours=6)
+_STATUSES = re.compile(r"/commits/[0-9a-f]{40}/statuses\?")
+_HTTP = re.compile(r"^HTTP/\S+ (\d{3})", re.M)
 
-    def __init__(self, token, run=sh):
+
+def load_etags(state_dir):
+    """The status ETag cache (ETAG_FILE), or {} if there is none."""
+    try:
+        with open(os.path.join(state_dir, ETAG_FILE)) as handle:
+            got = json.load(handle)
+    except (OSError, ValueError):
+        return {}
+    return got if isinstance(got, dict) else {}
+
+
+def save_etags(state_dir, etags, when):
+    """Write the cache back, less entries unused for ETAG_KEEP. Never
+    raises: a cache that can't be written costs calls, nothing else."""
+    kept = {}
+    for path, entry in etags.items():
+        try:
+            if when - parse_time(entry["used"]) <= ETAG_KEEP:
+                kept[path] = entry
+        except (KeyError, TypeError, ValueError):
+            continue
+    try:
+        fd, tmp = tempfile.mkstemp(dir=state_dir, prefix=".etags.")
+        with os.fdopen(fd, "w") as handle:
+            json.dump(kept, handle, separators=(",", ":"))
+        os.replace(tmp, os.path.join(state_dir, ETAG_FILE))
+    except OSError:
+        pass
+
+
+def is_statuses(args):
+    """Whether `args` (`gh api` arguments) are `status_path`'s."""
+    return len(args) == 2 and args[0] == "--paginate" \
+        and bool(_STATUSES.search(args[1]))
+
+
+class GitHub:
+    """`gh api` with a token, as one place tests replace. With `etags`
+    (load_etags' dict), a head's statuses are asked for conditionally
+    (agent-forge #736)."""
+
+    def __init__(self, token, run=sh, etags=None):
         self.env = dict(os.environ, GH_TOKEN=token)
         self.run = run
         self.fetched = {}
+        self.etags = etags
+
+    def conditional(self, args):
+        """`api(*args)` for `status_path`'s arguments, asked with the
+        cached ETag: on 304 the cached list, otherwise the new one,
+        cached with its ETag. A list longer than a page is read whole
+        again with --paginate, keeping the first page's ETag: statuses
+        come newest first, so an unchanged first page means an
+        unchanged list."""
+        path = args[1]
+        entry = self.etags.get(path)
+        head = ["gh", "api", "-i"]
+        if isinstance(entry, dict) and entry.get("etag"):
+            head += ["-H", "If-None-Match: %s" % entry["etag"]]
+        got = self.run(head + [path], env=self.env)
+        status = _HTTP.search(got.stdout or "")
+        now = iso(datetime.datetime.now(datetime.timezone.utc))
+        if status and status.group(1) == "304" and isinstance(entry, dict) \
+                and "value" in entry:
+            entry["used"] = now
+            return entry["value"]
+        if got.returncode != 0:
+            raise RuntimeError("gh api %s: %s" % (path, got.stderr.strip()))
+        text = got.stdout or ""
+        split = re.search(r"\r?\n\r?\n", text)
+        headers, body = (text[:split.start()], text[split.end():]) \
+            if split else ("", text)
+        etag = re.search(r"^etag:\s*(.+?)\s*$", headers, re.M | re.I)
+        link = re.search(r"^link:.*rel=\"next\"", headers, re.M | re.I)
+        if link:
+            full = self.run(["gh", "api"] + list(args), env=self.env)
+            if full.returncode != 0:
+                raise RuntimeError("gh api %s: %s"
+                                   % (path, full.stderr.strip()))
+            value = parse_pages(full.stdout)
+        else:
+            value = parse_pages(body)
+        if etag:
+            self.etags[path] = {"etag": etag.group(1), "value": value,
+                                "used": now}
+        return value
 
     def api(self, *args):
         if args in self.fetched:
             return self.fetched.pop(args)
+        if self.etags is not None and is_statuses(args):
+            return self.conditional(args)
         got = self.run(["gh", "api"] + list(args), env=self.env)
         if got.returncode != 0:
             raise RuntimeError("gh api %s: %s" % (args[0], got.stderr.strip()))
@@ -3472,11 +3563,21 @@ class GitHub:
             return
 
         def get(path):
+            if self.etags is not None and is_statuses(path):
+                try:
+                    return path, self.conditional(path)
+                except (RuntimeError, ValueError):
+                    return path, None
             got = self.run(["gh", "api"] + list(path), env=self.env)
             return path, got
 
         with concurrent.futures.ThreadPoolExecutor(workers) as pool:
             for path, got in pool.map(get, paths):
+                if got is None:
+                    continue
+                if self.etags is not None and is_statuses(path):
+                    self.fetched[path] = got
+                    continue
                 if got.returncode == 0:
                     try:
                         self.fetched[path] = parse_pages(got.stdout)
@@ -13466,8 +13567,10 @@ def main(argv=None, run=sh, out=print, environ=None, mint=mint,
         try:
             # After a merge, the next pull request is taken at once
             # rather than on the next event or cron tick.
+            etags = load_etags(state_dir)
             for _ in range(TICKS_PER_RUN):
-                record = tick(repo, state_dir, GitHub(token, run), run,
+                record = tick(repo, state_dir, GitHub(token, run, etags),
+                              run,
                               out, live=not args.dry_run, send=send,
                               **({"check_state": check_state}
                                  if check_state is not None else {}))
@@ -13476,6 +13579,10 @@ def main(argv=None, run=sh, out=print, environ=None, mint=mint,
         except (RuntimeError, KeyError, TypeError, ValueError) as err:
             out("FAILED: %s" % err)
             return 2
+        finally:
+            if "etags" in locals():
+                save_etags(state_dir, etags,
+                           datetime.datetime.now(datetime.timezone.utc))
     return 2 if "stalled" in (record or {}) else 0
 
 
