@@ -455,6 +455,22 @@ class UnitsSelected(unittest.TestCase):
         self.assertEqual(got["runs"], 0)
         self.assertIsNone(tool.units_selected_text(got))
 
+    def test_a_log_still_being_written_is_unread(self):
+        # agent-forge #715: a live run's .log.gz is empty or cut short.
+        import gzip
+        self.log("a", "tools", "selected 10 of 100 (10%)")
+        folder = os.path.join(self.dir.name, "logs")
+        for run, data in (("b", b""),
+                          ("c", gzip.compress(b"selected 3 of 9\n")[:-12]),
+                          ("d", b"not gzip at all")):
+            os.makedirs(os.path.join(folder, run))
+            with open(os.path.join(folder, run, "tools.log.gz"),
+                      "wb") as handle:
+                handle.write(data)
+        got = self.stats({r: self.run_(r) for r in "abcd"})
+        self.assertEqual((got["runs"], got["selected"], got["of"]),
+                         (1, 10, 100))
+
     def test_the_report_line(self):
         self.log("a", "tools", "selected 10 of 100 (10%)")
         self.log("b", "tools", "selected 30 of 100 (30%)")
