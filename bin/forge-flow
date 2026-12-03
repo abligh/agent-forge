@@ -88,7 +88,10 @@ Between panels 2 and 3, the recent trains (the last
 `--recent-trains`, default 8, from merger.jsonl: when each was cut, its
 carriages, what became of each member, merged, left, the culprit or
 re-cut, and of the train, merged, partly merged, red or re-cut, and how
-long it took), the trains now (merger/ahead.json, drawn as
+long it took; a member that left says why, from the Merger's TRAIN-LEFT,
+and only a red verdict on a top whose tree the train still predicted
+makes the train red, never a run stopped, or ended, after a member
+left it), the trains now (merger/ahead.json, drawn as
 trains: an engine, then each carriage, a base and the stacked layers
 boarding with it, a box) and the stacks now (the last Merger record's
 `stacked on #N` holds, each a tree rooted at its base, with where the
@@ -1627,9 +1630,12 @@ class Flow:
         true is the train's own merge), a hand-back (`suspect`: true is
         the culprit a red train's search found red on its own), by
         boarding a train cut later (re-cut), or by going missing from
-        the trains (left: its hold says why, else a push, a lost
+        the trains (left: the record's `told_left` says why, as the
+        Merger's TRAIN-LEFT did, else its hold, else a push, a lost
         approval or a close). A record without `trains` (a search going
-        on, say) only settles members by its decisions."""
+        on, say) only settles members by its decisions. When each
+        member went is kept (`gone`), so the train's story counts only
+        the runs of its own predictions."""
         cut, active = [], []
         # A record's `trains` are as cut before its own merges: a member
         # merged is never a train again (#10777 on 2026-11-12 showed as
@@ -1641,11 +1647,17 @@ class Flow:
                 t["current"].remove(pr)
             t["out"][str(pr)] = {"outcome": outcome, "why": why,
                                  "at": stamp(at)}
+            t["gone"][pr] = at
             t["last"] = at
 
         for r in self.records:
             at = r["_t"]
             held = {str(k): str(v) for k, v in (r.get("held") or {}).items()}
+            # agent-forge #706: why each that left a train this tick
+            # left it (the Merger's TRAIN-LEFT), when it was told.
+            told = {i.get("pr"): str(i.get("why")) for i in
+                    r.get("told_left") or () if isinstance(i, dict)
+                    and i.get("why")}
             for d in r.get("decisions") or ():
                 pr = d.get("pr")
                 if d.get("action") == "MERGE" \
@@ -1691,7 +1703,8 @@ class Flow:
                     t = {"cut_t": at, "prs": list(part),
                          "carriages": carriages_of(
                              [{"pr": n} for n in part], below),
-                         "current": list(part), "out": {}, "end": None,
+                         "current": list(part), "out": {}, "gone": {},
+                         "end": None,
                          "last": at, "events": events}
                     fresh.append(t)
                 going[id(t)] = part
@@ -1707,8 +1720,9 @@ class Flow:
                                "at %s (%s)" % (stamp(at), why_recut), at)
                     else:
                         settle(t, pr, "left", "left the trains: %s" % (
-                            held.get(str(pr)) or "a push, a lost approval "
-                            "or a close took it out of the queue"), at)
+                            told.get(pr) or held.get(str(pr)) or "a push, "
+                            "a lost approval or a close took it out of "
+                            "the queue"), at)
                 if not t["current"]:
                     active.remove(t)
                     t["end"] = at
@@ -1721,16 +1735,43 @@ class Flow:
         return out
 
     def _train_story(self, t):
-        """One train of `recent_trains`, as the page shows it."""
+        """One train of `recent_trains`, as the page shows it.
+
+        Its tops are the runs of its own predictions: a member's runs
+        started while it was in the train. One that has left it, or
+        boarded a later train, is tested for another tree from then on,
+        and that tree's red is not this train's. The train is red only
+        on a red verdict on a tree it still predicted (agent-forge
+        #706): a top's run during which a member left the train (or was
+        re-cut) is `spent`, the members that went listed: its tree held
+        them and is predicted no more, so whatever the run says judges
+        nothing here (stopped, as stop_spent stops it, or red, as a run
+        kept for a left top can go). A red given before a member left
+        is still the train's. A member that left is shown as left, with
+        why, never as a red test."""
         end = t["end"]
         until = end or self.now
+        gone = t.get("gone") or {}
         runs = [r for r in self.runs if r["kind"] == "ahead"
-                and r["pr"] in t["prs"] and t["cut_t"] <= r["t"] <= until]
-        tops = [{"pr": r["pr"], "sha": r["sha"][:10],
-                 "res": r["end"]["res"] if r["end"] else "running",
-                 "ran": r["end"]["ran"] if r["end"] else None,
-                 "at": stamp(r["t"])} for r in runs]
-        red = any(x["res"].startswith("red") for x in tops)
+                and r["pr"] in t["prs"]
+                and t["cut_t"] <= r["t"] <= gone.get(r["pr"], until)]
+        tops = []
+        for r in runs:
+            top = {"pr": r["pr"], "sha": r["sha"][:10],
+                   "res": r["end"]["res"] if r["end"] else "running",
+                   "ran": r["end"]["ran"] if r["end"] else None,
+                   "at": stamp(r["t"])}
+            # The members that left while it ran: its tree held them.
+            spent = sorted(int(k) for k, m in t["out"].items()
+                           if m["outcome"] in ("left", "recut")
+                           and r["t"] < gone[int(k)] and (
+                               r["end"] is None
+                               or r["end"]["t"] > gone[int(k)]))
+            if spent:
+                top["spent"] = spent
+            tops.append(top)
+        red = any(x["res"].startswith("red") and not x.get("spent")
+                  for x in tops)
         searched = any(r.get("_state") == SEARCH for r in self.records
                        if t["cut_t"] <= r["_t"] <= until)
         members = {}
@@ -2808,9 +2849,12 @@ def recent_html(data):
         last = tops[-1] if tops else None
         top = ""
         if last:
-            top = " · top run %s%s" % (esc(last["res"]), " after %s"
-                                       % duration_text(last["ran"] // 60)
-                                       if last.get("ran") else "")
+            top = " · top run %s%s%s" % (
+                esc(last["res"]), " after %s" % duration_text(
+                    last["ran"] // 60) if last.get("ran") else "",
+                ", after %s left the train" % ", ".join(
+                    "#%d" % n for n in last["spent"])
+                if last.get("spent") else "")
         n, c = len(t["prs"]), len(t["carriages"])
         rows.append(
             '<div class="rtrain %s%s"><p class="lab"><span class="ob o-%s">'
@@ -2838,7 +2882,10 @@ def recent_html(data):
             "hand-backs (<i>suspect</i>: the culprit a red train's search "
             "found), and the build check's runs of the tops. A member that "
             "boards a train cut later was re-cut; one that drops out of "
-            "the trains otherwise left (its hold says why). Hover a "
+            "the trains otherwise left (the Merger's TRAIN-LEFT, else its "
+            "hold, says why): it is never the train's red. A top run that "
+            "a member left during judges a tree no longer predicted, and "
+            "doesn't make the train red. Hover a "
             "member for what became of it. The time is from the cut to "
             "the train's last member leaving it.</p></section>"
             % ("".join(rows), key, len(recent)))

@@ -1048,6 +1048,108 @@ class RecentTrains(Base):
         self.assertEqual(tool.recent_engine({}, {"outcome": "merged"}), (
             "t-green", "merged: green lamp, flag out", True))
 
+    # agent-forge #706: #3, the top, leaves the train when the default
+    # branch moved; its run goes on (or is stopped) after it left, and
+    # #2 then tops what is left of the train.
+    LEFT = "no longer merges cleanly onto train 1's base after main " \
+        "moved to 9999999999"
+    LEFT_RECORDS = [
+        rec("10:00:00", [1, 2, 3], [], trains=[[1, 2, 3]],
+            train_events=["cut"]),
+        rec("10:10:00", [1, 2], [], trains=[[1, 2]], train_events=["left"],
+            told_left=[{"pr": 3, "head": sha("3"), "why": LEFT,
+                        "result": "done"}]),
+        rec("10:30:00", [1, 2], [], trains=[[1], [2]],
+            train_events=["main moved", "cut"]),
+    ]
+
+    def left_flow(self, verdicts, worker=()):
+        worker = [header("10:01:00", 3, "3", 1, ahead=True),
+                  header("10:11:00", 2, "2", 2, ahead=True)] + list(worker)
+        return self.flow(worker=worker, verdicts=verdicts,
+                         records=self.LEFT_RECORDS)
+
+    def test_a_member_that_left_is_not_a_red_test(self):
+        for end in ("STOPPED #3 3333333333 after 660s: superseded; no "
+                    "verdict", "VERDICT AHEAD #3 3333333333: red(test) "
+                    "waited=0s ran=840s"):
+            got = self.left_flow([
+                "2026-11-04T10:15:00Z " + end,
+                "2026-11-04T10:25:00Z VERDICT AHEAD #2 2222222222: green "
+                "waited=0s ran=840s"]).recent_trains()[-1]
+            self.assertEqual(got["prs"], [1, 2, 3])
+            left = got["members"]["3"]
+            self.assertEqual(left["outcome"], "left")
+            self.assertEqual(left["why"], "left the trains: " + self.LEFT)
+            # Its run ended after it left: spent, and not the train's red.
+            self.assertEqual(got["outcome"], "re-cut")
+            self.assertEqual(got["why"], "the default branch moved to a "
+                             "tree no train predicted")
+            self.assertEqual(got["tops"][0]["spent"], [3])
+            self.assertNotIn("spent", got["tops"][1])
+            html = tool.recent_html({"recent_trains": [got]})
+            self.assertIn('class="car m-left top" title="left the trains: '
+                          "no longer merges cleanly", html)
+            self.assertNotIn("m-culprit top", html)
+            self.assertNotIn('o-red">red</span> cut', html)
+            self.assertIn("after #3 left the train", tool.recent_html({
+                "recent_trains": [dict(got, tops=got["tops"][:1])]}))
+
+    def test_a_top_run_a_member_left_during_is_spent(self):
+        # #2 leaves the middle of the train while #3's top runs: that
+        # top's tree held #2, and its red is not the train's.
+        records = [
+            rec("10:00:00", [1, 2, 3], [], trains=[[1, 2, 3]],
+                train_events=["cut"]),
+            rec("10:10:00", [1, 3], [], trains=[[1, 3]],
+                train_events=["left"],
+                told_left=[{"pr": 2, "why": self.LEFT}]),
+            rec("10:30:00", [1, 3], [], trains=[[1], [3]],
+                train_events=["main moved", "cut"]),
+        ]
+        got = self.flow(worker=[header("10:01:00", 3, "3", 1, ahead=True)],
+                        verdicts=["2026-11-04T10:15:00Z VERDICT AHEAD #3 "
+                                  "3333333333: red(test) waited=0s "
+                                  "ran=840s"],
+                        records=records).recent_trains()[-1]
+        self.assertEqual(got["tops"][0]["spent"], [2])
+        self.assertEqual(got["outcome"], "re-cut")
+        self.assertEqual(got["members"]["2"]["outcome"], "left")
+        self.assertIn("top run red after 14 min, after #2 left the train",
+                      tool.recent_html({"recent_trains": [got]}))
+
+    def test_a_left_members_runs_in_a_later_train_are_not_this_ones(self):
+        # #3 boards a train cut after it left, whose top goes red: the
+        # train it left is not red for it.
+        records = self.LEFT_RECORDS[:2] + [
+            rec("10:20:00", [1, 2, 3], [], trains=[[1, 2], [3]])]
+        got = self.flow(worker=[
+            header("10:01:00", 3, "3", 1, ahead=True),
+            header("10:21:00", 3, "4", 2, ahead=True)], verdicts=[
+            "2026-11-04T10:05:00Z STOPPED #3 3333333333 after 240s: "
+            "superseded; no verdict",
+            "2026-11-04T10:29:00Z VERDICT AHEAD #3 4444444444: red(test) "
+            "waited=0s ran=480s"], records=records).recent_trains()
+        old = got[-1]
+        self.assertEqual([x["sha"] for x in old["tops"]], ["3333333333"])
+        self.assertEqual(old["outcome"], "running")
+        self.assertNotIn("; red", old["why"])
+        self.assertEqual(got[0]["prs"], [3])
+        self.assertEqual(got[0]["tops"][0]["res"], "red")
+
+    def test_a_red_top_while_its_member_is_in_the_train_is_red(self):
+        # The top went red while #3 was still in the train: that is the
+        # train's red, whatever left after.
+        got = self.left_flow([
+            "2026-11-04T10:09:00Z VERDICT AHEAD #3 3333333333: red(test) "
+            "waited=0s ran=480s"]).recent_trains()[-1]
+        self.assertEqual(got["outcome"], "red")
+        self.assertIn("its top went red", got["why"])
+        self.assertNotIn("spent", got["tops"][0])
+        self.assertEqual(got["members"]["3"]["outcome"], "left")
+        html = tool.recent_html({"recent_trains": [got]})
+        self.assertIn('o-red">red</span> cut', html)
+
     def test_the_page_tells_them(self):
         data = {"recent_trains": self.flow_of().recent_trains()}
         html = tool.recent_html(data)
