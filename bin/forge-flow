@@ -173,6 +173,8 @@ OPEN_RUN = datetime.timedelta(hours=1)
 WINDOWS = (("1h", HOUR), ("6h", 6 * HOUR), ("24h", DAY))
 BASELINE = ("7d", 7 * DAY)
 LANE = "fast"
+# The prefix of a quick slot's name in a run's `slot` (designs/0055).
+QUICK = "quick-"
 HISTORY_DAYS = 7
 # The build-time graph's buckets, in hours.
 BUCKET_HOURS = 6
@@ -210,8 +212,12 @@ RECUT_SAYS = {"main moved": "the default branch moved to a tree no train "
 # A layer's status dot on the page, and a pull request's priority.
 GREEN, ORANGE, RED = "green", "orange", "red"
 URGENT, ELEVATED = "urgent", "elevated"
+# A run's header: `slot N`, `quick slot N` (designs/0055) or `fast lane`,
+# then ` ahead` for a Merger prediction, then the tier forge-pr-check
+# adds with checks.quick (` quick` or ` full`).
 HEADER_RE = re.compile(r"^=== (\S+) worker (?:#(\d+)|main) ([0-9a-f]+) "
-                       r"(?:slot (\d+)|fast lane)( ahead)? ===")
+                       r"(?:(quick )?slot (\d+)|fast lane)( ahead)?"
+                       r"(?: (?:quick|full))? ===")
 STOPPED_RE = re.compile(r"^(\S+) STOPPED (?:#(\d+)|main) ([0-9a-f]+) "
                         r"after (\d+)s")
 MATCHED_AHEAD_RE = re.compile(
@@ -285,10 +291,14 @@ def read_starts(lines, until):
         if at >= until:
             continue
         pr = int(got.group(2)) if got.group(2) else None
-        kind = ("main" if pr is None else "ahead" if got.group(5)
-                else "fast" if got.group(4) is None else "head")
+        number = got.group(5)
+        kind = ("main" if pr is None else "ahead" if got.group(6)
+                else "fast" if number is None else "head")
+        # A quick slot is named apart from the full slot of its number.
+        slot = (LANE if number is None
+                else QUICK + number if got.group(4) else number)
         runs.append({"t": at, "pr": pr, "sha": got.group(3),
-                     "slot": got.group(4) or LANE, "kind": kind})
+                     "slot": slot, "kind": kind})
     runs.sort(key=lambda r: r["t"])
     return runs
 
@@ -804,12 +814,19 @@ class Flow:
         self.run_times = [r["t"] for r in self.runs]
         self.tick_times = [r["_t"] for r in self.records]
         self.slots = slots or self._slots_seen()
+        self.quick_slots = self._quick_slots_seen()
         self._index()
 
     def _slots_seen(self):
         recent = [r["slot"] for r in self.runs[bisect.bisect_left(
-            self.run_times, self.now - BASELINE[1]):] if r["slot"] != LANE]
-        return max((int(s) for s in recent), default=1)
+            self.run_times, self.now - BASELINE[1]):]]
+        return max((int(s) for s in recent if s.isdigit()), default=1)
+
+    def _quick_slots_seen(self):
+        """How many quick slots (designs/0055) ran in the baseline."""
+        return len({r["slot"] for r in self.runs[bisect.bisect_left(
+            self.run_times, self.now - BASELINE[1]):]
+            if r["slot"].startswith(QUICK)})
 
     def tick_at(self, when):
         i = bisect.bisect_right(self.tick_times, when) - 1
@@ -1105,8 +1122,9 @@ class Flow:
         ran = [r["end"]["ran"] for r in runs if built(r)]
         return {"slot_hours": {k: round(v, 1) for k, v in by.most_common()},
                 "slot_hours_used": round(sum(by.values()), 1),
-                "slot_hours_available": round(self.slots * hours, 1),
-                "slots": self.slots,
+                "slot_hours_available": round(
+                    (self.slots + self.quick_slots) * hours, 1),
+                "slots": self.slots, "quick_slots": self.quick_slots,
                 "head_wait_seconds": spread(waited),
                 "run_seconds": dict(spread(ran), mean=mean(ran)),
                 "run_seconds_by_kind": run_times(runs)}
