@@ -146,7 +146,14 @@ class Arm:
         # label off if it moved.
         state, head, _ = self.pull(pr)
         if state != "open" or head != sha:
-            self.label_off(pr)
+            try:
+                self.label_off(pr)
+            except ArmError as e:
+                raise ArmError("#%d's head moved to %s while %s went on, "
+                               "and taking the label off failed, so it is "
+                               "on a head nobody read: take it off by hand "
+                               "(%s)" % (pr, (head or "unknown")[:10],
+                                         self.label, e))
             self.out("%s: #%d's head moved to %s while %s went on; label "
                      "taken off, not armed" % (PROG, pr,
                                               (head or "unknown")[:10],

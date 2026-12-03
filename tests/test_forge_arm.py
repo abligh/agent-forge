@@ -129,6 +129,13 @@ class Arming(Case):
         self.assertEqual(self.records(), {})
         self.assertIn("moved to bbbbbbbbbb", self.out[0])
 
+    def test_a_failed_label_removal_after_a_push_is_loud(self):
+        self.gh.push_on_label = NEW
+        self.gh.fail = "/labels/"
+        self.assertEqual(self.arm(), 2)
+        self.assertIn("on a head nobody read", self.err[0])
+        self.assertEqual(self.records(), {})
+
     def test_a_closed_pull_request_is_refused(self):
         self.gh.pulls[7]["state"] = "closed"
         self.assertEqual(self.arm(), 1)
