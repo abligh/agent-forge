@@ -1,0 +1,308 @@
+#!/usr/bin/env python3
+"""Arm a reviewer's approval: put labels.armed on, and post it when green.
+
+A reviewer agent that has read a head and will approve it once its
+build check is green **arms** the approval. Done by hand, that is two
+steps that drift apart: a waiter that posts the approval on green, and
+`labels.armed`, which tells the build check to run the head ahead of
+unreviewed ones. This does both, from one record.
+
+    forge-arm 7 0123abcd... --body-file review.md
+    forge-arm 7 0123abcd... --body "Reads right." --also vm/mac
+    forge-arm --tick
+    forge-arm --list
+    forge-arm --list --check
+
+**Arming** (`forge-arm PR SHA`) checks that SHA is the open pull
+request's head, puts the label on (taking it off first if it was
+already there, so that its `labeled` event is newer than the head, as
+`forge-pr-check` requires), reads the head again and takes the label
+off, refusing, if it moved meanwhile, and records the pull request, head, body
+and any `--also` contexts in the agent's state. Arming a pull request
+again replaces its record.
+
+**A tick** (`--tick`, from cron or a waiter loop) goes through the
+records:
+- the pull request is closed or merged: the record is dropped (GONE);
+- its head moved: the label comes off and the record is dropped
+  (MOVED), since the review was of the old head;
+- `checks.context` or an `--also` context is red (`failure` or
+  `error`) on the head: the label comes off and the record is dropped
+  (RED), for the reviewer to re-read at a fix;
+- every one of them is green: the approval is posted on that head
+  (`APPROVE`, with the recorded body, `commit_id` the head), the label
+  comes off and the record is dropped (APPROVED);
+- else it waits, and a label found missing is put on again
+  (RELABELLED), so the two never drift.
+
+**No judgment is the tool's.** It posts only what the reviewer armed,
+on the head the reviewer read, once the checks the reviewer named are
+green; the reviewer decided.
+
+**--list** prints each record beside whether its pull request carries
+the label and still has the armed head; with `--check` it exits 1 if
+any doesn't (drift).
+
+The agent is $FORGE_AGENT, whose App's token is used (else $GH_TOKEN).
+Exit 0 done; 1 refused (the head isn't SHA, before or just after
+the label goes on, the pull request isn't open, or --check found
+drift); 2 GitHub or the configuration failed.
+"""
+import argparse
+import datetime
+import json
+import os
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+from agent_forge import config, github, locks  # noqa: E402
+
+PROG = "forge-arm"
+DEFAULT_CONTEXT = "vm/build-and-test"
+GREEN = ("success",)
+RED = ("failure", "error")
+
+
+class ArmError(Exception):
+    """GitHub or the configuration failed: exit 2."""
+
+
+def now_utc():
+    return datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
+
+
+def iso(when):
+    return when.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+class Arm:
+    """One agent's armed approvals on one project."""
+
+    def __init__(self, project, agent, token, call=github.api_call,
+                 environ=None, out=print):
+        self.repo = project.repo
+        self.label = project.section("labels").get("armed")
+        self.context = project.section("checks").get("context",
+                                                     DEFAULT_CONTEXT)
+        self.token, self.call, self.out = token, call, out
+        self.path = os.path.join(
+            locks.state_dir(project.name, "arm", environ), agent + ".json")
+
+    def api(self, method, path, body=None, ok=(200,)):
+        status, got = github.rest(self.token, method,
+                                  "/repos/%s%s" % (self.repo, path), body,
+                                  call=self.call)
+        if status not in ok:
+            raise ArmError("%s %s: GitHub answered %s" % (method, path,
+                                                         status))
+        return status, got
+
+    def load(self):
+        try:
+            with open(self.path) as handle:
+                records = json.load(handle)
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError) as e:
+            raise ArmError("cannot read %s: %s" % (self.path, e))
+        return records if isinstance(records, dict) else {}
+
+    def save(self, records):
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(self.path),
+                                   prefix=".arm.")
+        with os.fdopen(fd, "w") as handle:
+            json.dump(records, handle, indent=1, sort_keys=True)
+        os.replace(tmp, self.path)
+
+    def pull(self, pr):
+        _, got = self.api("GET", "/pulls/%d" % pr)
+        labels = [l.get("name") for l in got.get("labels") or []]
+        return (got.get("state"), (got.get("head") or {}).get("sha"),
+                self.label in labels)
+
+    def label_on(self, pr):
+        self.api("POST", "/issues/%d/labels" % pr, {"labels": [self.label]})
+
+    def label_off(self, pr):
+        self.api("DELETE", "/issues/%d/labels/%s" % (pr, self.label),
+                 ok=(200, 404))
+
+    def arm(self, pr, sha, body, also, when):
+        state, head, labelled = self.pull(pr)
+        if state != "open":
+            self.out("%s: #%d is %s, not open; not armed" % (PROG, pr, state))
+            return 1
+        if head != sha:
+            self.out("%s: #%d's head is %s, not %s; not armed"
+                     % (PROG, pr, (head or "unknown")[:10], sha[:10]))
+            return 1
+        if labelled:
+            # Its labeled event must be newer than this head (#665).
+            self.label_off(pr)
+        self.label_on(pr)
+        # A push while the label went on would leave it on a head the
+        # reviewer never read (#732): read the head again, and take the
+        # label off if it moved.
+        state, head, _ = self.pull(pr)
+        if state != "open" or head != sha:
+            try:
+                self.label_off(pr)
+            except ArmError as e:
+                raise ArmError("#%d's head moved to %s while %s went on, "
+                               "and taking the label off failed, so it is "
+                               "on a head nobody read: take it off by hand "
+                               "(%s)" % (pr, (head or "unknown")[:10],
+                                         self.label, e))
+            self.out("%s: #%d's head moved to %s while %s went on; label "
+                     "taken off, not armed" % (PROG, pr,
+                                              (head or "unknown")[:10],
+                                              self.label))
+            return 1
+        records = self.load()
+        records[str(pr)] = {"sha": sha, "body": body, "also": also,
+                            "armed": iso(when)}
+        self.save(records)
+        self.out("ARMED #%d %s" % (pr, sha[:10]))
+        return 0
+
+    def states(self, sha):
+        """{context: state}, the newest status of each context on sha."""
+        _, got = self.api("GET", "/commits/%s/status" % sha)
+        return {s.get("context"): s.get("state")
+                for s in got.get("statuses") or []}
+
+    def tick(self):
+        records = self.load()
+        for key in sorted(records, key=int):
+            record = records[key]
+            pr, sha = int(key), record["sha"]
+            state, head, labelled = self.pull(pr)
+            if state != "open":
+                del records[key]
+                self.out("GONE #%d %s: %s" % (pr, sha[:10], state))
+                continue
+            if head != sha:
+                if labelled:
+                    self.label_off(pr)
+                del records[key]
+                self.out("MOVED #%d %s: the head is now %s; disarmed"
+                         % (pr, sha[:10], (head or "unknown")[:10]))
+                continue
+            wanted = [self.context] + list(record.get("also") or [])
+            have = self.states(sha)
+            red = [c for c in wanted if have.get(c) in RED]
+            if red:
+                if labelled:
+                    self.label_off(pr)
+                del records[key]
+                self.out("RED #%d %s: %s; disarmed"
+                         % (pr, sha[:10], ", ".join(red)))
+                continue
+            if all(have.get(c) in GREEN for c in wanted):
+                self.api("POST", "/pulls/%d/reviews" % pr,
+                         {"commit_id": sha, "event": "APPROVE",
+                          "body": record.get("body") or ""})
+                if labelled:
+                    self.label_off(pr)
+                del records[key]
+                self.out("APPROVED #%d %s" % (pr, sha[:10]))
+                continue
+            if not labelled:
+                self.label_on(pr)
+                self.out("RELABELLED #%d %s: %s was missing"
+                         % (pr, sha[:10], self.label))
+            self.save(records)
+        self.save(records)
+        return 0
+
+    def listing(self, check):
+        drift = False
+        records = self.load()
+        for key in sorted(records, key=int):
+            record = records[key]
+            pr, sha = int(key), record["sha"]
+            state, head, labelled = self.pull(pr)
+            fine = state == "open" and head == sha and labelled
+            drift = drift or not fine
+            self.out("#%d %s armed %s: %s, %s, %s" % (
+                pr, sha[:10], record.get("armed", "?"), state,
+                "head unchanged" if head == sha else
+                "head now %s" % (head or "unknown")[:10],
+                "labelled" if labelled else "NOT labelled"))
+        return 1 if check and drift else 0
+
+
+def main(argv=None, out=print, err=None, call=github.api_call,
+         load=config.load, environ=None, clock=now_utc):
+    err = err or (lambda line: print(line, file=sys.stderr))
+    environ = os.environ if environ is None else environ
+    parser = argparse.ArgumentParser(prog=PROG,
+                                     description=__doc__.splitlines()[0])
+    parser.add_argument("pr", nargs="?", type=int)
+    parser.add_argument("sha", nargs="?")
+    parser.add_argument("--body", default=None)
+    parser.add_argument("--body-file")
+    parser.add_argument("--also", action="append", default=[],
+                        metavar="CONTEXT")
+    parser.add_argument("--tick", action="store_true")
+    parser.add_argument("--list", action="store_true")
+    parser.add_argument("--check", action="store_true")
+    args = parser.parse_args(argv)
+    modes = sum([args.tick, args.list, args.pr is not None])
+    if modes != 1 or (args.pr is not None and not args.sha) \
+            or (args.check and not args.list):
+        err("%s: give PR SHA, --tick or --list [--check]" % PROG)
+        return 2
+    if args.sha and (len(args.sha) != 40
+                     or any(c not in "0123456789abcdef" for c in args.sha)):
+        err("%s: SHA must be a full 40-character commit id" % PROG)
+        return 2
+    agent = environ.get("FORGE_AGENT")
+    if not agent:
+        err("%s: set FORGE_AGENT to the reviewer agent" % PROG)
+        return 2
+    try:
+        project = load(environ=environ)
+    except config.ConfigError as e:
+        err("%s: %s" % (PROG, e))
+        return 2
+    if not project.section("labels").get("armed"):
+        err("%s: the configuration has no labels.armed" % PROG)
+        return 2
+    try:
+        token = github.token(project, agent, call)
+    except (github.MintError, KeyError, OSError):
+        token = environ.get("GH_TOKEN")
+    if not token:
+        err("%s: no token: %s's App didn't mint and GH_TOKEN is unset"
+            % (PROG, agent))
+        return 2
+    body = args.body
+    if args.body_file:
+        try:
+            with open(args.body_file) as handle:
+                body = handle.read()
+        except OSError as e:
+            err("%s: %s" % (PROG, e))
+            return 2
+    arm = Arm(project, agent, token, call, environ, out)
+    lock = locks.try_lock(arm.path + ".lock", "%s %d" % (PROG, os.getpid()))
+    if lock is None:
+        err("%s: another %s for %s is running" % (PROG, PROG, agent))
+        return 2
+    try:
+        if args.tick:
+            return arm.tick()
+        if args.list:
+            return arm.listing(args.check)
+        return arm.arm(args.pr, args.sha, body or "", args.also, clock())
+    except ArmError as e:
+        err("%s: %s" % (PROG, e))
+        return 2
+    finally:
+        lock.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
