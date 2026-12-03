@@ -685,15 +685,6 @@ def is_unlabel(args):
     return args[:2] == ["gh", "api"] and "DELETE" in args
 
 
-def is_timeline(args):
-    return args[:2] == ["gh", "api"] and any("/timeline" in a for a in args)
-
-
-# A timeline whose armed label went on after its head arrived (#665).
-FRESH = "committed\t2026-10-09T11:00:00Z\nlabeled\t2026-10-09T11:30:00Z\n"
-STALE = "labeled\t2026-10-09T11:00:00Z\ncommitted\t2026-10-09T11:30:00Z\n"
-
-
 def pr_of(args):
     return int(next(a for a in args if "/pulls/" in a or "/issues/" in a)
                .replace("/issues/", "/pulls/").split("/pulls/")[1]
@@ -712,8 +703,13 @@ class ReviewedCase(StateCase):
             {"early_label": "run-early"}), None), "mac")
         self.addCleanup(pc.configure, config.Project(example(), None))
         self.approvers = {}
-        self.timelines = {}
+        # When each pull request's labels were last put on (#665): after
+        # T0, when this instance first sees the heads, unless a test says.
+        self.labelled = {}
         self.posts = []
+        # The first-sighting record began before these tests' heads.
+        with open(os.path.join(self.state_dir, pc.ARMED_FILE), "w") as f:
+            json.dump({"started": "2026-10-09T00:00:00Z"}, f)
 
     def tick(self, heads, posting=True, busy=(), checkout=None, git=(),
              when=T0):
@@ -726,12 +722,14 @@ class ReviewedCase(StateCase):
                 login + "\n" for login in self.approvers.get(pr_of(args),
                                                              ())))
 
-        def timeline(args):
-            return base.done(args, 0, self.timelines.get(pr_of(args), FRESH))
+        def events(args):
+            at = self.labelled.get(pr_of(args), "2026-10-09T12:05:00Z")
+            if at is None:
+                return base.done(args, 1, "", "boom")
+            return base.done(args, 0, "alice\t%s\n" % at)
         self.run = base.FakeRun(
             (base.is_pulls, base.done([], 0, rows)), (is_reviews, reviews),
-            (is_timeline, timeline),
-            (is_events, base.done([], 0, "alice\t2026-10-09T11:00:00Z\n")),
+            (is_events, events),
             *git)
         self.spawned = []
         post = (lambda *a: self.posts.append(a) or True) if posting else None
@@ -800,24 +798,43 @@ class ReviewedHeads(ReviewedCase):
     def test_an_armed_label_older_than_the_head_doesnt_release_it(self):
         # agent-forge #665: a label left on from an earlier head (a
         # reviewer's waiter that died) isn't a review of this one.
-        self.timelines[7] = STALE
+        self.labelled[7] = "2026-10-09T11:00:00Z"
         self.tick([(7, base.SHA_A, "false", ["Review:armed"])])
         self.assertEqual(self.spawned, [])
         self.assertEqual(self.said("RELEASED"), [])
         self.assertEqual(self.said("ARMED-STALE"), [
             "ARMED-STALE mac #7 aaaaaaaaaa: Review:armed put on at "
-            "2026-10-09T11:00:00Z, before the head (2026-10-09T11:30:00Z); "
-            "not counted"])
-        self.assertEqual(len(self.calls(is_timeline)), 1)
+            "2026-10-09T11:00:00Z, not after the head was first seen "
+            "(2026-10-09T12:00:00Z); not counted"])
+        self.assertEqual(len(self.calls(is_events)), 1)
         # Said once; not asked again within APPROVED_FRESH.
         self.tick([(7, base.SHA_A, "false", ["Review:armed"])])
         self.assertEqual(len(self.said("ARMED-STALE")), 1)
-        self.assertEqual(self.calls(is_timeline), [])
+        self.assertEqual(self.calls(is_events), [])
+
+    def test_a_new_head_under_a_label_from_the_last_one_is_stale(self):
+        # The label went on at 12:05 for SHA_A; SHA_B arrives at 12:10.
+        self.tick([(7, base.SHA_A, "false", ["Review:armed"])])
+        self.assertEqual([s[1] for s in self.spawned], [base.SHA_A])
+        later = T0 + datetime.timedelta(minutes=10)
+        self.tick([(7, base.SHA_B, "false", ["Review:armed"])], when=later)
+        self.assertEqual(self.spawned, [])
+        self.assertEqual(len(self.said("ARMED-STALE")), 1)
+
+    def test_arrival_is_never_a_time_the_author_sets(self):
+        # Only this instance's first sighting times a head: nothing about
+        # the commit is read, so a backdated commit changes nothing.
+        later = T0 + datetime.timedelta(minutes=10)
+        self.tick([(7, base.SHA_A, "false", ["Review:armed"])], when=later)
+        self.assertEqual(self.spawned, [])
+        self.assertFalse([c for c in self.run.calls
+                          if any("/commits" in a or "/timeline" in a
+                                 for a in c["args"])])
 
     def test_the_label_put_on_again_releases_it(self):
-        self.timelines[7] = STALE
+        self.labelled[7] = "2026-10-09T11:00:00Z"
         self.tick([(7, base.SHA_A, "false", ["Review:armed"])])
-        self.timelines[7] = STALE + "labeled\t2026-10-09T11:50:00Z\n"
+        self.labelled[7] = "2026-10-09T12:03:00Z"
         self.tick([(7, base.SHA_A, "false", ["Review:armed"])],
                   when=T0 + pc.APPROVED_FRESH)
         self.assertEqual([s[1] for s in self.spawned], [base.SHA_A])
@@ -825,11 +842,27 @@ class ReviewedHeads(ReviewedCase):
             "RELEASED mac #7 aaaaaaaaaa: armed"])
         self.assertEqual(len(self.said("ARMED-STALE")), 1)
 
-    def test_a_force_push_after_the_label_makes_it_stale(self):
-        self.timelines[7] = FRESH + "pushed\t2026-10-09T11:40:00Z\n"
+    def test_a_head_open_before_the_record_began_is_stale(self):
+        # After an upgrade nothing knows when an open head arrived, so its
+        # reviewer puts the label on again, once.
+        os.remove(os.path.join(self.state_dir, pc.ARMED_FILE))
         self.tick([(7, base.SHA_A, "false", ["Review:armed"])])
         self.assertEqual(self.spawned, [])
-        self.assertEqual(len(self.said("ARMED-STALE")), 1)
+        self.assertEqual(self.said("ARMED-STALE"), [
+            "ARMED-STALE mac #7 aaaaaaaaaa: Review:armed put on at "
+            "2026-10-09T12:05:00Z, not after the head was first seen "
+            "(before 2026-10-09T12:00:00Z); not counted"])
+        self.labelled[7] = "2026-10-09T12:07:00Z"
+        self.tick([(7, base.SHA_A, "false", ["Review:armed"])],
+                  when=T0 + pc.APPROVED_FRESH)
+        self.assertEqual(self.spawned, [])
+        # A head first seen after the record began counts as usual.
+        self.tick([(8, base.SHA_B, "false", ["Review:armed"])],
+                  when=T0 + 2 * pc.APPROVED_FRESH)
+        self.labelled[8] = "2026-10-09T12:12:00Z"
+        self.tick([(8, base.SHA_B, "false", ["Review:armed"])],
+                  when=T0 + 3 * pc.APPROVED_FRESH)
+        self.assertEqual([s[1] for s in self.spawned], [base.SHA_B])
 
     def test_a_fresh_answer_is_kept_and_not_asked_again(self):
         self.tick([(7, base.SHA_A, "false", ["Review:armed"]),
@@ -837,13 +870,15 @@ class ReviewedHeads(ReviewedCase):
         self.tick([(7, base.SHA_A, "false", ["Review:armed"]),
                    (8, base.SHA_B, "false", [])],
                   when=T0 + 2 * pc.APPROVED_FRESH)
-        self.assertEqual(self.calls(is_timeline), [])
-        self.assertEqual(
-            json.load(open(os.path.join(self.state_dir, pc.ARMED_FILE))),
-            {base.SHA_A: {"at": pc.iso(T0), "fresh": True, "pr": 7}})
+        self.assertEqual(self.calls(is_events), [])
+        kept = json.load(open(os.path.join(self.state_dir, pc.ARMED_FILE)))
+        self.assertEqual(kept["heads"], {base.SHA_A: {
+            "at": pc.iso(T0), "fresh": True, "pr": 7}})
+        self.assertEqual(kept["seen"], {base.SHA_A: pc.iso(T0),
+                                        base.SHA_B: pc.iso(T0)})
 
-    def test_a_timeline_github_cant_give_counts_as_not_armed(self):
-        self.timelines[7] = ""
+    def test_a_label_github_cant_date_counts_as_not_armed(self):
+        self.labelled[7] = None
         self.tick([(7, base.SHA_A, "false", ["Review:armed"])])
         self.assertEqual(self.spawned, [])
         self.assertEqual(self.said("ARMED-STALE"), [])

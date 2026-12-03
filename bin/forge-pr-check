@@ -1262,7 +1262,8 @@ ARMED_LABEL = None
 APPROVED_FRESH = datetime.timedelta(minutes=5)
 APPROVED_MAX_CALLS = 30
 APPROVED_FILE = "approved.json"
-# Which armed heads had the label put on after they arrived (#665).
+# When each open head was first seen, and which armed heads had the
+# label put on after that (#665).
 ARMED_FILE = "armed.json"
 # checks.instances.<name>.reviewed_heads (designs/0064): whether the
 # instance runs a head only once its pull request is released (approved
@@ -2441,66 +2442,50 @@ def armed_prs(heads, fresh=None):
                      and (fresh is None or head[1] in fresh))
 
 
-def armed_times(pr, sha, token, run=sh):
-    """(when labels.armed was last put on pull request pr, when its
-    head `sha` reached it), from its timeline, or None if GitHub can't
-    say. The head reached it no earlier than its commit's committer
-    date, nor than the last force-push to its branch; a push of an
-    older commit, without force, is the one case this reads as
-    earlier than it was."""
-    got = gh(["--paginate", "repos/%s/issues/%d/timeline?per_page=100"
-              % (REPO_SLUG, pr), "--jq",
-              '.[] | if .event == "labeled" and .label.name == %s then '
-              '["labeled", .created_at] elif .event == '
-              '"head_ref_force_pushed" then ["pushed", .created_at] '
-              'elif .event == "committed" and .sha == %s then '
-              '["committed", (.committer.date // "")] else empty end '
-              '| @tsv' % (json.dumps(ARMED_LABEL), json.dumps(sha))],
-             token, run)
-    if got.returncode != 0:
-        return None
-    labeled, arrived = None, None
-    for line in got.stdout.splitlines():
-        what, _, stamp = line.partition("\t")
-        try:
-            at = parse(stamp.strip())
-        except ValueError:
-            continue
-        if what == "labeled":
-            labeled = at if labeled is None else max(labeled, at)
-        elif what in ("pushed", "committed"):
-            arrived = at if arrived is None else max(arrived, at)
-    if labeled is None or arrived is None:
-        return None
-    return labeled, arrived
-
-
 def fresh_armed(heads, state_dir, token, when, run=sh, out=print):
     """agent-forge #665: the head shas among `heads` whose pull request
-    carries labels.armed put on after the head reached it, so that a
-    label left on from an earlier head (a reviewer's waiter that died,
-    or a re-read that left it on) neither orders the new head as
-    approved nor releases it. A stale one is logged ARMED-STALE once
-    per head.
+    carries labels.armed put on after this instance first saw the head,
+    so that a label left on from an earlier head (a reviewer's waiter
+    that died, or a re-read that left it on) neither orders the new
+    head as approved nor releases it. A stale one is logged ARMED-STALE
+    once per head.
 
-    The answer is kept per head in ARMED_FILE: a fresh one for good
-    while the pull request is open, a stale or unread one asked again
-    once older than APPROVED_FRESH (the reviewer may put the label on
-    again), at most APPROVED_MAX_CALLS in a tick. A head GitHub can't
-    say for counts as not armed."""
+    A head's arrival is the tick this instance first saw it open
+    (`seen` in ARMED_FILE, recorded for every open head, every tick),
+    never a time the head's author sets, such as its commit's committer
+    date: an author could backdate one to make an old label cover new
+    code. A head with no first sighting (one already open when the
+    record began) counts as stale, so after an upgrade a reviewer puts
+    the label on again. The label's time is its last `labeled` event.
+
+    Answers are kept per head in ARMED_FILE (`heads`): a fresh one for
+    good while the pull request is open, a stale or unread one asked
+    again once older than APPROVED_FRESH (the reviewer may put the
+    label on again), at most APPROVED_MAX_CALLS in a tick. A head
+    GitHub can't say for counts as not armed."""
     path = os.path.join(state_dir, ARMED_FILE)
     try:
         with open(path) as handle:
             known = json.load(handle)
     except (OSError, ValueError):
-        known = {}
+        known = None
     if not isinstance(known, dict):
         known = {}
+    seen = known.get("seen") if isinstance(known.get("seen"), dict) else {}
+    answers = known.get("heads") \
+        if isinstance(known.get("heads"), dict) else {}
+    first = bool(seen) or known.get("started") is not None
+    started = known.get("started") or iso(when)
+    open_shas = {head[1] for head in heads}
+    for sha in open_shas:
+        if sha not in seen:
+            # Before the record began, a head's arrival is unknown.
+            seen[sha] = iso(when) if first else None
     armed = [(head[0], head[1]) for head in heads
              if ARMED_LABEL in (head[5] if len(head) > 5 else ())]
     calls = 0
     for pr, sha in armed:
-        was = known.get(sha) if isinstance(known.get(sha), dict) else {}
+        was = answers.get(sha) if isinstance(answers.get(sha), dict) else {}
         if was.get("fresh"):
             continue
         try:
@@ -2512,22 +2497,31 @@ def fresh_armed(heads, state_dir, token, when, run=sh, out=print):
         if calls >= APPROVED_MAX_CALLS:
             break
         calls += 1
-        got = armed_times(pr, sha, token, run)
         entry = {"pr": pr, "at": iso(when), "fresh": False}
+        got = labelled_by(pr, token, run, ARMED_LABEL)
         if got is not None:
-            labeled, arrived = got
-            entry["fresh"] = labeled >= arrived
-            if not entry["fresh"] and not was.get("logged"):
-                log(state_dir, "ARMED-STALE #%d %s: %s put on at %s, "
-                    "before the head (%s); not counted"
-                    % (pr, sha[:10], ARMED_LABEL, iso(labeled),
-                       iso(arrived)), when, out)
-                entry["logged"] = True
+            try:
+                labeled = parse(got[1])
+            except ValueError:
+                labeled = None
+            arrived = seen.get(sha)
+            if labeled is not None:
+                entry["fresh"] = arrived is not None \
+                    and labeled > parse(arrived)
+                if not entry["fresh"] and not was.get("logged"):
+                    log(state_dir, "ARMED-STALE #%d %s: %s put on at %s, "
+                        "not after the head was first seen (%s); not "
+                        "counted" % (pr, sha[:10], ARMED_LABEL,
+                                     iso(labeled), arrived or
+                                     "before %s" % started), when, out)
+                    entry["logged"] = True
         if was.get("logged"):
             entry["logged"] = True
-        known[sha] = entry
-    live = {sha for _, sha in armed}
-    known = {k: v for k, v in known.items() if k in live}
+        answers[sha] = entry
+    armed_shas = {sha for _, sha in armed}
+    known = {"started": started,
+             "seen": {k: v for k, v in seen.items() if k in open_shas},
+             "heads": {k: v for k, v in answers.items() if k in armed_shas}}
     try:
         fd, tmp = tempfile.mkstemp(dir=state_dir, prefix=".armed.")
         with os.fdopen(fd, "w") as handle:
@@ -2535,7 +2529,7 @@ def fresh_armed(heads, state_dir, token, when, run=sh, out=print):
         os.replace(tmp, path)
     except OSError:
         pass
-    return frozenset(sha for sha, v in known.items()
+    return frozenset(sha for sha, v in known["heads"].items()
                      if isinstance(v, dict) and v.get("fresh"))
 
 
@@ -2931,8 +2925,9 @@ def reviewed(heads, state_dir, approved, by, busy, when, token=None, run=sh,
     """checks.instances.<name>.reviewed_heads (designs/0064): `heads`,
     less those this instance holds until their pull request is
     released: approved by a reviewer agent (`approved`, the reviewer
-    named in `by`), carrying labels.armed put on after the head
-    reached it (`armed`, from `fresh_armed`; agent-forge #665), or, on
+    named in `by`), carrying labels.armed put on after this
+    instance first saw the head (`armed`, from `fresh_armed`; agent-forge
+    #665), or, on
     a posting tick, carrying EARLY_LABEL, which releases that head
     only, for good. A
     draft, another repository's head, a head with a verdict here, one
