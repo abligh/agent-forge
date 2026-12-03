@@ -6,7 +6,9 @@ lacks the head shows that its steps can be worked out without a
 worktree.
 """
 
+import contextlib
 import datetime
+import io
 import os
 import pathlib
 import subprocess
@@ -485,10 +487,18 @@ class Estimate(GitHeads):
         self.assertFalse([c for c in run.calls if "fetch" in c["args"]])
 
     def test_a_fetch_that_fails_works_nothing_out(self):
-        head = self.pull_request({"README": "changed"})
-        got = pc.lane_steps(self.checkout, head, 99, self.state_dir)
+        self.pull_request({"README": "changed"})
+        got = pc.lane_steps(self.checkout, "e" * 40, 99, self.state_dir)
         self.assertTrue(got["every"].startswith(
             "could not fetch pull/99/head"))
+
+    def test_a_missing_head_ref_is_fetched_by_its_sha(self):
+        # agent-forge #716: no refs/pull/99/head, but the head is
+        # reachable, and GitHub serves it by its sha.
+        head = self.pull_request({"README": "changed"})
+        with contextlib.redirect_stderr(io.StringIO()):
+            got = pc.lane_steps(self.checkout, head, 99, self.state_dir)
+        self.assertNotIn("every", got)
 
     def test_a_head_that_moved_works_nothing_out(self):
         self.pull_request({"README": "changed"})
