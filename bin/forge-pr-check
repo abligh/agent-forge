@@ -2482,8 +2482,9 @@ def fresh_armed(heads, state_dir, token, when, run=sh, out=print):
     never a time the head's author sets, such as its commit's committer
     date: an author could backdate one to make an old label cover new
     code. A head with no first sighting (one already open when the
-    record began) counts as stale, so after an upgrade a reviewer puts
-    the label on again. The label's time is its last `labeled` event,
+    record began) counts as first seen when the record began: a label
+    put on before then is stale, so after an upgrade a reviewer puts the
+    label on again, and that one counts (agent-forge #740). The label's time is its last `labeled` event,
     and it counts only if a reviewer agent (REVIEWER_LOGINS) or the
     owner put it on, logged ARMED-NOT-REVIEWER once otherwise. The
     owner's orders a head but releases nothing (#578).
@@ -2537,7 +2538,8 @@ def fresh_armed(heads, state_dir, token, when, run=sh, out=print):
                 labeled = parse(got[1])
             except ValueError:
                 labeled = None
-            arrived = seen.get(sha)
+            # Open when the record began: it arrived by then (#740).
+            arrived = seen.get(sha) or started
             by = (got[0] or "").lower()
             if labeled is not None and by not in (REVIEWER_LOGINS
                                                   | OWNER_LOGINS):
@@ -2560,8 +2562,9 @@ def fresh_armed(heads, state_dir, token, when, run=sh, out=print):
                     log(state_dir, "ARMED-STALE #%d %s: %s put on at %s, "
                         "not after the head was first seen (%s); not "
                         "counted" % (pr, sha[:10], ARMED_LABEL,
-                                     iso(labeled), arrived or
-                                     "before %s" % started), when, out)
+                                     iso(labeled), arrived if
+                                     seen.get(sha) else "before %s"
+                                     % started), when, out)
                     entry["logged"] = True
         if was.get("logged"):
             entry["logged"] = True
@@ -4844,12 +4847,15 @@ def merge_helpers(state_dir, refs, checkout, when, run=sh, out=print,
                  if isinstance(r, dict) and isinstance(r.get("sha"), str)]
         running_ += [dict(r, host=host) for r in heads]
         with state_lock(state_dir):
-            results = load(state_dir)["results"]
+            loaded = load(state_dir)
+        results = loaded["results"]
+        reruns = loaded.get("reruns") or {}
         old_refused = set(last.get("refused") or ())
         mine = set()
         for sha, record in sorted((data.get("records") or {}).items()):
             if not isinstance(record, dict) or sha in results \
-                    or sha in old_refused or sha in taken:
+                    or sha in old_refused or sha in taken \
+                    or before_rerun(record, reruns.get(sha)):
                 continue
             why = judge_record(sha, record, host, refs, checkout, run)
             if why:
@@ -4865,6 +4871,16 @@ def merge_helpers(state_dir, refs, checkout, when, run=sh, out=print,
     queued = {}
     with state_lock(state_dir):
         state = load(state_dir)
+        for sha, record in list(state["results"].items()):
+            # agent-forge #741: a helper's record of the run a rerun
+            # replaced, taken back before this check: queued again.
+            if record.get("helper") and before_rerun(
+                    record, state.get("reruns", {}).get(sha)):
+                del state["results"][sha]
+                log(state_dir, "RERUN-RESTORED #%s %s: %s's record is of "
+                    "the run before it was queued again; queued again"
+                    % (record.get("pr"), sha[:10], record["helper"]),
+                    when, out)
         for sha, record in taken.items():
             state["results"].setdefault(sha, record)
             entry = state["waiting"].pop(sha, None)
@@ -4896,6 +4912,20 @@ def merge_helpers(state_dir, refs, checkout, when, run=sh, out=print,
         log(state_dir, helper_verdict(sha, record, queued.get(sha)), when,
             out)
     return len(taken)
+
+
+def before_rerun(record, rerun):
+    """agent-forge #741: whether a helper's `record` of a head is of a
+    run that finished before labels.rerun queued the head again
+    (`rerun`, its `reruns` entry, or None): taken, it would put back the
+    verdict the rerun moved aside, and the head would never run again.
+    A record or entry whose time can't be read counts as before."""
+    if not isinstance(rerun, dict):
+        return False
+    try:
+        return parse(record.get("finished")) <= parse(rerun.get("queued"))
+    except (TypeError, ValueError):
+        return True
 
 
 def helper_verdict(sha, record, queued):
