@@ -891,11 +891,16 @@ class ReviewedHeads(ReviewedCase):
             "ARMED-NOT-REVIEWER mac #7 aaaaaaaaaa: Review:armed put on by "
             "authorwidgetagent[bot], not a reviewer agent or the owner; "
             "not counted"])
+        # The owner's label orders a head but, like the owner's approval,
+        # releases nothing (#578).
         self.labeller[8] = "Example-Owner"
         self.labelled[8] = "2026-10-09T12:06:00Z"
         self.tick([(8, base.SHA_B, "false", ["Review:armed"])],
                   when=T0 + pc.APPROVED_FRESH)
-        self.assertEqual([s[1] for s in self.spawned], [base.SHA_B])
+        self.assertEqual(self.spawned, [])
+        kept = json.load(open(os.path.join(self.state_dir, pc.ARMED_FILE)))
+        self.assertEqual(kept["heads"][base.SHA_B]["fresh"], True)
+        self.assertEqual(kept["heads"][base.SHA_B]["owner"], True)
 
     def test_a_label_github_cant_date_counts_as_not_armed(self):
         self.labelled[7] = None
