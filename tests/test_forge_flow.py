@@ -142,6 +142,30 @@ class Runs(Base):
         self.assertEqual(last["nth"], 1)
         self.assertEqual(tool.category(last), "rerun")
 
+    def test_quick_slot_runs_and_tiered_headers_are_runs(self):
+        # designs/0055's quick slots, and the tier checks.quick adds.
+        worker = WORKER + [
+            "=== 2026-11-04T10:45:00Z worker #8 %s quick slot 1 quick ==="
+            % sha("8"),
+            "=== 2026-11-04T10:46:00Z worker #9 %s slot 1 full ==="
+            % sha("9")]
+        verdicts = VERDICTS + [
+            "2026-11-04T10:50:00Z VERDICT #8 8888888888: green waited=0s "
+            "ran=300s tier=quick",
+            "2026-11-04T10:56:00Z VERDICT #9 9999999999: green waited=0s "
+            "ran=600s tier=full"]
+        flow = self.flow(worker=worker, verdicts=verdicts)
+        got = {r["pr"]: r for r in flow.runs}
+        self.assertEqual((got[8]["kind"], got[8]["slot"]),
+                         ("head", "quick-1"))
+        self.assertEqual(got[8]["end"]["ran"], 300)
+        self.assertEqual((got[9]["kind"], got[9]["slot"]), ("head", "1"))
+        # A quick slot isn't full slot 1's time, nor a full slot.
+        self.assertEqual(got[8]["dur"], 300)
+        self.assertEqual((flow.slots, flow.quick_slots), (4, 1))
+        times = tool.run_times(flow.runs)["head"]
+        self.assertEqual(times["n"], 5)
+
     def test_a_run_with_no_end_holds_its_slot_until_now(self):
         flow = self.flow(worker=WORKER + [header("10:55:00", 8, "8", 4)])
         self.assertEqual(tool.category(flow.runs[-1]), "running")
