@@ -313,7 +313,12 @@ reads history belongs in `merge.gate` instead.
 
 With `stop_spent`, a running prediction whose commit and tree are in
 none of `ahead.json`'s entries is stopped (`STOPPED-SPENT`): a re-cut
-spent it. With `retry_red`, a prediction's red steps run once more in
+spent it. The line ends with what that cost (agent-forge #706):
+` ran=<seconds>s cause=<why> train=<n>`, the seconds the run had run,
+and, from the Merger's `ahead.json` `spent_tops`, why its train changed
+(`main-moved:<sha>`, `push:#n`, `left:#n`, `urgent`, `re-cut`) and the
+train's length; `cause=unknown`, with no length, when the Merger
+doesn't say. With `retry_red`, a prediction's red steps run once more in
 the same slot on the same tree before the red stands (`RETRIED
 AHEAD`); green the second time, the run is green, and the verdict
 records `retried`.
@@ -370,7 +375,8 @@ fetched each tick into `refs/agent-forge-tops/` in the cron checkout
 trains', then the heads that carry `pull_requests.label`. Its verdict
 is posted on the top, and given to any later top with the same tree
 without a run (`TOP-MATCHED`). A run of a tree no top has any more is
-stopped (`STOPPED-TOP`).
+stopped (`STOPPED-TOP`), its line ending with what that cost, as
+`STOPPED-SPENT`'s does.
 
 ### Helper hosts
 

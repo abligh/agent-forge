@@ -750,7 +750,17 @@ unless it is handed back (`TOLD-BOARDED #<pr> <sha>`, the record's
 `told_boarded`); the Merger's own updates don't repeat it. One that
 leaves the trains still open, by any road, is told once that the note
 no longer stands (`TOLD-RELEASED #<pr> <sha>`, agent-forge #700), and
-is told again when it reboards.
+is told again when it reboards. Whether told or not, a pull request
+that leaves a live train (`TRAIN-LEFT`) is told why, once, in a
+`Not-a-review` comment, "Left the Merger's train: <why>." (`TOLD-LEFT
+#<pr> <sha>`, the record's `told_left`; agent-forge #706), with the
+layers of its stack that go with it; one told it had boarded reads it
+in its release note instead, not in a second comment. What each was
+told is kept in `train-left.json` while it is open, so the same leave
+at the same head is said once. ahead.json's `spent_tops` keeps, for an
+hour, each train top a tick no longer predicts, with its train's length
+and the cause (`main-moved:<sha>`, `push:#n`, `left:#n`, `urgent` or
+`re-cut`), which forge-pr-check logs when it stops that top's run.
 
 **With `merge.test_ahead.bypass_search`, one train runs past a red
 train's search** (designs/0060; default off; with `trains: "live"`,
@@ -1267,9 +1277,23 @@ TOLD_BOARDED_NOTE = ("Not-a-review\n\nIn the Merger's train at %s: please "
 # agent-forge #700: one told that leaves the trains unmerged, by any
 # road (TRAIN-LEFT, a hand-back, a hold), is told once that the note no
 # longer stands, so its author doesn't keep off a branch nothing rides.
-TOLD_RELEASED_NOTE = ("Not-a-review\n\nNo longer in the Merger's trains: "
+# agent-forge #706: carrying why it left (TRAIN_LEFT_REASON, or "").
+TOLD_RELEASED_NOTE = ("Not-a-review\n\n%sNo longer in the Merger's trains: "
                       "the note not to push to this branch no longer "
                       "stands, and you may push to it again.\n\n%s")
+# agent-forge #706: a pull request that leaves a live train (TRAIN-LEFT)
+# is told why once, in a Not-a-review comment, so whoever watches it
+# sees the reason for its red mark. One told it had boarded
+# (tell_boarded) is told in its release note instead. What each was told
+# is kept in TRAIN_LEFT_FILE ({pr: {head, why}}) while it is open, so
+# the same leave at the same head is never said twice.
+TRAIN_LEFT_FILE = "train-left.json"
+TRAIN_LEFT_REASON = "Left the Merger's train: %s.\n\n"
+TRAIN_LEFT_NOTE = ("Not-a-review\n\n" + TRAIN_LEFT_REASON + "%s")
+# agent-forge #706: why each train top a tick no longer predicts was
+# spent, kept in ahead.json's `spent_tops` for SPENT_TOPS_KEEP, so
+# forge-pr-check can say what a run it stops for it cost.
+SPENT_TOPS_KEEP = datetime.timedelta(hours=1)
 # merge.test_ahead.unstable_after_recuts and batches_when_unstable
 # (designs/0044, rule 5): when more than UNSTABLE_AFTER ticks in the
 # last UNSTABLE_WINDOW re-cut a batch whose top's run had started, only
@@ -6959,6 +6983,10 @@ def cut_trains(repo, main_tip, carriages, last, heads, open_numbers,
                     events.append(("left", "LEFT #%d: its resolution "
                                    "waits for its review, and it would "
                                    "head the first train" % n))
+                    if note is not None:
+                        note.setdefault("left", []).append(
+                            [n, "its resolution waits for its review, "
+                             "and it would head the first train", []])
                     gone.add(n)
                     continue
                 if why is None and entry is None:
@@ -6967,6 +6995,10 @@ def cut_trains(repo, main_tip, carriages, last, heads, open_numbers,
                     if entry is None:
                         why = "no longer merges cleanly onto train %d's " \
                             "base" % (k + 1)
+                        if (last or {}).get("base") not in (None, main_tip):
+                            # agent-forge #706: say what moved under it.
+                            why += " after %s moved to %s" % (
+                                MAIN, main_tip[:10])
                 if why is not None:
                     later = carriage[carriage.index(e) + 1:]
                     above = [x.get("pr") for x in later
@@ -6976,6 +7008,9 @@ def cut_trains(repo, main_tip, carriages, last, heads, open_numbers,
                         n, why, "; its stack's layers %s leave with it"
                         % ", ".join("#%d" % a for a in above)
                         if above else "")))
+                    if note is not None:
+                        # agent-forge #706: why, for the pull request.
+                        note.setdefault("left", []).append([n, why, above])
                     gone.update([n] + above)
                     departed += 1
                     continue
@@ -7112,6 +7147,10 @@ def cut_trains(repo, main_tip, carriages, last, heads, open_numbers,
                                    left[0], "; also held back: %s" % ", ".join(
                                        "#%d" % n for n in left[1:])
                                    if left[1:] else "")))
+                if note is not None:
+                    note.setdefault("left", []).append(
+                        [left[0], "won't board with the layers below it, "
+                         "which go without it", left[1:]])
             entries += made
             used.update(e["pr"] for e in made)
             touched |= changed
@@ -10294,7 +10333,7 @@ def tell_waited(github, expired, live):
     return told
 
 
-def tell_boarded(github, state_dir, entries, heads, live):
+def tell_boarded(github, state_dir, entries, heads, live, reasons=None):
     """merge.test_ahead.tell_boarded (agent-forge #286): [{pr, head,
     result}] for each pull request in `entries` (this tick's live
     trains) not yet told since it boarded; when `live`,
@@ -10303,7 +10342,9 @@ def tell_boarded(github, state_dir, entries, heads, live):
     still open, that the note no longer stands (TOLD_RELEASED_NOTE,
     agent-forge #700; an item with "released"), and forgotten, so it is
     told again if it reboards. `heads` are the open pull requests' heads by
-    number."""
+    number. `reasons` ({pr: why}, agent-forge #706) are why those that
+    left a train this tick left it: a release carries its reason (and
+    the item its `why`), so it is told in one comment, not two."""
     path = os.path.join(state_dir, TOLD_BOARDED_FILE)
     told_before = load_json(path, {})
     riding = []
@@ -10319,10 +10360,15 @@ def tell_boarded(github, state_dir, entries, heads, live):
         if number in riding or number not in heads:
             continue
         item = {"pr": number, "head": heads[number][:10], "released": True}
+        reason = (reasons or {}).get(number)
+        if reason:
+            item["why"] = reason
         if live:
             ok, why = github.write(
                 "POST", "repos/%s/issues/%d/comments" % (REPO_SLUG, number),
-                body=TOLD_RELEASED_NOTE % SIGNATURE)
+                body=TOLD_RELEASED_NOTE % (
+                    TRAIN_LEFT_REASON % reason if reason else "",
+                    SIGNATURE))
             item["result"] = "done" if ok else "refused: " + why
             if not ok:
                 kept[key] = told_before[key]
@@ -10343,6 +10389,117 @@ def tell_boarded(github, state_dir, entries, heads, live):
     if live and kept != told_before:
         save_json(path, kept)
     return told
+
+
+def left_reasons(left):
+    """agent-forge #706: {pr: why} for `left`, cut_trains'
+    `note["left"]` ([pr, why, [layers that went with it]]): each that
+    left a train this tick, and each layer that went with it, said as
+    stacked on the one that left."""
+    reasons = {}
+    for number, why, layers in left or ():
+        reasons.setdefault(number, why)
+        for layer in layers:
+            reasons.setdefault(layer, "it is stacked on #%d, which left: %s"
+                               % (number, why))
+    return reasons
+
+
+def tell_left(github, state_dir, reasons, heads, live, skip=()):
+    """agent-forge #706: [{pr, head, why, result}] for each open pull
+    request in `reasons` ({pr: why}, `left_reasons`) not told this very
+    leave before; when `live`, TRAIN_LEFT_NOTE is posted on it and
+    TRAIN_LEFT_FILE records its head and why, so the next tick, or the
+    same leave again, says nothing. Those in `skip` (released this
+    tick by `tell_boarded`, whose note carries the reason) are left
+    out. Entries for pull requests no longer open are forgotten. `heads`
+    are the open pull requests' heads by number."""
+    path = os.path.join(state_dir, TRAIN_LEFT_FILE)
+    before = load_json(path, {})
+    if not isinstance(before, dict):
+        before = {}
+    kept = {key: value for key, value in before.items()
+            if key.isdigit() and int(key) in heads}
+    told = []
+    for number in sorted(reasons):
+        why = reasons[number]
+        if number in skip or number not in heads:
+            continue
+        head = heads[number]
+        if kept.get(str(number)) == {"head": head, "why": why}:
+            continue
+        item = {"pr": number, "head": head[:10], "why": why}
+        if live:
+            ok, refused = github.write(
+                "POST", "repos/%s/issues/%d/comments" % (REPO_SLUG, number),
+                body=TRAIN_LEFT_NOTE % (why, SIGNATURE))
+            item["result"] = "done" if ok else "refused: " + refused
+            if ok:
+                kept[str(number)] = {"head": head, "why": why}
+        told.append(item)
+    if live and kept != before:
+        if kept:
+            save_json(path, kept)
+        elif os.path.exists(path):
+            os.remove(path)
+    return told
+
+
+def spent_tops(last, said, events, reasons, when):
+    """agent-forge #706: ahead.json's `spent_tops` for `said` (this
+    tick's ahead.json, before it is written): `last`'s (ahead.json)
+    `spent_tops` younger than SPENT_TOPS_KEEP, and each top of a train or
+    batch `last` predicted that `said` predicts no more (its commit and
+    tree in none of its entries, nor its `left_top`), as {sha, tree,
+    size, why, at}: `size` is that train's members, and `why` the cause,
+    a word forge-pr-check logs, from this tick's `events` (cut_trains')
+    and `reasons` (`left_reasons`): `main-moved:<sha>`, `push:#n` or
+    `left:#n` (a member up to that top left; `push` when it was pushed
+    to), `urgent`, or `re-cut` when neither says."""
+    kept = []
+    for item in (last or {}).get("spent_tops") or ():
+        try:
+            if when - parse_time(item["at"]) < SPENT_TOPS_KEEP:
+                kept.append(item)
+        except (KeyError, TypeError, ValueError, AttributeError):
+            continue
+    old = (last or {}).get("entries")
+    if not isinstance(old, list):
+        return kept
+    sizes = [b.get("size") for b in [(last or {}).get("batch") or {}]
+             + list((last or {}).get("later") or ()) if isinstance(b, dict)]
+    new = list(said.get("entries") or ()) + [said.get("left_top") or {}]
+    shas = {e.get("sha") for e in new} - {None}
+    trees = {e.get("tree") for e in new} - {None}
+    known = {item.get("sha") for item in kept}
+    causes = [c for c, _ in events or ()]
+    moved = next((line for c, line in events or () if c == "main moved"),
+                 None)
+    at = 0
+    for size in sizes:
+        if not isinstance(size, int) or isinstance(size, bool) \
+                or size < 1 or at + size > len(old):
+            break
+        upto = [e for e in old[:at + size] if isinstance(e, dict)]
+        at += size
+        top = upto[-1] if upto else {}
+        if not top.get("sha") or top.get("sha") in shas \
+                or top.get("tree") in trees or top["sha"] in known:
+            continue
+        left = [e.get("pr") for e in upto if e.get("pr") in reasons]
+        if moved is not None:
+            why = "main-moved:%s" % said.get("base", "")[:10]
+        elif left:
+            why = "%s:#%d" % ("push" if " mid-train" in reasons[left[0]]
+                              else "left", left[0])
+        elif "urgent" in causes:
+            why = "urgent"
+        else:
+            why = "re-cut"
+        kept.append({"sha": top["sha"], "tree": top.get("tree"),
+                     "size": size, "why": why, "at": said["at"]})
+        known.add(top["sha"])
+    return kept
 
 
 def save_stack(state_dir, stack):
@@ -12419,18 +12576,33 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
                 # designs/0047: trains, cut once and kept.
                 entries, sizes, events = cut(trains_before(last))
                 write_ahead_refs(repo, entries, run)
+                open_heads = {pr["number"]: pr["headRefOid"] for pr in prs}
+                reasons = left_reasons(note.get("left"))
+                released = set()
                 if TELL_BOARDED:
                     told = tell_boarded(
-                        github, state_dir, entries,
-                        {pr["number"]: pr["headRefOid"] for pr in prs}, live)
+                        github, state_dir, entries, open_heads, live,
+                        reasons)
                     if told:
                         record["told_boarded"] = told
                     for item in told:
+                        if item.get("released"):
+                            released.add(item["pr"])
                         out("%s #%d %s%s" % (
                             "TOLD-RELEASED" if item.get("released")
                             else "TOLD-BOARDED", item["pr"], item["head"],
                             "" if item.get("result", "done") == "done"
                             else ": " + item["result"]))
+                # agent-forge #706: why each that left its train left.
+                told = tell_left(github, state_dir, reasons, open_heads,
+                                 live, released)
+                if told:
+                    record["told_left"] = told
+                for item in told:
+                    out("TOLD-LEFT #%d %s%s" % (
+                        item["pr"], item["head"],
+                        "" if item.get("result", "done") == "done"
+                        else ": " + item["result"]))
                 if live and (RESOLVE or UNION):
                     record["decisions"] += resolve_ahead(
                         repo, state_dir, ahead_queue + instance_held,
@@ -12735,6 +12907,11 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
                     if n in by_pr else ())
                     if TRAIN_GATED and sizes and not searching else [])
                     + ([probe] if probe else []), github, out, run)
+            # agent-forge #706: why each top no longer predicted was spent.
+            spent_now = spent_tops(last, said_ahead, events,
+                                   left_reasons(note.get("left")), when)
+            if spent_now:
+                said_ahead["spent_tops"] = spent_now
             save_json(os.path.join(state_dir, AHEAD_FILE), said_ahead)
     if live and TEST_AHEAD and AHEAD_BATCH > 1:
         # designs/0035 part 3: each batch's outcome.

@@ -446,6 +446,9 @@ class World:
 
     def handed_back(self, number, body):
         """The Merger commented `body` on #`number`."""
+        if "Left the Merger's train: " in body:
+            # agent-forge #706: why it left a train, no hand-back.
+            return
         self.hand_backs += 1
         if self.resolver is None or number not in self.prs:
             return
