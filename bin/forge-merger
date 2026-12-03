@@ -379,7 +379,10 @@ head of the same pull request has had no final `vm/build-and-test`
 status, or an unfinished `ci` run, for `STALL_AFTER`, the tick prints a
 `STALLED` line and exits 2. It doesn't hand the pull request back,
 since the author can't fix a stuck check, and the pull request stays
-first in the queue. A write GitHub goes on refusing on the same head
+first in the queue. One that the tick's trains left out says why
+(`train_waits`, such as "every train is full") and to look at the
+trains, since the build check has nothing to run for it then
+(agent-forge #708). A write GitHub goes on refusing on the same head
 for `STALL_AFTER` is `STALLED` too, with the latest refusal quoted; it
 stays first, since the author can't fix the Merger's access either, and
 the line says to look at that access only when GitHub refused it so
@@ -4144,6 +4147,19 @@ def where_to_look():
         if CI_WORKFLOW else "")
 
 
+def stall_look(stalled):
+    """Where a stall on `stalled` is looked into: the trains, when the
+    tick's trains left it out (`train_wait`, the record's `train_waits`
+    for it; agent-forge #708: an urgent one waited most of an hour on
+    "every train is full", and STALLED sent people to a build check
+    that was fine), else `where_to_look`."""
+    wait = stalled.get("train_wait")
+    if wait:
+        return ("the trains: it is in none (%s), so the build check has "
+                "nothing to run for it until it boards" % wait)
+    return where_to_look()
+
+
 def short(sha):
     return (sha or "?")[:12]
 
@@ -4216,7 +4232,7 @@ def stall_text(stalled, reason=None, batch=None):
                 % (stalled["minutes"], ": " + reason if reason else "",
                    "it is in the Merger's batch %s, whose top `%s` the "
                    "build check runs for it: " % (batch[0], batch[1][:10])
-                   if batch else "", where_to_look()))
+                   if batch else "", stall_look(stalled)))
     if stalled.get("handed_back"):
         then = ("It has gone back to its author, and the queue moves past "
                 "it.")
@@ -12634,6 +12650,10 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
                         " (%s)" % d["result"] if "result" in d else "")
         for d in record["decisions"]) or "nothing to do"))
     stalled = record.get("stalled")
+    wait = (record.get("train_waits") or {}).get(str((stalled or {}).get(
+        "pr")))
+    if stalled and wait and "refused" not in stalled:
+        stalled["train_wait"] = wait
     if stalled and "refused" in stalled:
         out("STALLED: GitHub has refused the Merger's write to #%d at %s "
             "for %d minutes, most recently %s. %s; %s" % (
@@ -12647,7 +12667,7 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
         out("STALLED: #%d has waited %d minutes on %s: %s. It stays "
             "first in the queue and is not handed back; look at %s" % (
                 stalled["pr"], stalled["minutes"], stalled["head"][:10],
-                waiting["reason"], where_to_look()))
+                waiting["reason"], stall_look(stalled)))
     if live and STALL_ALERT:
         tell_stall(state_dir, github, stalled, record["decisions"], when,
                    send, out, (waiting or {}).get("reason"))

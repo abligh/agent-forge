@@ -10578,6 +10578,20 @@ class BatchTopStall(unittest.TestCase):
         self.assertIn("it is in the Merger's batch #5..#6, whose top `%s` "
                       "the build check runs for it" % ("q" * 10), text)
 
+    def test_a_stall_outside_every_train_says_to_look_at_the_trains(self):
+        # agent-forge #708: an urgent one waited on "every train is
+        # full", and the stall sent people to a build check that was fine.
+        text = m.stall_text({"pr": 5, "head": self.HEAD, "minutes": 40,
+                             "train_wait": "every train is full"},
+                            "vm/build-and-test is pending")
+        self.assertIn("look at the trains: it is in none (every train is "
+                      "full), so the build check has nothing to run for it "
+                      "until it boards.", text)
+        self.assertNotIn("build check on", text)
+
+    def test_a_stall_in_a_train_still_says_the_build_check(self):
+        self.assertEqual(m.stall_look({"pr": 5}), m.where_to_look())
+
     def test_no_batch_for_a_pull_request_outside_it(self):
         self.assertIsNone(m.stall_batch(self.state, 9))
         self.assertNotIn("batch", m.stall_text(
