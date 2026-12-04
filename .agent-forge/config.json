@@ -10,12 +10,25 @@
     "XMPPEngineer": {
       "app_id": 5111152,
       "installation_id": 165866872
+    },
+    "AgentForgeReviewer": {
+      "app_id": 6057384,
+      "installation_id": 188989895,
+      "kind": "reviewer",
+      "slug": "agentforgereviewer",
+      "key": "AgentForgeReviewer.pem"
+    },
+    "AgentForgeEngineer": {
+      "app_id": 6057412,
+      "installation_id": 188989793,
+      "slug": "agentforgeengineer",
+      "key": "AgentForgeEngineer.pem"
     }
   },
   "merge": {
     "merger": "Merger",
     "ci_workflow": "",
-    "approval": "green",
+    "approval": "reviewer",
     "own_head_green": true,
     "stall_minutes": 30,
     "stall_alert": {
@@ -82,10 +95,10 @@
   },
   "machinery": {
     "Merger": {
-      "app_id": 5111152,
-      "installation_id": 165866872,
-      "slug": "xmppengineeramonagent",
-      "key": "XMPPEngineer.pem"
+      "app_id": 6057391,
+      "installation_id": 188990003,
+      "slug": "agentforgemerger",
+      "key": "AgentForgeMerger.pem"
     }
   },
   "receiver": {
