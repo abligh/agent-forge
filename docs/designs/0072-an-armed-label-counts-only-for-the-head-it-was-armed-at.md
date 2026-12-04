@@ -1,6 +1,6 @@
 # 0072: An armed label counts only for the head it was armed at
 
-* Status: approved (Alex Bligh, 2026-12-04, https://github.com/ashfield-common/agent-forge/issues/762#issuecomment-7418922558)
+* Status: approved (Alex Bligh, 2026-12-04, #762: "Approved")
 * Author: XMPPEngineer
 * Date: 2026-12-04
 * Issue: #732
