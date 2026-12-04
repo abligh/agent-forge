@@ -64,7 +64,20 @@ of `FORGE_AGENT` (see
 ## What it does
 
 **Arming** reads the pull request. It refuses (exit 1) unless the pull
-request is open and SHA is its head. It then puts the label on. If the
+request is open and SHA is its head. It then posts a comment naming
+SHA, unless one by this agent already does:
+
+    Not-a-review. Armed at <SHA>: approval follows when the checks are green.
+
+`forge-pr-check` counts a reviewer agent's label for a head only when
+that same agent has a comment naming the head on an `Armed at <sha>`
+line ([designs/0072](../designs/0072-an-armed-label-counts-only-for-the-head-it-was-armed-at.md)),
+so a push while the review was under way can't borrow the label meant
+for the head that was read. The comment goes before the label, so the
+label is never on without it, and names SHA, the head the reviewer gave
+and this tool checked, never one read afterwards. `Not-a-review` keeps
+it from counting as a review or as speech after an approval. It then
+puts the label on. If the
 label was already there it is taken off first, so that its `labeled`
 event is newer than the head: `forge-pr-check` counts the label only
 when it was put on after the check first saw the head (agent-forge
@@ -86,7 +99,7 @@ statuses:
 | Its head isn't the armed one | The label comes off and the record is dropped: the review was of the old head. | `MOVED #<pr> <sha>: the head is now <sha>; disarmed` |
 | A required status is `failure` or `error` | The label comes off and the record is dropped, for the reviewer to read again at a fix. | `RED #<pr> <sha>: <contexts>; disarmed` |
 | Every required status is `success` | The approval is posted on that head (`event` `APPROVE`, `commit_id` the head, the recorded body), the label comes off and the record is dropped. | `APPROVED #<pr> <sha>` |
-| Anything else | It waits. A label found missing is put back. | `RELABELLED #<pr> <sha>: <label> was missing` |
+| Anything else | It waits. A record armed before the `Armed at` comment was posted (by an older `forge-arm`) gets the comment first, once. A label found missing is put back. | `BOUND #<pr> <sha>: Armed at comment posted`, `RELABELLED #<pr> <sha>: <label> was missing` |
 
 **No judgment is the tool's.** It posts only the approval a reviewer
 armed, on the head that reviewer read, once the checks the reviewer
@@ -102,7 +115,7 @@ file.
 | --- | --- |
 | 0 | Done. |
 | 1 | Refused: SHA isn't the pull request's head, before or just after the label goes on, or it isn't open; or `--list --check` found drift. |
-| 2 | A usage error, no `FORGE_AGENT`, no `labels.armed`, no token, the configuration unreadable, another run for the agent holding the lock, or a GitHub call failed. A tick that fails keeps the records it hadn't finished. |
+| 2 | A usage error, no `FORGE_AGENT`, no `labels.armed`, no token, the configuration unreadable, another run for the agent holding the lock, or a GitHub call failed (when posting the `Armed at` comment fails, no label goes on). A tick that fails keeps the records it hadn't finished. |
 
 ## See also
 

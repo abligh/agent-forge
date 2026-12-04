@@ -12,6 +12,9 @@ tool = load_tool("forge-arm")
 SHA = "a" * 40
 NEW = "b" * 40
 LABEL = "Review:armed"
+LOGIN = "reviewerwidgetagent[bot]"
+ARMED_A = ("Not-a-review. Armed at %s: approval follows when the checks "
+           "are green." % SHA)
 T0 = datetime.datetime(2026, 10, 9, 12, 0, 0, tzinfo=datetime.timezone.utc)
 
 
@@ -24,6 +27,8 @@ class FakeGitHub:
         self.calls = []
         self.fail = None
         self.push_on_label = None
+        self.comments = {7: []}
+        self.order = []
 
     def __call__(self, url, token, scheme="Bearer", method="GET", body=None):
         path = url.split("api.github.com", 1)[1]
@@ -31,6 +36,15 @@ class FakeGitHub:
         if self.fail and self.fail in path:
             return 502, {}
         base = "/repos/example/widget"
+        if path.startswith(base + "/issues/") and "/comments" in path:
+            pr = int(path.split("/issues/")[1].split("/")[0])
+            if method == "POST":
+                self.order.append("comment")
+                self.comments[pr].append({"user": {"login": LOGIN},
+                                          "body": body["body"]})
+                return 201, {"id": len(self.comments[pr])}
+            page = int(path.rsplit("page=", 1)[1])
+            return 200, self.comments[pr] if page == 1 else []
         if method == "GET" and path.startswith(base + "/pulls/"):
             pr = self.pulls.get(int(path.rsplit("/", 1)[1]))
             if pr is None:
@@ -39,6 +53,7 @@ class FakeGitHub:
                          "labels": [{"name": n} for n in pr["labels"]]}
         if method == "POST" and path.endswith("/labels"):
             pr = int(path.split("/issues/")[1].split("/")[0])
+            self.order.append("label")
             self.pulls[pr]["labels"].update(body["labels"])
             if self.push_on_label:
                 self.pulls[pr]["sha"] = self.push_on_label
@@ -104,8 +119,35 @@ class Arming(Case):
         self.assertEqual(self.gh.pulls[7]["labels"], {LABEL})
         self.assertEqual(self.records(), {"7": {
             "sha": SHA, "body": "Reads right.", "also": ["vm/mac"],
-            "armed": "2026-10-09T12:00:00Z"}})
+            "armed": "2026-10-09T12:00:00Z", "bound": True}})
         self.assertEqual(self.out, ["ARMED #7 aaaaaaaaaa"])
+
+    def test_the_armed_at_comment_goes_before_the_label(self):
+        # designs/0072: the label is never on without its record.
+        self.arm()
+        self.assertEqual(self.gh.order, ["comment", "label"])
+        self.assertEqual([c["body"] for c in self.gh.comments[7]], [ARMED_A])
+
+    def test_arming_the_same_head_again_posts_no_second_comment(self):
+        self.arm()
+        self.arm()
+        self.assertEqual(len(self.gh.comments[7]), 1)
+
+    def test_another_agents_comment_doesnt_bind_this_one(self):
+        self.gh.comments[7].append({"user": {"login": "someone[bot]"},
+                                    "body": ARMED_A})
+        self.arm()
+        self.assertEqual(len(self.gh.comments[7]), 2)
+
+    def test_the_comment_names_the_given_head_after_a_push(self):
+        self.gh.push_on_label = NEW
+        self.assertEqual(self.arm(), 1)
+        self.assertEqual([c["body"] for c in self.gh.comments[7]], [ARMED_A])
+
+    def test_a_failure_posting_the_comment_puts_no_label_on(self):
+        self.gh.fail = "/comments"
+        self.assertEqual(self.arm(), 2)
+        self.assertEqual(self.gh.pulls[7]["labels"], set())
 
     def test_a_label_already_on_is_put_on_afresh(self):
         # Its labeled event must be newer than the head (agent-forge #665).
@@ -225,6 +267,29 @@ class Ticking(Case):
         self.assertEqual(self.out, [
             "RELABELLED #7 aaaaaaaaaa: Review:armed was missing"])
         self.assertIn("7", self.records())
+
+    def test_a_record_armed_before_the_comment_is_bound(self):
+        # designs/0072's migration: an older record has no comment.
+        path = os.path.join(self._tmp.name, "widget", "arm", "Reviewer.json")
+        records = self.records()
+        del records["7"]["bound"]
+        with open(path, "w") as handle:
+            json.dump(records, handle)
+        self.gh.comments[7].clear()
+        self.gh.pulls[7]["labels"].clear()
+        self.gh.order.clear()
+        self.run_tool("--tick")
+        self.assertEqual(self.gh.order, ["comment", "label"])
+        self.assertEqual(self.out, [
+            "BOUND #7 aaaaaaaaaa: Armed at comment posted",
+            "RELABELLED #7 aaaaaaaaaa: Review:armed was missing"])
+        self.assertTrue(self.records()["7"]["bound"])
+        self.run_tool("--tick")
+        self.assertEqual(len(self.gh.comments[7]), 1)
+
+    def test_a_bound_record_reads_no_comments_on_a_tick(self):
+        self.run_tool("--tick")
+        self.assertEqual(self.gh.did("GET", "/comments"), [])
 
     def test_a_failure_keeps_the_record(self):
         self.gh.fail = "/commits/"

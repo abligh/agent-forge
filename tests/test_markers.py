@@ -84,5 +84,28 @@ class Defer(unittest.TestCase):
         self.assertIsNone(markers.deferred([("", "nothing")], NOW))
 
 
+class Armed(unittest.TestCase):
+    """designs/0072: the head a reviewer armed its approval for."""
+    SHA = "0123456789abcdef0123456789abcdef01234567"
+
+    def test_forge_arms_own_text_names_its_sha(self):
+        text = markers.armed_text(self.SHA)
+        self.assertEqual(markers.armed_shas(text), {self.SHA})
+        self.assertTrue(markers.is_not_a_review(text))
+
+    def test_only_a_full_sha_counts(self):
+        self.assertEqual(markers.armed_shas("Armed at 0123456789"), set())
+        self.assertEqual(markers.armed_shas("Armed at %s9" % self.SHA), set())
+
+    def test_a_quoted_one_doesnt_count(self):
+        self.assertEqual(markers.armed_shas(
+            "```\nArmed at %s\n```\n    Armed at %s" % (self.SHA, self.SHA)),
+            set())
+
+    def test_upper_case_is_read_as_lower(self):
+        self.assertEqual(markers.armed_shas("armed at " + self.SHA.upper()),
+                         {self.SHA})
+
+
 if __name__ == "__main__":
     unittest.main()

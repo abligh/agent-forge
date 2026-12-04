@@ -14,12 +14,23 @@ unreviewed ones. This does both, from one record.
     forge-arm --list --check
 
 **Arming** (`forge-arm PR SHA`) checks that SHA is the open pull
-request's head, puts the label on (taking it off first if it was
+request's head, posts a comment naming it, `Not-a-review. Armed at
+<SHA>: ...` (designs/0072), unless one by this agent already does, puts
+the label on (taking it off first if it was
 already there, so that its `labeled` event is newer than the head, as
 `forge-pr-check` requires), reads the head again and takes the label
 off, refusing, if it moved meanwhile, and records the pull request, head, body
 and any `--also` contexts in the agent's state. Arming a pull request
 again replaces its record.
+
+**The comment binds the label to the head.** `forge-pr-check` counts a
+reviewer agent's `labels.armed` for a head only if that same agent has
+a comment naming the head on an `Armed at <sha>` line, so a push during
+a review can't borrow the label meant for the head that was read. The
+comment goes first, so the label is never on without it; it names SHA,
+the head the reviewer gave and this tool checked, never one read later.
+A push after it leaves the comment naming the old head, which no later
+head can use.
 
 **A tick** (`--tick`, from cron or a waiter loop) goes through the
 records:
@@ -32,8 +43,10 @@ records:
 - every one of them is green: the approval is posted on that head
   (`APPROVE`, with the recorded body, `commit_id` the head), the label
   comes off and the record is dropped (APPROVED);
-- else it waits, and a label found missing is put on again
-  (RELABELLED), so the two never drift.
+- else it waits: a record with no comment yet (armed before the
+  comment was posted, designs/0072's migration) gets one (BOUND), and a
+  label found missing is put on again (RELABELLED), so the two never
+  drift.
 
 **No judgment is the tool's.** It posts only what the reviewer armed,
 on the head the reviewer read, once the checks the reviewer named are
@@ -56,7 +69,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
-from agent_forge import config, github, locks  # noqa: E402
+from agent_forge import config, github, locks, markers  # noqa: E402
 
 PROG = "forge-arm"
 DEFAULT_CONTEXT = "vm/build-and-test"
@@ -86,6 +99,7 @@ class Arm:
         self.context = project.section("checks").get("context",
                                                      DEFAULT_CONTEXT)
         self.token, self.call, self.out = token, call, out
+        self.login = project.bot_login(agent).lower()
         self.path = os.path.join(
             locks.state_dir(project.name, "arm", environ), agent + ".json")
 
@@ -128,6 +142,28 @@ class Arm:
         self.api("DELETE", "/issues/%d/labels/%s" % (pr, self.label),
                  ok=(200, 404))
 
+    def bound(self, pr, sha):
+        """Whether a comment by this agent names `sha` on an `Armed at`
+        line (designs/0072)."""
+        status, comments = github.paged(self.token, "/repos/%s/issues/%d/"
+                                        "comments" % (self.repo, pr),
+                                        call=self.call)
+        if status != 200:
+            raise ArmError("GET #%d's comments: GitHub answered %s"
+                           % (pr, status))
+        return any(((c.get("user") or {}).get("login") or "").lower()
+                   == self.login and sha in markers.armed_shas(c.get("body"))
+                   for c in comments)
+
+    def bind(self, pr, sha):
+        """Post the `Armed at <sha>` comment unless this agent already
+        has one naming `sha`. True when it posted one."""
+        if self.bound(pr, sha):
+            return False
+        self.api("POST", "/issues/%d/comments" % pr,
+                 {"body": markers.armed_text(sha)}, ok=(200, 201))
+        return True
+
     def arm(self, pr, sha, body, also, when):
         state, head, labelled = self.pull(pr)
         if state != "open":
@@ -137,6 +173,9 @@ class Arm:
             self.out("%s: #%d's head is %s, not %s; not armed"
                      % (PROG, pr, (head or "unknown")[:10], sha[:10]))
             return 1
+        # The record of which head is armed goes before the label, so
+        # the label is never on without it (designs/0072).
+        self.bind(pr, sha)
         if labelled:
             # Its labeled event must be newer than this head (#665).
             self.label_off(pr)
@@ -161,7 +200,7 @@ class Arm:
             return 1
         records = self.load()
         records[str(pr)] = {"sha": sha, "body": body, "also": also,
-                            "armed": iso(when)}
+                            "armed": iso(when), "bound": True}
         self.save(records)
         self.out("ARMED #%d %s" % (pr, sha[:10]))
         return 0
@@ -208,6 +247,13 @@ class Arm:
                 del records[key]
                 self.out("APPROVED #%d %s" % (pr, sha[:10]))
                 continue
+            if not record.get("bound"):
+                # Armed before the comment was posted: bind it now, and
+                # before the label goes back on (designs/0072).
+                if self.bind(pr, sha):
+                    self.out("BOUND #%d %s: Armed at comment posted"
+                             % (pr, sha[:10]))
+                record["bound"] = True
             if not labelled:
                 self.label_on(pr)
                 self.out("RELABELLED #%d %s: %s was missing"

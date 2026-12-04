@@ -7,7 +7,7 @@ import json
 import os
 import unittest
 
-from agent_forge import config
+from agent_forge import config, markers
 from tests.helpers import example
 from tests import test_forge_pr_check as base
 from tests.test_forge_pr_check import T0, StateCase, is_mint, pc
@@ -681,6 +681,10 @@ def is_events(args):
     return args[:2] == ["gh", "api"] and any("/events" in a for a in args)
 
 
+def is_comments(args):
+    return args[:2] == ["gh", "api"] and any("/comments" in a for a in args)
+
+
 def is_unlabel(args):
     return args[:2] == ["gh", "api"] and "DELETE" in args
 
@@ -707,6 +711,10 @@ class ReviewedCase(StateCase):
         # T0, when this instance first sees the heads, unless a test says.
         self.labelled = {}
         self.labeller = {}
+        # Each pull request's (login, body) comments; by default its
+        # reviewer's forge-arm comment naming the head (designs/0072).
+        self.comments = {}
+        self.comments_fail = False
         self.posts = []
         # The first-sighting record began before these tests' heads.
         with open(os.path.join(self.state_dir, pc.ARMED_FILE), "w") as f:
@@ -731,15 +739,30 @@ class ReviewedCase(StateCase):
                 return base.done(args, 1, "", "boom")
             return base.done(args, 0, "%s\t%s\n" % (
                 self.labeller.get(pr_of(args), self.REVIEWER), at))
+        def comments(args):
+            if self.comments_fail:
+                return base.done(args, 1, "", "boom")
+            pr = pr_of(args)
+            got = self.comments.get(pr)
+            if got is None:
+                got = [(self.REVIEWER, markers.armed_text(sha))
+                       for n, sha, _, _ in heads if n == pr]
+            return base.done(args, 0, "".join(
+                json.dumps({"login": login, "body": body}) + "\n"
+                for login, body in got))
         self.run = base.FakeRun(
             (base.is_pulls, base.done([], 0, rows)), (is_reviews, reviews),
-            (is_events, events),
+            (is_events, events), (is_comments, comments),
             *git)
         self.spawned = []
         post = (lambda *a: self.posts.append(a) or True) if posting else None
         return pc.tick(self.state_dir, "tok", self.run,
                        lambda *a: self.spawned.append(a), self.lines.append,
                        when=when, post=post, slots=1, checkout=checkout)
+
+    def armed_state(self):
+        with open(os.path.join(self.state_dir, pc.ARMED_FILE)) as handle:
+            return json.load(handle)
 
     def said(self, word):
         return [l.split(" ", 1)[1] for l in self.lines
@@ -882,7 +905,7 @@ class ReviewedHeads(ReviewedCase):
                    (8, base.SHA_B, "false", [])],
                   when=T0 + 2 * pc.APPROVED_FRESH)
         self.assertEqual(self.calls(is_events), [])
-        kept = json.load(open(os.path.join(self.state_dir, pc.ARMED_FILE)))
+        kept = self.armed_state()
         self.assertEqual(kept["heads"], {base.SHA_A: {
             "at": pc.iso(T0), "fresh": True, "pr": 7}})
         self.assertEqual(kept["seen"], {base.SHA_A: pc.iso(T0),
@@ -905,9 +928,62 @@ class ReviewedHeads(ReviewedCase):
         self.tick([(8, base.SHA_B, "false", ["Review:armed"])],
                   when=T0 + pc.APPROVED_FRESH)
         self.assertEqual(self.spawned, [])
-        kept = json.load(open(os.path.join(self.state_dir, pc.ARMED_FILE)))
+        kept = self.armed_state()
         self.assertEqual(kept["heads"][base.SHA_B]["fresh"], True)
         self.assertEqual(kept["heads"][base.SHA_B]["owner"], True)
+
+    def test_a_push_while_the_label_went_on_isnt_armed(self):
+        # agent-forge #732: the label went on after SHA_B was first seen,
+        # but its reviewer named SHA_A, so SHA_B is neither released nor
+        # ordered as approved.
+        self.comments[7] = [(self.REVIEWER, markers.armed_text(base.SHA_A))]
+        self.tick([(7, base.SHA_B, "false", ["Review:armed"])])
+        self.assertEqual(self.spawned, [])
+        self.assertEqual(self.said("RELEASED"), [])
+        self.assertEqual(self.said("ARMED-UNBOUND"), [
+            "ARMED-UNBOUND mac #7 bbbbbbbbbb: Review:armed put on by %s, "
+            "who named no armed head here; not counted" % self.REVIEWER])
+        self.assertEqual(self.said("ARMED-STALE"), [])
+        kept = self.armed_state()
+        self.assertFalse(kept["heads"][base.SHA_B]["fresh"])
+        # Logged once; asked again after APPROVED_FRESH, and the comment
+        # naming SHA_B, once posted, arms it.
+        self.tick([(7, base.SHA_B, "false", ["Review:armed"])],
+                  when=T0 + datetime.timedelta(minutes=1))
+        self.assertEqual(len(self.said("ARMED-UNBOUND")), 1)
+        self.comments[7].append((self.REVIEWER,
+                                 markers.armed_text(base.SHA_B)))
+        self.tick([(7, base.SHA_B, "false", ["Review:armed"])],
+                  when=T0 + pc.APPROVED_FRESH)
+        self.assertEqual([s[1] for s in self.spawned], [base.SHA_B])
+        self.assertEqual(len(self.said("ARMED-UNBOUND")), 1)
+
+    def test_another_reviewers_comment_doesnt_bind_the_label(self):
+        self.comments[7] = [("otherreviewer[bot]",
+                             markers.armed_text(base.SHA_A))]
+        self.tick([(7, base.SHA_A, "false", ["Review:armed"])])
+        self.assertEqual(self.spawned, [])
+        self.assertEqual(len(self.said("ARMED-UNBOUND")), 1)
+
+    def test_a_quoted_armed_at_doesnt_bind_the_label(self):
+        self.comments[7] = [(self.REVIEWER, "```\n%s\n```"
+                             % markers.armed_text(base.SHA_A))]
+        self.tick([(7, base.SHA_A, "false", ["Review:armed"])])
+        self.assertEqual(self.spawned, [])
+
+    def test_comments_github_cant_read_count_as_not_armed(self):
+        self.comments_fail = True
+        self.tick([(7, base.SHA_A, "false", ["Review:armed"])])
+        self.assertEqual(self.spawned, [])
+        self.assertEqual(self.said("ARMED-UNBOUND"), [])
+
+    def test_the_owners_label_needs_no_comment(self):
+        self.comments[8] = []
+        self.labeller[8] = "Example-Owner"
+        self.tick([(8, base.SHA_B, "false", ["Review:armed"])])
+        kept = self.armed_state()
+        self.assertTrue(kept["heads"][base.SHA_B]["fresh"])
+        self.assertEqual(self.calls(is_comments), [])
 
     def test_a_label_github_cant_date_counts_as_not_armed(self):
         self.labelled[7] = None
