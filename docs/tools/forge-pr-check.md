@@ -151,7 +151,7 @@ for `labels.rerun`, `main_red_issue`, `step_alert` and `red_comment`.
    ([designs/0020](../designs/0020-freeze-untimed-work-during-a-quiet-hold.md)).
 6. Otherwise starts heads in the free slots, in priority order, until
    no slot is free or nothing can start (`STARTED`, `STARTED-AHEAD`,
-   `STARTING`, `IDLE`).
+   `STARTED-SPARE`, `STARTING`, `IDLE`).
 7. With `step_alert` and `--post`, judges whether any step got slower.
 8. With `write_refused_alert` and `--post`, messages its agents if
    GitHub has refused the poster's writes for too long, or works again
@@ -179,7 +179,8 @@ start oldest first. The full order, as each setting adds to it:
    [`labels.merger_next`](../config.md#keys), if exactly one does
    ([designs/0043](../designs/0043-tell-every-check-instance-which-pull-request-is-first.md));
 7. with `test_ahead`, the Merger's predictions in `ahead.json`, then
-   later batches' tops in spare slots;
+   later batches' tops in spare slots, and with `urgent_spare` a spare
+   train's top last of all, in a free full slot only;
 8. the rest, oldest first.
 
 While a head of the Merger's own pull request waits, overdue heads and
@@ -322,6 +323,18 @@ doesn't say. With `retry_red`, a prediction's red steps run once more in
 the same slot on the same tree before the red stands (`RETRIED
 AHEAD`); green the second time, the run is green, and the verdict
 records `retried`.
+
+With `urgent_spare`
+([designs/0070](../designs/0070-an-urgent-pull-request-rides-a-spare-train.md)),
+the last of `ahead.json`'s `later` batches may be marked
+`"spare": true`: a train of urgent pull requests cut on the last
+train's top. Its top runs only in a free full slot, after every other
+top has started or has a verdict and when no head wants the slot, and
+never in a slot `train_slots` keeps (`later_first` never puts it
+first): `STARTED-SPARE`. While it runs it counts as a head's run
+against `train_slots`, and nothing is stopped for it. When it wants a
+run and gets no slot, the tick says why, once: `SPARE-WAITS #<pr>
+<sha>: ... runs only in a free full slot, and <why>`.
 
 ### Reports and labels
 

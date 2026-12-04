@@ -2050,18 +2050,6 @@ def _check_test_ahead(ahead, checks, problems):
         if ahead.get("trains") != "live":
             problems.append("%s.urgent_spare needs trains \"live\": the "
                             "spare train rides behind the trains" % where)
-        # Until the build check knows a spare top (designs/0070 step 2)
-        # it runs it as any later batch's: in a slot train_slots keeps
-        # for the trains' tops, or before a waiting head with
-        # later_first; either way the trains ahead would lose by it.
-        batches = ahead.get("batches", DEFAULT_AHEAD_BATCHES)
-        if _is(ahead.get("train_slots"), int) and ahead["train_slots"] > 0 \
-                or _is(ahead.get("later_first"), int) and _is(batches, int) \
-                and ahead["later_first"] >= batches:
-            problems.append("%s.urgent_spare needs train_slots 0 and "
-                            "later_first below batches until the build "
-                            "check runs a spare top only in a free full "
-                            "slot (designs/0070 step 2)" % where)
     if _is(ahead.get("later_first"), int) and ahead["later_first"] < 0:
         problems.append("%s.later_first must be at least 0" % where)
     if _is(ahead.get("wait_runs"), int) and ahead["wait_runs"] < 1:

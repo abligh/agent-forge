@@ -526,6 +526,24 @@ after the others, and its top is started after the later batches'
 tops, the search's own runs, in a slot they leave free; the Merger
 merges it as a train once it is green.
 
+**With `merge.test_ahead.urgent_spare`, a spare train's top runs last**
+(designs/0070). The Merger marks the last of `ahead.json`'s `later`
+batches `"spare": true`: urgent pull requests cut on the last train's
+top while every train is full. Its top is not a later top
+(`merger_later`) but `merger_spare`'s, and it starts only in a free
+full slot once every other top (the batch's, the later batches', a
+bypassing train's) is running or has a verdict, no head wants the slot
+(`later_first` never puts it first), the Merger's own head isn't
+waiting, and the slot isn't one `train_slots` keeps: it logs
+`STARTED-SPARE`. Running, it counts as a head's run against
+`train_slots`, so it holds no kept slot, and nothing is stopped or
+preempted for it. When it wants a run and the tick gives it none, the
+tick says why, once: `SPARE-WAITS #<pr> <sha>: the Merger's spare
+train's top runs only in a free full slot, and <why>` (every full slot
+is busy, another of the Merger's tops goes first, a head takes the
+free slot, the free full slots are kept for the trains' tops, or the
+Merger's own head waits for its run).
+
 An entry is checked out from the object store its worktree shares with
 the Merger's checkout, so nothing is fetched and nothing is pushed; the
 Merger and this tool must therefore use the same checkout (`repo` in
@@ -4250,28 +4268,84 @@ def merger_later(merger_dir, when, repo=None):
     ahead.json can't be read as merger_batch reads it, or a later
     batch's `trees` aren't those of the entries that follow. The top of
     a train bypassing a red train's search (designs/0060) comes after
-    them: it runs only in a slot the search's own runs leave free."""
+    them: it runs only in a slot the search's own runs leave free. A
+    spare train's top (designs/0070) is not among them: `merger_spare`
+    names it."""
+    return later_and_spare(merger_dir, when, repo)[0]
+
+
+def merger_spare(merger_dir, when, repo=None):
+    """designs/0070 (merge.test_ahead.urgent_spare): the top of the
+    Merger's spare train, an entry, or None. It is the last of
+    ahead.json's `later` batches, marked `"spare": true`, read as
+    `merger_later` reads the others; a batch so marked anywhere else
+    ends the list, as a malformed one does. Its run takes only a free
+    full slot that no head, no other prediction and none of
+    merge.test_ahead.train_slots' kept slots wants, and stops
+    nothing."""
+    return later_and_spare(merger_dir, when, repo)[1]
+
+
+def later_and_spare(merger_dir, when, repo=None):
+    """(tops, spare) for `merger_later` and `merger_spare`."""
     batch = merger_batch(merger_dir, when, repo)
     if not batch:
-        return []
+        return [], None
     entries = merger_ahead(merger_dir, when, repo)
     try:
         with open(os.path.join(merger_dir, "ahead.json")) as handle:
             said = json.load(handle)
         later = said.get("later") or []
-        tops, at = [], len(batch)
-        for b in later:
+        tops, spare, at = [], None, len(batch)
+        for k, b in enumerate(later):
             size, trees = b["size"], b["trees"]
             if not isinstance(size, int) or isinstance(size, bool) \
                     or size < 1 or [e["tree"] for e in
                                     entries[at:at + size]] != trees:
                 break
+            if b.get("spare") is True:
+                # Only the last batch can be the spare train.
+                if k == len(later) - 1:
+                    spare = entries[at + size - 1]
+                break
             tops.append(entries[at + size - 1])
             at += size
         tops += bypass_entries(said)[-1:]
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        return []
-    return tops
+        return [], None
+    return tops, spare
+
+
+def spare_waits(state, spare, batch, merger_dir, when, checkout, busy,
+                run, why, out):
+    """designs/0070: log `SPARE-WAITS #<pr> <sha>: ...` saying `why`,
+    when the spare train's top (`merger_spare`) wants a run
+    (`spare_wanted`, `busy` running) that this tick gives it no slot
+    for. Whether it was said."""
+    if spare is None:
+        return False
+    later = merger_later(merger_dir, when, checkout)
+    if not spare_wanted(state, spare, batch, later, busy, when,
+                        busy_trees(busy, checkout, run)):
+        return False
+    out("SPARE-WAITS #%d %s: the Merger's spare train's top runs only in "
+        "a free full slot, and %s" % (spare["pr"], spare["sha"][:10], why))
+    return True
+
+
+def spare_wanted(state, spare, batch, later, busy=(), when=None,
+                 trees=()):
+    """designs/0070: whether the spare train's top `spare` wants a run
+    now, as `next_ahead` would say were every other top taken (the
+    batch's, `later`'s): not running (`busy`, `trees`), just started,
+    given up on or with a verdict on its tree, and not after a red
+    top, which it contains."""
+    if spare is None or not batch:
+        return False
+    others = {e["sha"] for e in batch[-1:] + list(later)}
+    got = next_ahead(state, [], set(busy) | others, when, trees, batch,
+                     list(later) + [spare])
+    return got is not None and got[0] == spare["sha"]
 
 
 def merger_stop(merger_dir, when, repo=None):
@@ -7376,6 +7450,9 @@ def tick(state_dir, token, run=sh, spawn=spawn_worker, out=print, when=None,
         if TEST_AHEAD and STOP_SPENT and merger_dir else set()
     batch = merger_batch(merger_dir, when, checkout) \
         if TEST_AHEAD and merger_dir else []
+    # designs/0070: the spare train's top, which only a free full slot
+    # takes, after everything else.
+    spare = merger_spare(merger_dir, when, checkout) if batch else None
     # A later train's green top folded the trains in front of it into the
     # Merger's batch (amendment of 2026-11-11): a member's prediction
     # still running is spent, since the green top covers its tree.
@@ -7512,6 +7589,9 @@ def tick(state_dir, token, run=sh, spawn=spawn_worker, out=print, when=None,
             and not (QUIET_DIR and quiet.live(QUIET_DIR, when)):
         preempt_front(state_dir, fields, batch, busy, when, checkout, run,
                       merger_dir, stop, out)
+    if not free:
+        spare_waits(state, spare, batch, merger_dir, when, checkout, busy,
+                    run, "every full slot is busy", out)
     if not free and not lane_free and not quick_free:
         return 0
     holds = quiet.live(QUIET_DIR, when) if QUIET_DIR else []
@@ -7552,10 +7632,15 @@ def tick(state_dir, token, run=sh, spawn=spawn_worker, out=print, when=None,
     reserve = min(TRAIN_SLOTS, slots - 1) if TEST_AHEAD and merger_dir \
         else 0
     later_all = merger_later(merger_dir, when, checkout) if reserve else []
+    # designs/0070: a spare train's top running counts as a head's run
+    # does, so it never holds a slot train_slots keeps.
+    spare_sha = spare["sha"] if spare else None
     own_running = sum(1 for slot, holder in holders.items()
                       if slot != LANE and not is_quick_slot(slot)
                       and holder is not None
-                      and not is_prediction(fields[slot]))
+                      and (not is_prediction(fields[slot])
+                           or fields[slot][1] == spare_sha))
+    spare_said = False
     # Fill every free slot, not one per tick: a tick's start rate was the
     # queue's ceiling (see the module docstring). What a pass starts is
     # as good as running to the next pass; the listing above isn't redone.
@@ -7640,7 +7725,8 @@ def tick(state_dir, token, run=sh, spawn=spawn_worker, out=print, when=None,
                 for s in twins)
             kept = min(reserve, sum(
                 1 for slot, got in fields.items()
-                if slot != LANE and is_prediction(got))
+                if slot != LANE and is_prediction(got)
+                and got[1] != spare_sha)
                 + waiting_predictions(state, ahead, taken, when, batch,
                                       later_all)) if reserve else 0
             own_full = own_running >= slots - kept
@@ -7705,6 +7791,16 @@ def tick(state_dir, token, run=sh, spawn=spawn_worker, out=print, when=None,
                             state, ahead, taken, when,
                             busy_trees(taken - set(twins), checkout, run), batch,
                             later_tops(merger_dir, when, checkout, pick))
+                        if predicted is None and pick is None \
+                                and not own_full and spare_wanted(
+                                    state, spare, batch, later_tops(
+                                        merger_dir, when, checkout, None),
+                                    taken, when, busy_trees(
+                                        taken - set(twins), checkout, run)):
+                            # designs/0070: every other top is placed
+                            # and no head wants the slot, and it is no
+                            # slot train_slots keeps: the spare's.
+                            predicted = (spare["sha"], spare["pr"])
                 if predicted is not None:
                     state.setdefault("ahead_started", {})[predicted[0]] = \
                         iso(when)
@@ -7756,12 +7852,32 @@ def tick(state_dir, token, run=sh, spawn=spawn_worker, out=print, when=None,
             if quick_free:
                 continue
             return 0
+        if spare_sha and not spare_said and (
+                predicted is None and pick is None or len(free) == 1
+                and (predicted or pick)[0] != spare_sha):
+            # This pass's slot is the last full one, or nothing starts:
+            # say why the spare's top doesn't run, once.
+            spare_said = spare_waits(
+                state, spare, batch, merger_dir, when, checkout, taken, run,
+                "another of the Merger's tops goes first"
+                if predicted is not None else
+                "a head takes the free slot" if pick is not None else
+                "the free full slots are kept for the trains' tops "
+                "(merge.test_ahead.train_slots)" if own_full else
+                "the Merger's own head waits for its run", out)
         if predicted is not None:
             sha, pr = predicted
             place(sha, False, pr)
             spawn(state_dir, sha, pr, post is not None, free[0], checkout, True)
             place_of = {t["sha"]: t["place"] for t in tops or ()}
-            if sha in place_of:
+            if sha == spare_sha:
+                out("STARTED-SPARE #%d %s%s, the Merger's spare train's "
+                    "top, in a free full slot; %d waiting"
+                    % (pr, sha[:10], "" if free[0] == 1
+                       else " in slot %d" % free[0], len(queued - taken)))
+                # It holds its slot as a head's run would (above).
+                own_running += 1
+            elif sha in place_of:
                 out("STARTED-TOP #%d %s%s, the Merger's train top %s%s; %d "
                     "waiting" % (pr, sha[:10], "" if free[0] == 1
                                  else " in slot %d" % free[0], TOPS_BRANCH,

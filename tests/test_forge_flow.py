@@ -722,6 +722,38 @@ class StacksAndTrains(Base):
             (3, [31, 33], "9" * 10, "testing", False)])
         self.assertEqual(got[2]["since"], "2026-11-04T10:45Z")
 
+    def test_the_spare_train_is_last_and_says_so(self):
+        # designs/0070: the last `later` batch, marked spare, is drawn
+        # last and labelled; its top waits for a free slot.
+        ahead = {"at": "2026-11-04T10:50:00Z", "batch": {"size": 2},
+                 "later": [{"size": 1}, {"size": 2, "spare": True}],
+                 "urgent_cut": [41],
+                 "entries": [
+                     {"pr": 11, "train": 0, "sha": sha("a")},
+                     {"pr": 12, "train": 0, "sha": sha("b")},
+                     {"pr": 21, "train": 1, "sha": sha("8")},
+                     {"pr": 41, "train": 2, "sha": sha("c")},
+                     {"pr": 42, "train": 2, "sha": sha("d")}]}
+        got = self.flow(ahead=ahead).trains()
+        self.assertEqual([(t["train"], t["spare"], t["state"])
+                          for t in got], [
+            (1, False, "waiting for a slot"),
+            (2, False, "waiting for a slot"),
+            (3, True, "waiting for a free slot")])
+        html = tool.trains_html({"trains": got})
+        self.assertIn("Spare train 3 (urgent PRs, in a free slot)", html)
+        self.assertEqual(html.count("Spare train"), 1)
+        self.assertLess(html.index("Train 2"), html.index("Spare train 3"))
+        # Running, it says so as any train does.
+        worker = WORKER + [header("10:45:00", 42, "d", 3, ahead=True)]
+        got = self.flow(worker=worker, ahead=ahead).trains()
+        self.assertEqual(got[2]["state"], "testing")
+        # Not marked, the last train is an ordinary one.
+        ahead["later"][1].pop("spare")
+        got = self.flow(ahead=ahead).trains()
+        self.assertFalse(any(t["spare"] for t in got))
+        self.assertNotIn("Spare train", tool.trains_html({"trains": got}))
+
     def test_without_trains_the_batch_sizes_cut_them(self):
         ahead = {"batch": {"size": 2}, "later": [{"size": 1}],
                  "entries": [{"pr": str(n), "sha": sha(c)} for n, c in
