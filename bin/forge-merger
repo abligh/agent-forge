@@ -1599,6 +1599,9 @@ HUNK_MAX_BYTES = 2_000_000
 UNION = ()
 # merge.hold_labels: labels that hold a pull request.
 HOLD_LABELS = ()
+# merge.only_labels: when set, only a pull request carrying one of these
+# labels is merged; every other one is held (a freeze).
+ONLY_LABELS = ()
 # checks.instances.<name>.gate: the contexts the Merger requires besides
 # checks.context, on the pull requests each instance applies to, as
 # (context, creator login, path globs or None, label or None).
@@ -1707,7 +1710,7 @@ def configure(project):
     global YIELD_CAP, YIELD_IGNORES_CONFLICTS, RIGHT_OF_WAY, ROW_AFTER
     global ROW_FOR, CODE_OWNERS, CHANGERS, EARLY_CONFLICTS, URGENT_LABEL
     global KEEP_LABEL, MERGER_NEXT_LABEL
-    global STACKS, STACK_MAX_RUN, STACK_WAIT, RESOLVE, HOLD_LABELS, BLOCKED_BY
+    global STACKS, STACK_MAX_RUN, STACK_WAIT, RESOLVE, HOLD_LABELS, ONLY_LABELS, BLOCKED_BY
     global UNION, RESOLVE_SLOTS, RESOLVE_SLOT_MINUTES, RESOLVE_SLOT_ON
     global SAID_AUTHOR, SAID_APPROVALS, UPDATE_ONCE, CI_NEVER_STARTED
     global AHEAD_BLOCKED_BY
@@ -1881,6 +1884,7 @@ def configure(project):
                      "check": tuple(rule["check"])}
                     for rule in rules)
     HOLD_LABELS = tuple(merge.get("hold_labels", ()))
+    ONLY_LABELS = tuple(merge.get("only_labels", ()))
     BLOCKED_BY = merge.get("blocked_by", "body")
     said = merge.get("said_since") or {}
     SAID_AUTHOR = said.get("author", False) is True
@@ -2223,6 +2227,9 @@ def eligible(pr, open_numbers, now=None, stacked=None, any_base=False):
     for label in HOLD_LABELS:
         if label in label_names(pr):
             return None, "labelled %s" % label
+    if ONLY_LABELS and not set(ONLY_LABELS) & set(label_names(pr)):
+        return None, "merging only pull requests labelled %s" % \
+            " or ".join(ONLY_LABELS)
     approval = approval_of(pr)
     if approval is None:
         return None, "no Reviewer approval"
