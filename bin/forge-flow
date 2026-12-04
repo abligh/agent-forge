@@ -93,7 +93,8 @@ and only a red verdict on a top whose tree the train still predicted
 makes the train red, never a run stopped, or ended, after a member
 left it), the trains now (merger/ahead.json, drawn as
 trains: an engine, then each carriage, a base and the stacked layers
-boarding with it, a box) and the stacks now (the last Merger record's
+boarding with it, a box; designs/0070's spare train, the `later`
+batch marked `"spare": true`, last and labelled so) and the stacks now (the last Merger record's
 `stacked on #N` holds, each a tree rooted at its base, with where the
 base waits and a status dot for each layer: green can merge, orange
 testing underway, red cannot merge; a pull request not approved yet
@@ -1338,8 +1339,10 @@ class Flow:
     def trains(self):
         """The trains in ahead.json now, the first being merged or
         tested: each with its carriages, its top (the commit tested for
-        it), whether its top's run is waiting, testing or done, and
-        whether it was cut for urgent pull requests."""
+        it), whether its top's run is waiting, testing or done, whether
+        it was cut for urgent pull requests, and whether it is the
+        spare train (designs/0070: the last of ahead.json's `later`
+        batches, marked `"spare": true`; it is the last train)."""
         entries = []
         for e in self.ahead.get("entries") or ():
             try:
@@ -1369,6 +1372,12 @@ class Flow:
                 at += size
             if entries[at:]:
                 groups[None] = entries[at:]
+        later = self.ahead.get("later") or ()
+        spare = None
+        if later and isinstance(later[-1], dict) \
+                and later[-1].get("spare") is True:
+            spare = next((k for k in reversed(groups) if k is not None),
+                         None)
         out = []
         below = {}
         if self.records:
@@ -1393,7 +1402,9 @@ class Flow:
             if n == 0 and "green" in said:
                 state = "green, merging"
             elif run is None:
-                state = "waiting for a slot"
+                # The spare's top takes only a slot nothing else wants.
+                state = "waiting for a free slot" if train == spare \
+                    and train is not None else "waiting for a slot"
             elif run["end"] is None:
                 state = "testing"
             else:
@@ -1407,6 +1418,7 @@ class Flow:
                 "top": top[:10], "state": state,
                 "since": stamp(run["t"]) if run else None,
                 "urgent": bool(urgent & {e["pr"] for e in cars}),
+                "spare": train == spare and train is not None,
                 # designs/0055: each member's quick check on its own
                 # head; the train's state is its full check.
                 "quick": {e["pr"]: self.context(e["pr"], e.get("head"),
@@ -2956,6 +2968,8 @@ def trains_html(data):
         cls = train_class(t["state"])
         label = "%s · %s · %s%s · top %s%s" % (
             "Train %d (merging next)" % t["train"] if n == 0 else
+            "Spare train %d (urgent PRs, in a free slot)" % t["train"]
+            if t.get("spare") else
             "Train %d" % t["train"], count, esc(t["state"]),
             " since %s" % esc(t["since"]) if t.get("since") else "",
             esc(t["top"]),
@@ -2969,7 +2983,11 @@ def trains_html(data):
             "ahead.json at %s. Each train leaves engine first and merges "
             "front to back once its top (the double border, in the guard's "
             "van at the back), tested with every pull request before it, "
-            "is green. A carriage is a pull request with the stacked "
+            "is green. The spare train, when there is one, is last: urgent "
+            "pull requests that found every train full, cut on the last "
+            "train's top; its top runs only in a free slot "
+            "(merge.test_ahead.urgent_spare). "
+            "A carriage is a pull request with the stacked "
             "layers that board with it (ahead.json's <i>carriage</i>, or "
             "a layer held as stacked on the one before it). Priority: "
             "<b>!!</b> urgent, carrying the urgent label (read from GitHub "

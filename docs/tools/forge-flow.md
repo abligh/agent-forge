@@ -163,11 +163,17 @@ GitHub when the configuration names the repository):
   for a slot (no run in `worker.log`); steaming, testing (the steam
   moves unless the reader asks for reduced motion); flag out and a
   green lamp, green (merging); a red lamp, red. A train cut for urgent
-  pull requests (`urgent_cut`) says so. An `ahead.json` without trains
-  is cut by its batch's and later batches' sizes, and what is left is
-  shown as predicted but in no train yet. In `flow.json` as `trains`
-  (`train`, `prs`, `carriages`, `top`, `state`, `since`, `urgent`) and
-  `ahead_at`.
+  pull requests (`urgent_cut`) says so. With
+  `merge.test_ahead.urgent_spare`
+  ([designs/0070](../designs/0070-an-urgent-pull-request-rides-a-spare-train.md)),
+  the spare train (the last of `ahead.json`'s `later` batches, marked
+  `"spare": true`) is the last row, labelled "Spare train N (urgent
+  PRs, in a free slot)"; its top, which the build check runs only in a
+  free full slot, is "waiting for a free slot" until it runs. An
+  `ahead.json` without trains is cut by its batch's and later batches'
+  sizes, and what is left is shown as predicted but in no train yet.
+  In `flow.json` as `trains` (`train`, `prs`, `carriages`, `top`,
+  `state`, `since`, `urgent`, `spare`) and `ahead_at`.
 * **Stacks now**, from the last Merger record's `stacked on #N` holds:
   each stack a tree rooted at its base (the pull request on the
   default branch), largest first, with its layers, depth, and where
