@@ -117,8 +117,9 @@ every `FORGE_` variable and `checks.drop_env`, plus the variables in
 * **`nightly`**: through `forge-nightly`'s state, which pull requests
   fix a red nightly.
 
-The poster's App needs *Commit statuses: write*, and *Issues: write*
-for `labels.rerun`, `main_red_issue`, `step_alert` and `red_comment`.
+The poster's App needs *Commit statuses: write*, *Issues: write*
+for `labels.rerun`, `main_red_issue`, `step_alert` and `red_comment`,
+and *Contents: write* for `checks.helpers` and `publish_results`.
 
 ## What it does
 
@@ -364,6 +365,18 @@ Its comments on a pull request (`red_comment`, and the refusal of a
 second `labels.rerun` on one head) start with a `Not-a-review` line, so
 the Merger's `merge.said_since` doesn't hold an approved pull request
 on one posted after the approval.
+
+* **`publish_results`** ([designs/0071](../designs/0071-an-author-can-fetch-a-red-runs-result-files.md))
+  publishes a red verdict's result files that match its globs, after
+  the verdict is posted, to `refs/forge/results/<check>/<pr>`
+  (`<check>` is `main`, or the instance's name), so an author who
+  can't reach the host fetches them with
+  `git fetch origin refs/forge/results/<check>/<pr>` and reads
+  `git show FETCH_HEAD:manifest.json`. Each posting tick publishes up
+  to two (`RESULTS-PUBLISHED #<pr> <sha>: <n> files, <bytes> to
+  <ref>`); a write GitHub refuses is `RESULTS-PENDING`, tried again
+  next tick. The home host deletes the refs of closed pull requests
+  (`RESULTS-PRUNED`, at most 20 a tick).
 
 A post GitHub refuses changes neither the verdict nor the exit status
 (`POST-FAILED`); each tick posts again what never arrived.
