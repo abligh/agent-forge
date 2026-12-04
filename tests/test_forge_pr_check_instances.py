@@ -1120,6 +1120,22 @@ class CarriedHeads(ReviewedCase):
         self.tick([(7, base.SHA_B, "false", [])])
         self.assertIn(base.SHA_B, self.state()["waiting"])
 
+    def test_an_unposted_carry_the_label_runs_posts_only_pending(self):
+        # Carried on a tick that didn't post, then labelled: the posting
+        # tick queues it, and its pending is the last word, with no
+        # carried success after it.
+        self.tick([(7, base.SHA_B, "false", [])], posting=False)
+        self.tick([(7, base.SHA_B, "false", ["Check:rerun"])])
+        self.assertIn(base.SHA_B, self.state()["waiting"])
+        self.assertEqual(self.carried_posts(), [])
+        mine = [p[1:] for p in self.posts if p[0] == base.SHA_B]
+        self.assertNotIn("success", [p[0] for p in mine])
+        self.assertEqual(mine[-1], ("pending", "queued to run here, not "
+                                    "carried, by %s" % self.REVIEWER))
+        # The next tick doesn't post it either: it is queued, not carried.
+        self.tick([(7, base.SHA_B, "false", [])])
+        self.assertEqual(self.carried_posts(), [])
+
     def test_its_run_is_its_first_so_a_red_one_may_run_again(self):
         self.tick([(7, base.SHA_B, "false", [])])
         self.tick([(7, base.SHA_B, "false", ["Check:rerun"])])

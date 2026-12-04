@@ -7458,6 +7458,10 @@ def tick(state_dir, token, run=sh, spawn=spawn_worker, out=print, when=None,
             uncarried = {item[1] for item in todo if item[2] == "carried"}
             heads = heads + [h for h in before_review if h[1] in uncarried
                              and h[1] not in {k[1] for k in heads}]
+            # Nor is its carry posted: an unposted one's success would
+            # land after the rerun's pending and stand over the run.
+            held = [item for item in held
+                    if not (item[2] == "carried" and item[1] in uncarried)]
         # One left out after it was queued here has a pending status
         # that would otherwise never end.
         unrun = [(pr, sha) for pr, sha in dropped if sha in state["waiting"]]
