@@ -1,6 +1,6 @@
 {
   "project": "agent-forge",
-  "repo": "abligh/agent-forge",
+  "repo": "ashfield-common/agent-forge",
   "owner": "abligh",
   "key_dir": "~/agent-keys/agent-forge",
   "naming": {
