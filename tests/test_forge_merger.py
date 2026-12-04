@@ -10122,6 +10122,36 @@ class HoldLabels(unittest.TestCase):
         self.assertIsNotNone(m.eligible(labelled(pr(), "Hold"), set())[0])
 
 
+class OnlyLabels(unittest.TestCase):
+
+    def tearDown(self):
+        m.configure(project())
+
+    def test_without_a_listed_label_it_is_held(self):
+        m.configure(project(only_labels=["Split", "Fix:red-main"]))
+        approval, why = m.eligible(labelled(pr(), "bug"), set())
+        self.assertIsNone(approval)
+        self.assertEqual(
+            why, "merging only pull requests labelled Split or Fix:red-main")
+
+    def test_a_listed_label_lets_it_through(self):
+        m.configure(project(only_labels=["Split", "Fix:red-main"]))
+        self.assertIsNotNone(
+            m.eligible(labelled(pr(), "bug", "Fix:red-main"), set())[0])
+        flat = dict(pr(), labels=["Split"])
+        self.assertIsNotNone(m.eligible(flat, set())[0])
+
+    def test_a_hold_label_still_holds(self):
+        m.configure(project(only_labels=["Split"], hold_labels=["Hold"]))
+        self.assertEqual(
+            m.eligible(labelled(pr(), "Split", "Hold"), set())[1],
+            "labelled Hold")
+
+    def test_without_the_setting_nothing_is_held(self):
+        self.assertEqual(m.ONLY_LABELS, ())
+        self.assertIsNotNone(m.eligible(labelled(pr(), "bug"), set())[0])
+
+
 class BlockedByEverywhere(unittest.TestCase):
     """Blockers named before the approval, so that nothing said since it
     holds the pull request first."""

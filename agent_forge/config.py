@@ -138,7 +138,7 @@ MERGE = {"merger": str, "ci_workflow": str, "gate": list,
          "yield_cap": int, "yield_ignores_conflicts": bool,
          "right_of_way": dict, "code_owners": bool,
          "early_conflicts": bool, "stacks": dict, "resolve": (list, dict),
-         "hold_labels": list, "blocked_by": str, "said_since": dict,
+         "hold_labels": list, "only_labels": list, "blocked_by": str, "said_since": dict,
          "update_once": bool, "ci_never_started": int,
          "queued_stall_minutes": int, "read_as": str, "age_first": dict,
          "hand_back_once_per_head": bool, "own_head_green": bool,
@@ -1247,6 +1247,10 @@ def _check_merge_0026(merge, data, problems):
     if isinstance(labels, list) and not all(
             isinstance(l, str) and l.strip() for l in labels):
         problems.append("merge.hold_labels must be a list of label names")
+    labels = merge.get("only_labels")
+    if isinstance(labels, list) and not all(
+            isinstance(l, str) and l.strip() for l in labels):
+        problems.append("merge.only_labels must be a list of label names")
     if isinstance(merge.get("blocked_by"), str) and \
             merge["blocked_by"] not in BLOCKED_BY:
         problems.append("merge.blocked_by must be one of %s"
