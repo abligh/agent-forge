@@ -17,6 +17,12 @@
       "kind": "reviewer",
       "slug": "agentforgereviewer",
       "key": "AgentForgeReviewer.pem"
+    },
+    "AgentForgeEngineer": {
+      "app_id": 6057412,
+      "installation_id": 188989793,
+      "slug": "agentforgeengineer",
+      "key": "AgentForgeEngineer.pem"
     }
   },
   "merge": {
