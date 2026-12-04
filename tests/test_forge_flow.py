@@ -166,6 +166,51 @@ class Runs(Base):
         times = tool.run_times(flow.runs)["head"]
         self.assertEqual(times["n"], 5)
 
+    def test_a_helper_s_verdict_is_a_run_of_its_own(self):
+        # agent-forge #753: a helper's run has no header here, only the
+        # VERDICT line its record adds (agent-forge #703).
+        verdicts = VERDICTS + [
+            "2026-11-04T10:50:00Z RECORD #8 8888888888 from helper.example:"
+            " green",
+            "2026-11-04T10:50:00Z VERDICT #8 8888888888: green waited=60s "
+            "ran=600s tier=quick host=helper.example"]
+        flow = self.flow(verdicts=verdicts)
+        got = {r["pr"]: r for r in flow.runs}
+        self.assertEqual(got[8]["t"], T("2026-11-04T10:40:00Z"))
+        self.assertEqual((got[8]["kind"], got[8]["slot"], got[8]["dur"]),
+                         ("head", "helper.example quick", 600))
+        self.assertEqual(tool.category(got[8]), "head green")
+        self.assertEqual(flow.arrived[8], T("2026-11-04T10:40:00Z"))
+        self.assertEqual(flow.helper_slots, {"helper.example": 1})
+        flow = tool.Flow(self.root, NOW, 4, (),
+                         helper_slots={"helper.example": 5})
+        self.assertEqual(flow.helper_slots, {"helper.example": 5})
+        self.assertEqual(tool.run_times(flow.runs)["head"]["n"], 4)
+
+    def test_a_claim_lost_to_a_helper_is_not_this_host_s_run(self):
+        worker = WORKER + [header("10:40:00", 8, "8", 2)]
+        verdicts = VERDICTS + [
+            "2026-11-04T10:40:00Z CLAIM-LOST #8 8888888888 to helper.example",
+            "2026-11-04T10:52:00Z VERDICT #8 8888888888: green waited=0s "
+            "ran=700s tier=quick host=helper.example"]
+        flow = self.flow(worker=worker, verdicts=verdicts)
+        mine = [r for r in flow.runs if r["pr"] == 8 and not r.get("host")]
+        theirs = [r for r in flow.runs if r["pr"] == 8 and r.get("host")]
+        self.assertEqual(len(mine), 1)
+        self.assertEqual((mine[0]["end"]["res"], mine[0]["dur"]),
+                         ("claim lost", 0))
+        self.assertEqual(tool.category(mine[0]), "lost to a helper")
+        self.assertFalse(tool.built(mine[0]))
+        self.assertEqual((theirs[0]["dur"], theirs[0]["nth"]), (700, 0))
+        self.assertEqual(tool.category(theirs[0]), "head green")
+
+    def test_a_helper_line_with_no_run_time_is_left_out(self):
+        verdicts = VERDICTS + [
+            "2026-11-04T10:50:00Z VERDICT #8 8888888888: red(merge) "
+            "conflicts with main at 0123456789: a.txt host=helper.example"]
+        flow = self.flow(verdicts=verdicts)
+        self.assertNotIn(8, {r["pr"] for r in flow.runs})
+
     def test_a_run_with_no_end_holds_its_slot_until_now(self):
         flow = self.flow(worker=WORKER + [header("10:55:00", 8, "8", 4)])
         self.assertEqual(tool.category(flow.runs[-1]), "running")

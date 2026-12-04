@@ -21,7 +21,11 @@ It changes nothing else. The files it reads:
   each run (its slot, and `ahead` for a Merger prediction);
 * `pr-check/verdicts.log`: how each run ended (VERDICT, MAIN-GREEN,
   MAIN-RED, STOPPED) and what was posted without a run (MATCHED,
-  COVERED);
+  COVERED). A helper host's run (designs/0066) has no header here: its
+  `VERDICT … host=<h>` line is a run of its own, on slot `<h> <tier>`,
+  begun `ran` seconds before the line, and a worker here that lost its
+  claim to it (CLAIM-LOST) ran nothing (agent-forge #753). Capacity
+  counts a helper's `slots` from checks.helpers.hosts;
 * `merger/merger.jsonl`: one record a Merger tick;
 * `merger/ahead.json` and `merger/handed-back.json`: the batch and the
   hand-backs now;
@@ -222,6 +226,10 @@ URGENT, ELEVATED = "urgent", "elevated"
 HEADER_RE = re.compile(r"^=== (\S+) worker (?:#(\d+)|main) ([0-9a-f]+) "
                        r"(?:(quick )?slot (\d+)|fast lane)( ahead)?"
                        r"(?: (?:quick|full))? ===")
+# A worker that lost its claim on a head to a helper (designs/0066): it
+# ran nothing, and the helper's VERDICT line is the head's run.
+CLAIM_LOST_RE = re.compile(r"^(\S+) CLAIM-LOST #(\d+) ([0-9a-f]+) to (\S+)")
+HOST_RE = re.compile(r" host=(\S+)\s*$")
 STOPPED_RE = re.compile(r"^(\S+) STOPPED (?:#(\d+)|main) ([0-9a-f]+) "
                         r"after (\d+)s")
 MATCHED_AHEAD_RE = re.compile(
@@ -339,7 +347,7 @@ def read_verdicts(lines, until):
                 "steps": (got.group(6) or "").strip("()"),
                 "waited": int(got.group(7)) if got.group(7) else None,
                 "ran": int(got.group(8)) if got.group(8) else 0,
-                "tier": line_tier(line)})
+                "tier": line_tier(line), "host": line_host(line)})
             if kind == "head" and got.group(5) == "green":
                 events[(pr, sha)].append((at, ("head", pr, sha)))
             continue
@@ -357,6 +365,14 @@ def read_verdicts(lines, until):
             at = parse_time(got.group(1))
             if at < until:
                 ends[("main", None, got.group(2)[:10])].append(matched_end(at))
+            continue
+        got = CLAIM_LOST_RE.match(line)
+        if got:
+            at = parse_time(got.group(1))
+            if at < until:
+                ends[("head", int(got.group(2)), got.group(3)[:10])].append(
+                    {"t": at, "res": "claim lost", "steps": "",
+                     "waited": None, "ran": 0, "lost_to": got.group(4)})
             continue
         got = STOPPED_RE.match(line)
         if got:
@@ -396,6 +412,35 @@ def read_verdicts(lines, until):
     return ends, events
 
 
+def line_host(line):
+    """agent-forge #703: the helper host a VERDICT line ends with
+    (` host=<h>`), which ran it; None for this host's own runs."""
+    got = HOST_RE.search(line)
+    return got.group(1) if got else None
+
+
+def helper_runs(ends, until):
+    """agent-forge #753: a run for each helper's VERDICT line, since a
+    helper's run has no header in this host's worker.log. It started
+    `ran` seconds before the line, on slot `<host> <tier>`, and carries
+    its own end (`own_end`). A line without `ran` (a conflict) can't be
+    placed and is left out."""
+    runs = []
+    for (kind, pr, sha10), got in ends.items():
+        for end in got:
+            if not end.get("host") or not end["ran"]:
+                continue
+            at = end["t"] - datetime.timedelta(seconds=end["ran"])
+            if at >= until:
+                continue
+            runs.append({"t": at, "pr": pr, "sha": sha10,
+                         "slot": "%s %s" % (end["host"],
+                                            end.get("tier") or "full"),
+                         "kind": kind, "host": end["host"],
+                         "own_end": end})
+    return runs
+
+
 def matched_end(at):
     """The end of a run that found its tree already green and posted
     without building (MATCHED, COVERED): it is not counted as a run."""
@@ -410,9 +455,16 @@ def match_runs(runs, ends, now):
     pointer = {}
     seen = collections.Counter()
     for run in runs:
+        if "own_end" in run:
+            run["end"] = run.pop("own_end")
+            same = (run["kind"], run["pr"], run["sha"][:10])
+            run["nth"] = seen[same]
+            seen[same] += 1
+            continue
         kind = "head" if run["kind"] == "fast" else run["kind"]
         key = (kind, run["pr"], run["sha"][:10])
-        found = ends.get(key, [])
+        # A helper's end is its own run's (helper_runs), not this host's.
+        found = [e for e in ends.get(key, []) if not e.get("host")]
         i = pointer.get(key, 0)
         while i < len(found) and found[i]["t"] < run["t"]:
             i += 1
@@ -422,9 +474,12 @@ def match_runs(runs, ends, now):
         else:
             run["end"] = None
         pointer[key] = i
-        same = (run["kind"], run["pr"], run["sha"])
+        same = (run["kind"], run["pr"], run["sha"][:10])
         run["nth"] = seen[same]
-        seen[same] += 1
+        # A worker that lost its claim ran nothing: the helper's run of
+        # the same commit is the first.
+        if not (run["end"] and run["end"]["res"] == "claim lost"):
+            seen[same] += 1
     by_slot = collections.defaultdict(list)
     for run in runs:
         by_slot[run["slot"]].append(run)
@@ -444,6 +499,8 @@ def category(run):
     res = run["end"]["res"] if run["end"] else None
     if res == "stopped":
         return "stopped or superseded"
+    if res == "claim lost":
+        return "lost to a helper"
     if run["nth"]:
         return "rerun"
     if run["kind"] == "main":
@@ -771,7 +828,7 @@ class Flow:
     """Every record, parsed once and indexed by time."""
 
     def __init__(self, state_dir, now, slots=None, reviewers=(),
-                 approvals=None, labelled=None):
+                 approvals=None, labelled=None, helper_slots=None):
         self.now = now
         self.state_dir = state_dir
         # The build check's queue (check_queue), when main() read it.
@@ -797,6 +854,8 @@ class Flow:
         self.ends = ends
         self.tiered = any(e.get("tier") for got in ends.values()
                           for e in got)
+        self.runs += helper_runs(ends, now)
+        self.runs.sort(key=lambda r: r["t"])
         match_runs(self.runs, ends, now)
         self.arrived = {}
         for run in self.runs:
@@ -819,6 +878,10 @@ class Flow:
         self.tick_times = [r["_t"] for r in self.records]
         self.slots = slots or self._slots_seen()
         self.quick_slots = self._quick_slots_seen()
+        # {helper host: slots}: checks.helpers.hosts' `slots`, else what
+        # its runs show.
+        self.helper_slots = dict(self._helper_slots_seen(),
+                                 **(helper_slots or {}))
         self._index()
 
     def _slots_seen(self):
@@ -831,6 +894,25 @@ class Flow:
         return len({r["slot"] for r in self.runs[bisect.bisect_left(
             self.run_times, self.now - BASELINE[1]):]
             if r["slot"].startswith(QUICK)})
+
+    def _helper_slots_seen(self):
+        """{host: how many runs it ran at once at most} for each helper
+        in the baseline, for a helper the configuration doesn't give
+        `slots` for. Its runs are placed by when this host took their
+        records, so this can overstate it."""
+        events = collections.defaultdict(list)
+        for run in self.runs[bisect.bisect_left(
+                self.run_times, self.now - BASELINE[1]):]:
+            if run.get("host") and run["end"]:
+                events[run["host"]] += [(run["t"], 1), (run["end"]["t"], -1)]
+        most = {}
+        for slot, got in events.items():
+            busy = top = 0
+            for _, step in sorted(got):
+                busy += step
+                top = max(top, busy)
+            most[slot] = top
+        return most
 
     def tick_at(self, when):
         i = bisect.bisect_right(self.tick_times, when) - 1
@@ -1127,8 +1209,10 @@ class Flow:
         return {"slot_hours": {k: round(v, 1) for k, v in by.most_common()},
                 "slot_hours_used": round(sum(by.values()), 1),
                 "slot_hours_available": round(
-                    (self.slots + self.quick_slots) * hours, 1),
+                    (self.slots + self.quick_slots
+                     + sum(self.helper_slots.values())) * hours, 1),
                 "slots": self.slots, "quick_slots": self.quick_slots,
+                "helper_slots": self.helper_slots,
                 "head_wait_seconds": spread(waited),
                 "run_seconds": dict(spread(ran), mean=mean(ran)),
                 "run_seconds_by_kind": run_times(runs)}
@@ -3466,18 +3550,24 @@ def main(argv=None, out=print, err=None, environ=None, now=None,
         project.name, "merger", environ, create=False))
     now = parse_time(args.now) if args.now else (
         now or datetime.datetime.now(datetime.timezone.utc))
-    slots, reviewers, name = None, set(), os.path.basename(
+    slots, helper_slots, reviewers, name = None, {}, set(), os.path.basename(
         os.path.normpath(state_dir))
     if project is not None:
         name = project.name
-        slots = project.section("checks").get("slots")
+        checks = project.section("checks")
+        slots = checks.get("slots")
+        hosts = (checks.get("helpers") or {}).get("hosts") or {}
+        helper_slots = {h: v["slots"] for h, v in hosts.items()
+                        if isinstance(v, dict)
+                        and isinstance(v.get("slots"), int)}
         agents = set(project.reviewers())
         reviewers = {s for s, a in project.by_session().items()
                      if a in agents} | agents
     os.makedirs(args.out, exist_ok=True)
     cache_path = os.path.join(args.out, "approvals.json")
     approvals = load_json(cache_path, {}) if args.github else {}
-    flow = Flow(state_dir, now, slots, reviewers, approvals)
+    flow = Flow(state_dir, now, slots, reviewers, approvals,
+                helper_slots=helper_slots)
     if not flow.records and not flow.runs:
         err("NO-RECORDS: nothing in %s" % state_dir)
         return 2
