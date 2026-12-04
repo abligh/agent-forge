@@ -233,7 +233,11 @@ CHECKS = {"context": str, "poster": str, "steps": list, "caches": dict,
           "main_paths": bool, "reviewed_heads": (bool, dict),
           "tier": str, "train_wait_minutes": int, "helpers": dict,
           "merge_only": dict, "lower_layers_first": bool,
-          "write_refused_alert": dict}
+          "write_refused_alert": dict, "publish_results": dict}
+# checks.publish_results (designs/0071): which of a red run's result
+# files are published, as globs relative to its results directory, and
+# the caps on a run's and on one file's bytes.
+PUBLISH_RESULTS = {"files": list, "max_bytes": str, "file_max_bytes": str}
 # checks.helpers (designs/0066): helper hosts that run heads from the
 # home host's queue. `hosts` maps a hostname to its own resources.
 HELPERS = {"lease_minutes": int, "renew_minutes": int, "toolchain": list,
@@ -315,7 +319,8 @@ INSTANCE_INHERITED = ("slots", "memory_max", "cpu_weight", "cpu_quota",
                       "side_by_side", "warm", "approved_first", "order",
                       "write_refused_alert")
 INSTANCE_BLOCK_ONLY = ("depends", "tracer", "depends_minutes", "fast_lane",
-                       "reuse", "fresh", "main", "main_red_issue")
+                       "reuse", "fresh", "main", "main_red_issue",
+                       "publish_results")
 INSTANCE_CHECKS_ONLY = ("first_authors", "merger_first",
                         "merger_cpu_weight", "main_cpu_weight",
                         "docker_slices", "flake_issue", "quick",
@@ -1412,6 +1417,27 @@ def _check_flake_issue(flake, data, problems, where):
                         "no step is run again, so none can flake" % where)
 
 
+def _check_publish_results(block, problems, where):
+    """checks.publish_results (designs/0071): a list of relative globs
+    that can't leave the results directory, and sizes."""
+    if not _fields(where, block, PUBLISH_RESULTS, problems):
+        return
+    files = block.get("files")
+    if not isinstance(files, list) or not files:
+        problems.append("%s.files must be a list of one glob or more" % where)
+        files = files if isinstance(files, list) else []
+    for glob in files:
+        if not isinstance(glob, str) or not glob:
+            problems.append("%s.files: %r is not a glob" % (where, glob))
+        elif glob.startswith("/") or ".." in glob.split("/"):
+            problems.append("%s.files: %r must be relative to the results "
+                            "directory, without .." % (where, glob))
+    for key in ("max_bytes", "file_max_bytes"):
+        if isinstance(block.get(key), str) and not SIZE_RE.match(block[key]):
+            problems.append("%s.%s must be a size such as 20M "
+                            "(K, M, G or T)" % (where, key))
+
+
 def _check_checks(checks, data, problems, where="checks"):
     """The `checks` section, or a block of `checks.instances`, whose
     problems then name it as `where`."""
@@ -1563,6 +1589,9 @@ def _check_checks(checks, data, problems, where="checks"):
             and not SIZE_RE.match(checks["results_max"]):
         problems.append("%s.results_max must be a size such as 64M "
                         "(K, M, G or T)" % where)
+    if isinstance(checks.get("publish_results"), dict):
+        _check_publish_results(checks["publish_results"], problems,
+                               where + ".publish_results")
     if isinstance(checks.get("tracer"), str) \
             and checks["tracer"] not in TRACERS:
         problems.append("%s.tracer must be one of %s"

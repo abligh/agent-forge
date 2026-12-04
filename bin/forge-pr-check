@@ -839,6 +839,29 @@ leaves more than RESULTS_MAX bytes (10 MiB, or `checks.results_max`)
 keeps none, logged as
 `RESULTS-DROPPED`; one that leaves nothing has no directory.
 
+**With `checks.publish_results`, a red run's result files are
+published** (designs/0071) to `refs/forge/results/<check>/<pr>`
+(`<check>` is `main`, or the instance's name), so an author who can't
+reach the host can fetch them: `git fetch origin
+refs/forge/results/<check>/<pr>`. A posting tick, after the verdicts
+are posted, publishes up to PUBLISH_PER_TICK red verdicts of open pull
+requests' heads that ran here (never a prediction, a train's top or
+the default branch's), as POSTER's App: a parentless commit, moved
+with `force`, holding each file under the run's results directory that
+matches one of `files` (globs; `*` and `?` don't cross `/`, `**`
+does; never a link or a file under one) and `manifest.json` (`pr`,
+`sha`, `check`, `host`, `finished`, `files`, `left_out`). A file over
+`file_max_bytes` (4M) is left out, and if the rest pass `max_bytes`
+(20M), the ones that sort last by path. Logged `RESULTS-PUBLISHED`; a
+run that matches nothing writes nothing. A write GitHub refuses is
+`RESULTS-PENDING` and tried again next tick; the verdict never waits
+for it. The home host (each instance its own) then deletes up to
+PRUNE_PER_TICK refs whose pull request GitHub says is closed
+(`RESULTS-PRUNED`). **The globs are the only gate on what leaves the
+host**: a step that writes a secret into `CHECK_RESULTS` under a
+matching name publishes it to everyone who can read the repository,
+so name file types, not whole directories.
+
 **While a quiet hold is live on the host, a tick starts nothing**
 (`quiet.dir`, agent_forge/quiet.py, `forge-quiet`): someone is timing
 something here, and a run started now would spoil it. A tick says
@@ -1220,6 +1243,18 @@ TMP_DIR = "tmp"
 DEFAULT_RESULTS_MAX = 10 * 1024 * 1024
 RESULTS_MAX = DEFAULT_RESULTS_MAX
 RESULTS_ORPHAN_AGE = datetime.timedelta(days=1)
+# checks.publish_results (designs/0071): a red run's matching result
+# files go to refs/forge/results/<check>/<pr>, a run's at most
+# max_bytes and each file at most file_max_bytes. None: off.
+PUBLISH_RESULTS = None
+DEFAULT_PUBLISH_MAX = 20 * 1024 * 1024
+DEFAULT_PUBLISH_FILE_MAX = 4 * 1024 * 1024
+RESULTS_REFS = "refs/forge/results/"
+PUBLISH_MANIFEST = "manifest.json"
+# How many red runs a tick publishes, and how many result refs it
+# considers for pruning.
+PUBLISH_PER_TICK = 2
+PRUNE_PER_TICK = 20
 # Each run's step logs, by head, in the state directory (sh_logged):
 # kept for LOGS_AGE, each step's at most LOGS_MAX bytes before
 # compression. A step still printing after that is noted once and the
@@ -1579,8 +1614,8 @@ def configure(project, instance=None):
     (`context`, `poster`, `steps`, `caches`, `slots`, `memory_max`,
     `step_timeout_minutes`, `merger_first`, `depends`,
     `depends_minutes`, `tracer`, `fast_lane`, `merge_default`,
-    `cache_limit`, `results_max`, `reuse`, `fresh`, `first_authors`,
-    `max_wait_minutes`,
+    `cache_limit`, `results_max`, `publish_results`, `reuse`, `fresh`,
+    `first_authors`, `max_wait_minutes`,
     `keep_ignored`, `cpu_share`, `side_by_side`, `warm`,
     `scoped_minutes`, `write_refused_alert`, each step's `always`,
     `pull_requests`,
@@ -1602,7 +1637,7 @@ def configure(project, instance=None):
     global TEST_AHEAD, SPARE_ONLY, STOP_SPENT, LATER_FIRST, TRAIN_SLOTS, RETRY_RED, STOP_ON_RED, MATCH_MAX_AGE, DEPENDS, DEPENDS_WAIT, TRACER, ALWAYS
     global FAST_LANE_S, MERGE_DEFAULT, CACHE_LIMIT, WARM_PATHS, WARM_EVERY
     global CACHE_PRUNE_EVERY
-    global RESULTS_MAX
+    global RESULTS_MAX, PUBLISH_RESULTS
     global REUSE_AGE, VERSIONS, STEP_ENTRIES, NO_BASE, FRESH_WAIT
     global TRACE_MATCHED_MAIN, CHAIN_WRITES_ONLY, DIRS_BY_NAMES, OUTPUTS
     global TRACE_STALE_ONLY
@@ -1812,6 +1847,15 @@ def configure(project, instance=None):
         "cache_prune_minutes", DEFAULT_CACHE_PRUNE_MINUTES))
     RESULTS_MAX = size_bytes(checks["results_max"]) \
         if "results_max" in checks else DEFAULT_RESULTS_MAX
+    # designs/0071: an instance's own block, or none; never inherited.
+    publish = checks.get("publish_results")
+    PUBLISH_RESULTS = {
+        "files": tuple(publish["files"]),
+        "max_bytes": size_bytes(publish["max_bytes"])
+        if "max_bytes" in publish else DEFAULT_PUBLISH_MAX,
+        "file_max_bytes": size_bytes(publish["file_max_bytes"])
+        if "file_max_bytes" in publish else DEFAULT_PUBLISH_FILE_MAX,
+    } if isinstance(publish, dict) and publish.get("files") else None
     WARM_PATHS = tuple(checks["warm"]["paths"]) if "warm" in checks else None
     WARM_EVERY = datetime.timedelta(minutes=(checks.get("warm") or {}).get(
         "minutes", DEFAULT_WARM_MINUTES))
@@ -4848,6 +4892,195 @@ class Refs:
             return None
         return commit, data, written
 
+    def write_files(self, ref, files, message):
+        """check_refs.write_files on any ref under refs/forge/."""
+        tok = self.token()
+        if not tok:
+            return None, "could not mint %s's token" % POSTER, None
+        return check_refs.write_files(tok, REPO_SLUG, ref, files, message,
+                                      self.call)
+
+    def delete(self, ref):
+        tok = self.token()
+        return bool(tok) and check_refs.delete(tok, REPO_SLUG, ref, self.call)
+
+    def matching(self, prefix):
+        tok = self.token()
+        return check_refs.matching(tok, REPO_SLUG, prefix, self.call) \
+            if tok else None
+
+    def pull_state(self, pr):
+        """Pull request pr's `state` ("open" or "closed"), or None when
+        GitHub can't be read."""
+        tok = self.token()
+        if not tok:
+            return None
+        status, got = github.rest(tok, "GET", "/repos/%s/pulls/%d"
+                                  % (REPO_SLUG, pr), None, self.call)
+        return got.get("state") if status == 200 \
+            and isinstance(got, dict) else None
+
+
+def results_check():
+    """The `<check>` in refs/forge/results/<check>/<pr> (designs/0071):
+    `main` for the top-level check, the instance's name otherwise."""
+    return INSTANCE or "main"
+
+
+def results_ref(pr):
+    return "%s%s/%d" % (RESULTS_REFS, results_check(), pr)
+
+
+def glob_re(pattern):
+    """checks.publish_results.files' glob as a regular expression over
+    a path relative to the results directory: `*` and `?` don't cross
+    `/`, `**` does, and `**/` matches no directory too."""
+    out, i = [], 0
+    while i < len(pattern):
+        if pattern.startswith("**/", i):
+            out.append("(?:.*/)?")
+            i += 3
+        elif pattern.startswith("**", i):
+            out.append(".*")
+            i += 2
+        elif pattern[i] == "*":
+            out.append("[^/]*")
+            i += 1
+        elif pattern[i] == "?":
+            out.append("[^/]")
+            i += 1
+        else:
+            out.append(re.escape(pattern[i]))
+            i += 1
+    return re.compile("".join(out) + r"\Z")
+
+
+def results_to_publish(folder, globs, max_bytes, file_max_bytes):
+    """({path: bytes} to publish, {path: why} left out) of the files
+    under `folder` whose path relative to it matches one of `globs`. A
+    link, or a file under one, is never published. A file over
+    file_max_bytes is left out; if the rest still pass max_bytes, the
+    ones that sort last by path go until they fit."""
+    patterns = [glob_re(g) for g in globs]
+    sizes, left = {}, {}
+    for path, st in files_under(folder):
+        rel = os.path.relpath(path, folder).replace(os.sep, "/")
+        if not any(p.match(rel) for p in patterns):
+            continue
+        if st.st_size > file_max_bytes:
+            left[rel] = "over file_max_bytes (%d bytes)" % st.st_size
+        else:
+            sizes[rel] = st.st_size
+    total = sum(sizes.values())
+    for rel in sorted(sizes, reverse=True):
+        if total <= max_bytes:
+            break
+        total -= sizes.pop(rel)
+        left[rel] = "over max_bytes"
+    files = {}
+    for rel in sorted(sizes):
+        try:
+            fd = os.open(os.path.join(folder, rel),
+                         os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            with os.fdopen(fd, "rb") as handle:
+                files[rel] = handle.read(file_max_bytes + 1)
+        except OSError as err:
+            left[rel] = "unreadable: %s" % err.strerror
+            continue
+        if len(files[rel]) > file_max_bytes:
+            del files[rel]
+            left[rel] = "over file_max_bytes (grew while read)"
+    return files, left
+
+
+def publishable(sha, record, open_shas):
+    """Whether sha's verdict `record` is one whose result files are
+    published (designs/0071): red, posted, a pull request's own head
+    that is still open, run here, and not published yet. Predictions,
+    trains' tops and the default branch's runs never are."""
+    return isinstance(record, dict) and record.get("ok") is False \
+        and record.get("posted") is True and "published" not in record \
+        and sha in open_shas and (record.get("pr") or 0) > 0 \
+        and not record.get("ahead") and not record.get("main") \
+        and TIER != "train" and bool(record.get("results"))
+
+
+def publish_run(state_dir, refs, sha, record, out=print):
+    """Publish red run sha's matching result files to its pull
+    request's ref. True when published or there was nothing to publish,
+    False when GitHub refused (`RESULTS-PENDING`, tried again next
+    tick)."""
+    pr = record["pr"]
+    folder = os.path.join(state_dir, record["results"].get("dir") or "")
+    if not record["results"].get("dir") or not os.path.isdir(folder):
+        return True
+    files, left = results_to_publish(
+        folder, PUBLISH_RESULTS["files"], PUBLISH_RESULTS["max_bytes"],
+        PUBLISH_RESULTS["file_max_bytes"])
+    if not files and not left:
+        return True
+    host = claim_host()
+    manifest = {"pr": pr, "sha": sha, "check": results_check(),
+                "host": host, "finished": record.get("finished"),
+                "files": {rel: len(data) for rel, data in files.items()},
+                "left_out": left}
+    ref = results_ref(pr)
+    tree = dict(files)
+    tree[PUBLISH_MANIFEST] = json.dumps(manifest, indent=1,
+                                        sort_keys=True) + "\n"
+    commit, why, _ = refs.write_files(ref, tree, "results of %s on %s"
+                                      % (sha, host))
+    if commit is None:
+        log(state_dir, "RESULTS-PENDING #%d %s: %s; tried again next tick"
+            % (pr, sha[:10], why), now_utc(), out)
+        return False
+    log(state_dir, "RESULTS-PUBLISHED #%d %s: %d files, %d bytes to %s%s"
+        % (pr, sha[:10], len(files), sum(manifest["files"].values()), ref,
+           "; left out %d" % len(left) if left else ""), now_utc(), out)
+    return True
+
+
+def publish_results(state_dir, refs, open_shas, out=print):
+    """designs/0071: publish up to PUBLISH_PER_TICK red runs' result
+    files, oldest verdict first, and mark each published. One GitHub
+    refused stays unmarked, so the next tick tries it again."""
+    if PUBLISH_RESULTS is None or refs is None:
+        return
+    state = load(state_dir)
+    todo = sorted((r.get("finished") or "", sha)
+                  for sha, r in state["results"].items()
+                  if publishable(sha, r, open_shas))
+    for _, sha in todo[:PUBLISH_PER_TICK]:
+        if not publish_run(state_dir, refs, sha, state["results"][sha], out):
+            continue
+        with state_lock(state_dir):
+            state = load(state_dir)
+            if sha in state["results"]:
+                state["results"][sha]["published"] = True
+                save(state_dir, state)
+
+
+def prune_published(refs, open_prs, out=print):
+    """designs/0071, on the home host: delete each
+    refs/forge/results/<check>/<pr> whose pull request is closed, at
+    most PRUNE_PER_TICK a tick. One the open list doesn't hold goes
+    only once GitHub says it is closed."""
+    if PUBLISH_RESULTS is None or refs is None:
+        return
+    prefix = "%s%s/" % (RESULTS_REFS, results_check())
+    listed = refs.matching(prefix)
+    if listed is None:
+        out("RESULTS-UNLISTED: could not list %s" % prefix)
+        return
+    gone = sorted(int(name) for name in listed
+                  if name.isdigit() and int(name) not in open_prs)
+    for pr in gone[:PRUNE_PER_TICK]:
+        if refs.pull_state(pr) != "closed":
+            continue
+        if refs.delete(prefix + str(pr)):
+            out("RESULTS-PRUNED #%d: %s%d, its pull request closed"
+                % (pr, prefix, pr))
+
 
 def final_on(statuses, context):
     """The newest final status (success, failure or error) in `context`
@@ -5246,7 +5479,7 @@ def publish_records(state_dir, refs, fields, when, out=print):
 
 def helper_tick(state_dir, token, run=sh, spawn=None, out=print,
                 when=None, post=None, slots=None, checkout=None,
-                claims=None, refs=None, stop=stop_worker):
+                claims=None, refs=None, stop=stop_worker, results=None):
     """A helper's tick (designs/0066): stop runs of heads no open pull
     request has (`SUPERSEDED`), renew running claims, write its records,
     and then, unless draining, fill each free slot with the first head
@@ -5295,6 +5528,9 @@ def helper_tick(state_dir, token, run=sh, spawn=None, out=print,
         publish_records(state_dir, refs, fields, when, out)
         with state_lock(state_dir):
             skew = load(state_dir).get("skew")
+    if results is not None and post is not None:
+        # designs/0071: its own red runs' files; the home host prunes.
+        publish_results(state_dir, results, set(current), out)
     if draining():
         out("DRAINING: checks.helpers.hosts.%s.drain; %d running, claiming "
             "nothing new" % (HELPER, len(busy)))
@@ -7270,7 +7506,8 @@ def worker_scope(slot, sha, environ=None, which=shutil.which,
 
 def tick(state_dir, token, run=sh, spawn=spawn_worker, out=print, when=None,
          post=None, slots=None, checkout=None, merger_dir=None,
-         stop=stop_worker, suspects_dir=None, claims=None, refs=None):
+         stop=stop_worker, suspects_dir=None, claims=None, refs=None,
+         results=None):
     """Queue the open heads and start the next one in a free slot. With
     `merger_dir` (only with MERGER_FIRST), the Merger's pull request goes
     first; with TEST_AHEAD too, its predictions come next (see the
@@ -7280,7 +7517,9 @@ def tick(state_dir, token, run=sh, spawn=spawn_worker, out=print, when=None,
     a red suspect's head runs on the full tier (designs/0044, second
     amendment). With `claims` (checks.helpers, designs/0066), each run
     of a head renews its claim (`renew_claim`), and a head another
-    host's claim holds is left alone, as if running."""
+    host's claim holds is left alone, as if running. With `results`
+    (a Refs, checks.publish_results, designs/0071), red runs' result
+    files are published and closed pull requests' refs pruned."""
     when = when or now_utc()
     why = []
     heads = open_heads(token, run, why)
@@ -7288,6 +7527,7 @@ def tick(state_dir, token, run=sh, spawn=spawn_worker, out=print, when=None,
         out("NO-PULLS: could not list %s's open pull requests: %s"
             % (REPO_SLUG, why[0] if why else "no reason given"))
         return 2
+    open_prs = {head[0] for head in heads}
     # labels.merger_next: read before the scope drops any (designs/0043).
     labelled_first = merger_labelled(heads)
     # designs/0068: every open pull request counts as a layer beneath,
@@ -7435,6 +7675,10 @@ def tick(state_dir, token, run=sh, spawn=spawn_worker, out=print, when=None,
     if held:
         finish_reviewed(held, state_dir, token, run, post, out)
     current = {head[1] for head in heads}
+    if post is not None and results is not None:
+        # designs/0071: after the verdicts are posted, their files.
+        publish_results(state_dir, results, current, out)
+        prune_published(results, open_prs, out)
     # designs/0057: the tops the Merger publishes for an instance that
     # checks trains, fetched each tick.
     tops = fetch_tops(checkout, run) if TIER == "train" else None
@@ -11625,17 +11869,22 @@ def main(argv=None, run=sh, spawn=spawn_worker, out=print, environ=None,
         suspects_dir = args.merger_dir or locks.state_dir(
             project.name, "merger", environ)
     thaw_untimed(project.section("quiet"), environ, now_utc(), run, out)
+    # designs/0071: red runs' result files, published as POSTER's App.
+    results = make_refs(project) \
+        if PUBLISH_RESULTS is not None and args.post else None
     if HELPER is not None:
         done = helper_tick(state_dir, token, run, spawn, out, post=post,
                            slots=slots_from_env(environ), checkout=repo,
-                           claims=claims, refs=make_refs(project))
+                           claims=claims, refs=make_refs(project),
+                           results=results)
         tell()
         return done
     done = tick(state_dir, token, run, spawn, out, post=post,
                 slots=slots_from_env(environ), checkout=repo,
                 merger_dir=merger_dir, suspects_dir=suspects_dir,
                 claims=claims, refs=make_refs(project)
-                if HELPERS is not None and args.post else None)
+                if HELPERS is not None and args.post else None,
+                results=results)
     if STEP_ALERT is not None and args.post:
         alert_steps(state_dir, repo, make_writer(project, out), out, run)
     if args.post and HELPERS is not None and (HELPERS.get("hosts") or {}):
