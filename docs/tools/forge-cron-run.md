@@ -97,9 +97,10 @@ Each run, in order:
    an object the checkout doesn't have; git refuses every fetch while
    it exists, so that ref is deleted (`DROPPED-BAD-REF: <ref> …`) and
    the fetch tried again, for up to 20 such refs. A branch or tag is
-   never dropped. Any other failure is `SYNC-FAILED: fetch`. With `FORGE_CRON_APP`, the fetch goes as that
-   App: its token is minted from the checkout as it stands and handed
-   to git in the environment, through a credential helper that names no
+   never dropped. Any other failure is `SYNC-FAILED: fetch`. With
+   `FORGE_CRON_APP`, the fetch goes as that App: its token is minted
+   from the checkout as it stands and handed to git in the
+   environment, through a credential helper that names no
    secret, after an empty helper that clears any other login. Nothing
    is written to disk, and a remote over SSH goes on using its key. If
    that mint fails, the run logs `FETCH-UNAUTHENTICATED: …` and fetches
