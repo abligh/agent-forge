@@ -412,7 +412,9 @@ RED_FIRST = ("fallback_hours", "everyone")
 NIGHTLY_WAKE = {"label": str}
 RECEIVER = {"address": str, "port": int, "path": str, "secret_file": str,
             "max_body": int, "ticks": dict, "actions": dict,
-            "route": list, "run_timeout": int}
+            "route": list, "run_timeout": int,
+            # forge-receiver-sweep's (#729).
+            "hook_id": int, "sweep_pages": int, "sweep_as": str}
 # The webhook events forge-receiver reads; `receiver.ticks` keys are
 # these. bin/forge-receiver says when each one gives a tool work.
 RECEIVER_EVENTS = ("issues", "issue_comment", "pull_request",
@@ -1044,6 +1046,13 @@ def check(data):
     if isinstance(checks.get("instances"), dict):
         _check_instances(checks["instances"], data, problems)
     _check_receiver(data.get("receiver", {}), problems)
+    receiver = data.get("receiver")
+    sweep_as = receiver.get("sweep_as") if isinstance(receiver, dict) \
+        else None
+    if isinstance(sweep_as, str) and sweep_as not in data.get("machinery",
+                                                              {}):
+        problems.append("receiver.sweep_as %r is not in machinery"
+                        % sweep_as)
     closing = data.get("closing_keywords", {})
     if _fields("closing_keywords", closing, CLOSING_KEYWORDS, problems):
         for key in CLOSING_KEYWORDS:
@@ -2516,6 +2525,10 @@ def _check_receiver(receiver, problems):
     run_timeout = receiver.get("run_timeout")
     if _is(run_timeout, int) and run_timeout < 1:
         problems.append("receiver.run_timeout must be at least 1")
+    for key in ("hook_id", "sweep_pages"):
+        value = receiver.get(key)
+        if _is(value, int) and value < 1:
+            problems.append("receiver.%s must be at least 1" % key)
     for event, tools in receiver.get("ticks", {}).items():
         where = "receiver.ticks.%s" % event
         if event.startswith("_"):

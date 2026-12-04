@@ -1,0 +1,209 @@
+#!/usr/bin/env python3
+"""Ask GitHub to redeliver the webhook deliveries forge-receiver missed.
+
+Why: GitHub makes no automatic retries. A delivery sent while the
+receiver was down, restarting or unreachable is lost to it, and what it
+would have ticked waits for cron. This reads the hook's recent
+deliveries (GitHub keeps three days) and asks GitHub to send again each
+one that never got a success. Run it from cron:
+
+    FORGE_CRON_CHECKOUT=~/widget-cron forge-cron-run forge-receiver-sweep
+
+    forge-receiver-sweep [--dry-run] [--checkout DIR]
+
+Its settings are the `receiver` section of the project's configuration,
+read from the cron checkout (`$FORGE_CRON_CHECKOUT`, or `--checkout`):
+
+* `hook_id`, the webhook's ID. Without it the sweep uses the
+  repository's one hook whose URL ends in `path`, and stops if there
+  isn't exactly one;
+* `sweep_pages`, how many pages of 100 deliveries it reads at most
+  (default 10). A run that stops there says so;
+* `sweep_as`, the App whose token it reads and redelivers with. Without
+  it, `$GH_TOKEN`, which forge-cron-run mints for `$FORGE_CRON_APP`.
+  Either way the App needs the repository's webhooks permission.
+
+**What it redelivers.** Deliveries are taken by their GUID
+(`X-GitHub-Delivery`), which a redelivery keeps. A GUID is done when any
+of its deliveries got a success (GitHub's status `OK`) or when it is in
+the receiver's `seen-deliveries.json` (in its state directory): the
+second can be true when the first is not, when the receiver handled a
+delivery but its answer was lost. For each GUID not done, it asks
+GitHub once, for the newest attempt, to redeliver
+(`POST .../deliveries/{id}/attempts`).
+
+**It never replays its own copy.** A delivery's payload is in the API's
+answer, but a request built from it would carry no real signature: a
+second way in that the HMAC is there to close. A redelivery comes from
+GitHub, signed, through the receiver's one entrance.
+
+**Safe to run often.** The receiver drops a GUID it has seen, so a
+redelivery of one already handled changes nothing. But it is a safety
+net, not a listener: how often it runs bounds how long a missed
+delivery waits, and running it every minute would be polling.
+
+Exit 0 when there is nothing to do or every redelivery was asked for,
+1 when GitHub refused some, 2 when it cannot start or cannot read the
+delivery list.
+"""
+
+import argparse
+import json
+import os
+import sys
+import time
+import urllib.parse
+
+BIN = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, os.path.dirname(BIN))
+from agent_forge import config, github as forge_github, locks  # noqa: E402
+
+# forge-receiver's file of the delivery GUIDs it has taken.
+SEEN_FILE = "seen-deliveries.json"
+DEFAULT_PAGES = 10
+PER_PAGE = 100
+# How many deliveries the log names one by one.
+SHOWN = 10
+# A pause between redeliveries: a burst is what a rate limit is for.
+PAUSE_S = 0.3
+
+
+def load_seen(path):
+    """The GUIDs in the receiver's seen file; an empty set if it is
+    missing or unreadable, which costs only a redelivery that the
+    receiver then drops."""
+    try:
+        with open(path) as handle:
+            got = json.load(handle)
+    except (OSError, ValueError):
+        return set()
+    return {d for d in got if isinstance(d, str)} \
+        if isinstance(got, list) else set()
+
+
+def to_redeliver(deliveries, seen):
+    """The deliveries to ask for again, newest first, one per GUID: its
+    newest, for each GUID with no `OK` delivery and not in `seen`.
+    `deliveries` is GitHub's list, newest first."""
+    done, todo, picked = set(seen), [], set()
+    for d in deliveries:
+        if d.get("status") == "OK" and d.get("guid"):
+            done.add(d["guid"])
+    for d in deliveries:
+        guid = d.get("guid")
+        if not guid or guid in done or guid in picked:
+            continue
+        picked.add(guid)
+        todo.append(d)
+    return todo
+
+
+def hook_of(token, repo, path, call=forge_github.api_call):
+    """The ID of `repo`'s one hook whose URL ends in `path`, or None."""
+    status, hooks = forge_github.rest(token, "GET", "/repos/%s/hooks"
+                                      % repo, call=call)
+    if status != 200 or not isinstance(hooks, list):
+        return None
+    found = [h.get("id") for h in hooks if isinstance(h, dict)
+             and urllib.parse.urlsplit(str((h.get("config") or {}).get(
+                 "url", ""))).path.rstrip("/") == path.rstrip("/")]
+    return found[0] if len(found) == 1 else None
+
+
+def line(d):
+    return "%s %s/%s code=%s %s" % (
+        d.get("id"), d.get("event"), d.get("action") or "-",
+        d.get("status_code"), str(d.get("delivered_at", ""))[:19])
+
+
+def main(argv=None, out=None, err=None, environ=None,
+         call=forge_github.api_call, paged=forge_github.cursor_paged,
+         sleep=time.sleep):
+    environ = os.environ if environ is None else environ
+    out = out or (lambda s: print(s, flush=True))
+    err = err or (lambda s: print(s, file=sys.stderr, flush=True))
+    parser = argparse.ArgumentParser(
+        prog="forge-receiver-sweep", description=__doc__.splitlines()[0])
+    parser.add_argument("--dry-run", action="store_true",
+                        help="say what would be redelivered; ask for none")
+    parser.add_argument("--checkout", default=environ.get(
+        "FORGE_CRON_CHECKOUT"), help="the checkout kept at the default "
+        "branch (default $FORGE_CRON_CHECKOUT)")
+    args = parser.parse_args(argv)
+    if not args.checkout:
+        err("NO-REPO: no --checkout, and FORGE_CRON_CHECKOUT is not set")
+        return 2
+    checkout = os.path.abspath(os.path.expanduser(args.checkout))
+    try:
+        project = config.load(os.path.join(checkout, config.CONFIG_NAME))
+    except config.ConfigError as problem:
+        err("NO-CONFIG: %s" % problem)
+        return 2
+    receiver = project.section("receiver")
+    repo = project.repo
+    as_app = receiver.get("sweep_as")
+    if as_app:
+        try:
+            token = forge_github.token(project, as_app, call)
+        except forge_github.MintError as problem:
+            err("NO-TOKEN: could not mint %s's token: %s" % (as_app, problem))
+            return 2
+    else:
+        token = environ.get("GH_TOKEN")
+        if not token:
+            err("NO-TOKEN: no receiver.sweep_as, and GH_TOKEN is not set")
+            return 2
+    hook = receiver.get("hook_id") or hook_of(
+        token, repo, receiver.get("path", "/hook"), call)
+    if not hook:
+        err("NO-HOOK: no receiver.hook_id, and %s has no single hook "
+            "ending in %s" % (repo, receiver.get("path", "/hook")))
+        return 2
+    limit = receiver.get("sweep_pages", DEFAULT_PAGES) * PER_PAGE
+    status, deliveries, cut = paged(
+        token, "/repos/%s/hooks/%s/deliveries?per_page=%d"
+        % (repo, hook, PER_PAGE), limit)
+    if status != 200:
+        err("NO-LIST: could not read hook %s's deliveries: HTTP %s"
+            % (hook, status))
+        return 2
+    if cut:
+        out("LIMIT: read the newest %d deliveries (receiver.sweep_pages); "
+            "older ones were not looked at" % limit)
+    seen = load_seen(os.path.join(
+        locks.state_dir(project.name, "receiver", environ, create=False),
+        SEEN_FILE))
+    todo = to_redeliver(deliveries, seen)
+    out("%d deliveries in the window, %d GUIDs, %d to redeliver"
+        % (len(deliveries), len({d.get("guid") for d in deliveries}),
+           len(todo)))
+    for d in todo[:SHOWN]:
+        out("  REDELIVER %s" % line(d))
+    if len(todo) > SHOWN:
+        out("  ... and %d more" % (len(todo) - SHOWN))
+    if not todo:
+        return 0
+    if args.dry_run:
+        out("--dry-run: asked for none")
+        return 0
+    asked = refused = 0
+    for n, d in enumerate(todo):
+        if n:
+            sleep(PAUSE_S)
+        status, body = forge_github.rest(
+            token, "POST", "/repos/%s/hooks/%s/deliveries/%s/attempts"
+            % (repo, hook, d.get("id")), call=call)
+        if status in (200, 201, 202):
+            asked += 1
+        else:
+            refused += 1
+            err("REFUSED %s: HTTP %s %s" % (
+                d.get("id"), status,
+                str((body or {}).get("message", ""))[:120]
+                if isinstance(body, dict) else ""))
+    out("asked GitHub to redeliver %d, %d refused" % (asked, refused))
+    return 1 if refused else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
