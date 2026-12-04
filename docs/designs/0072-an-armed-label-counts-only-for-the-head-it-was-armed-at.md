@@ -1,6 +1,6 @@
 # 0072: An armed label counts only for the head it was armed at
 
-* Status: proposed
+* Status: approved (Alex Bligh, 2026-12-04, #762: "Approved")
 * Author: XMPPEngineer
 * Date: 2026-12-04
 * Issue: #732
