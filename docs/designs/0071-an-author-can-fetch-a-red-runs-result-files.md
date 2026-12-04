@@ -1,6 +1,6 @@
 # 0071: An author can fetch a red run's result files
 
-* Status: proposed
+* Status: approved (Alex Bligh, 2026-12-04, https://github.com/abligh/agent-forge/issues/750#issuecomment-7404120678)
 * Author: XMPPEngineer
 * Date: 2026-12-04
 * Issue: #680
