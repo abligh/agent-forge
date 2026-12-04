@@ -974,7 +974,8 @@ class ReviewedHeads(ReviewedCase):
         self.tick([(7, base.SHA_B, "false", [])],
                   checkout=self.state_dir, git=git)
         self.assertNotIn(base.SHA_B, self.state()["waiting"])
-        self.assertEqual(self.posts, [])
+        # Its context says so (agent-forge #730).
+        self.assertEqual(self.posts, [(base.SHA_B, "success", CARRIED)])
         self.assertEqual(self.said("UPDATED"), [
             "UPDATED mac #7 bbbbbbbbbb: only merges main into aaaaaaaaaa, "
             "judged here; not run"])
@@ -1021,6 +1022,123 @@ class ReviewedHeads(ReviewedCase):
 def is_comment(args):
     return args[:2] == ["gh", "api"] and "POST" in args and any(
         a.endswith("/comments") for a in args)
+
+
+CARRIED = ("carried from aaaaaaaaaa: only merges main into a head green "
+           "here")
+
+
+class CarriedHeads(ReviewedCase):
+    """A head carried by `updated_from`: its context is posted success
+    once (agent-forge #730), and labels.rerun runs it (#735)."""
+
+    def setUp(self):
+        super().setUp()
+        data = reviewed_mac({"early_label": "run-early"})
+        data["labels"]["rerun"] = "Check:rerun"
+        pc.configure(config.Project(data, None), "mac")
+        self.base_ok = True
+
+    def tick(self, heads, posting=True, busy=(), checkout=None, git=(),
+             when=T0):
+        state = self.state()
+        if base.SHA_A not in state["results"]:
+            state["results"][base.SHA_A] = {
+                "pr": 7, "ok": self.base_ok,
+                "failed": [] if self.base_ok else ["test-mac"],
+                "finished": pc.iso(T0), "posted": True}
+            self.write_state(state)
+        self.approvers[7] = [self.REVIEWER]
+        tip = "9" * 40
+
+        def parents(args):
+            return base.done(args, 0, "%s %s %s\n" % (base.SHA_B, base.SHA_A,
+                                                      tip))
+        git = ((lambda a: a[:1] == ["git"] and "--parents" in a, parents),
+               (is_unlabel, base.done([], 0, ""))) + tuple(git)
+        super().tick(heads, posting, busy, self.state_dir, git, when)
+
+    def carried_posts(self):
+        return [p for p in self.posts if p[1:] == ("success", CARRIED)]
+
+    def test_a_carried_head_is_posted_green_once(self):
+        self.tick([(7, base.SHA_B, "false", [])])
+        self.assertEqual(self.posts, [(base.SHA_B, "success", CARRIED)])
+        self.assertNotIn(base.SHA_B, self.state()["waiting"])
+        self.tick([(7, base.SHA_B, "false", [])])
+        self.assertEqual(len(self.carried_posts()), 1)
+
+    def test_a_refused_post_is_tried_again(self):
+        self.tick([(7, base.SHA_B, "false", [])])
+        # As finish_reviewed marks a post GitHub refused.
+        known = pc.load_reviewed(self.state_dir)
+        known[base.SHA_B]["posted"] = False
+        pc.save_reviewed(self.state_dir, known)
+        self.tick([(7, base.SHA_B, "false", [])])
+        self.assertEqual(len(self.carried_posts()), 2)
+
+    def test_finish_reviewed_marks_a_refused_post_for_next_tick(self):
+        pc.save_reviewed(self.state_dir, {base.SHA_B: {
+            "pr": 7, "updated": base.SHA_A, "posted": True}})
+        said = []
+        pc.finish_reviewed([(7, base.SHA_B, "carried", base.SHA_A)],
+                           self.state_dir, "tok", base.FakeRun(),
+                           lambda *a: said.append(a) and False)
+        self.assertEqual(said, [(base.SHA_B, "success", CARRIED)])
+        self.assertFalse(
+            pc.load_reviewed(self.state_dir)[base.SHA_B]["posted"])
+
+    def test_a_tick_that_doesn_t_post_posts_it_later(self):
+        self.tick([(7, base.SHA_B, "false", [])], posting=False)
+        self.assertEqual(self.posts, [])
+        self.tick([(7, base.SHA_B, "false", [])])
+        self.assertEqual(self.posts, [(base.SHA_B, "success", CARRIED)])
+
+    def test_a_merge_into_a_red_head_gets_no_carried_green(self):
+        self.base_ok = False
+        self.tick([(7, base.SHA_B, "false", [])])
+        self.assertEqual(self.carried_posts(), [])
+        self.assertIn(base.SHA_B, self.state()["waiting"])
+
+    def test_the_rerun_label_runs_a_carried_head(self):
+        self.tick([(7, base.SHA_B, "false", [])])
+        self.assertNotIn(base.SHA_B, self.state()["waiting"])
+        self.lines.clear()
+        self.tick([(7, base.SHA_B, "false", ["Check:rerun"])])
+        state = self.state()
+        self.assertIn(base.SHA_B, state["waiting"])
+        self.assertEqual(state["reruns"][base.SHA_B]["carried"], base.SHA_A)
+        self.assertEqual(self.said("RERUN"), [
+            "RERUN mac #7 bbbbbbbbbb: carried from aaaaaaaaaa, never run "
+            "here; queued by %s" % self.REVIEWER])
+        self.assertIn((base.SHA_B, "pending", "queued to run here, not "
+                       "carried, by %s" % self.REVIEWER), self.posts)
+        unlabel = self.calls(is_unlabel)
+        self.assertEqual(len(unlabel), 1)
+        self.assertIn("issues/7/labels/Check%3Arerun", unlabel[0][-1])
+        # Still queued on the next tick, the label gone.
+        self.tick([(7, base.SHA_B, "false", [])])
+        self.assertIn(base.SHA_B, self.state()["waiting"])
+
+    def test_its_run_is_its_first_so_a_red_one_may_run_again(self):
+        self.tick([(7, base.SHA_B, "false", [])])
+        self.tick([(7, base.SHA_B, "false", ["Check:rerun"])])
+        state = self.state()
+        state["waiting"].pop(base.SHA_B)
+        state["results"][base.SHA_B] = {"pr": 7, "ok": False,
+                                        "failed": ["test-mac"],
+                                        "finished": pc.iso(T0),
+                                        "posted": True}
+        self.write_state(state)
+        self.assertEqual(pc.rerun_kind(state, base.SHA_B, carried=pc.
+                                       carried_heads(self.state_dir)), "red")
+        self.assertEqual(pc.rerun_kind(state, base.SHA_B), "red")
+
+    def test_without_the_label_it_stays_carried(self):
+        self.tick([(7, base.SHA_B, "false", [])])
+        self.tick([(7, base.SHA_B, "false", ["run-early"])])
+        self.assertNotIn(base.SHA_B, self.state()["waiting"])
+        self.assertNotIn("reruns", self.state())
 
 
 class EarlyLabelOutOfScope(ReviewedCase):
