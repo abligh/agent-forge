@@ -143,8 +143,9 @@ class Arm:
                  ok=(200, 404))
 
     def bound(self, pr, sha):
-        """Whether a comment by this agent names `sha` on an `Armed at`
-        line (designs/0072)."""
+        """Whether a comment by this agent, never edited, names `sha` on
+        an `Armed at` line (designs/0072). forge-pr-check counts only
+        such a comment, so an edited one is posted again."""
         status, comments = github.paged(self.token, "/repos/%s/issues/%d/"
                                         "comments" % (self.repo, pr),
                                         call=self.call)
@@ -152,7 +153,9 @@ class Arm:
             raise ArmError("GET #%d's comments: GitHub answered %s"
                            % (pr, status))
         return any(((c.get("user") or {}).get("login") or "").lower()
-                   == self.login and sha in markers.armed_shas(c.get("body"))
+                   == self.login and c.get("created_at") is not None
+                   and c.get("updated_at") == c.get("created_at")
+                   and sha in markers.armed_shas(c.get("body"))
                    for c in comments)
 
     def bind(self, pr, sha):

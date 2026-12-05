@@ -41,7 +41,9 @@ class FakeGitHub:
             if method == "POST":
                 self.order.append("comment")
                 self.comments[pr].append({"user": {"login": LOGIN},
-                                          "body": body["body"]})
+                                          "body": body["body"],
+                                          "created_at": "2026-10-09T12:00:00Z",
+                                          "updated_at": "2026-10-09T12:00:00Z"})
                 return 201, {"id": len(self.comments[pr])}
             page = int(path.rsplit("page=", 1)[1])
             return 200, self.comments[pr] if page == 1 else []
@@ -135,7 +137,15 @@ class Arming(Case):
 
     def test_another_agents_comment_doesnt_bind_this_one(self):
         self.gh.comments[7].append({"user": {"login": "someone[bot]"},
-                                    "body": ARMED_A})
+                                    "body": ARMED_A, "created_at": "x",
+                                    "updated_at": "x"})
+        self.arm()
+        self.assertEqual(len(self.gh.comments[7]), 2)
+
+    def test_an_edited_comment_is_posted_again(self):
+        # forge-pr-check counts only a comment never edited.
+        self.arm()
+        self.gh.comments[7][0]["updated_at"] = "2026-10-09T12:30:00Z"
         self.arm()
         self.assertEqual(len(self.gh.comments[7]), 2)
 

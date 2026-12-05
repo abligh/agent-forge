@@ -748,8 +748,9 @@ class ReviewedCase(StateCase):
                 got = [(self.REVIEWER, markers.armed_text(sha))
                        for n, sha, _, _ in heads if n == pr]
             return base.done(args, 0, "".join(
-                json.dumps({"login": login, "body": body}) + "\n"
-                for login, body in got))
+                json.dumps({"login": c[0], "body": c[1],
+                            "unedited": c[2] if len(c) > 2 else True}) + "\n"
+                for c in got))
         self.run = base.FakeRun(
             (base.is_pulls, base.done([], 0, rows)), (is_reviews, reviews),
             (is_events, events), (is_comments, comments),
@@ -957,6 +958,24 @@ class ReviewedHeads(ReviewedCase):
                   when=T0 + pc.APPROVED_FRESH)
         self.assertEqual([s[1] for s in self.spawned], [base.SHA_B])
         self.assertEqual(len(self.said("ARMED-UNBOUND")), 1)
+
+    def test_an_edited_comment_doesnt_bind_the_label(self):
+        # Only the reviewer's word as written counts.
+        self.comments[7] = [(self.REVIEWER, markers.armed_text(base.SHA_A),
+                             False)]
+        self.tick([(7, base.SHA_A, "false", ["Review:armed"])])
+        self.assertEqual(self.spawned, [])
+        self.assertEqual(len(self.said("ARMED-UNBOUND")), 1)
+
+    def test_the_jq_marks_an_edited_comment(self):
+        got = []
+
+        def comments(args):
+            got.append(args)
+            return base.done(args, 0, "")
+        pc.armed_named(7, "x", "tok", base.FakeRun((is_comments, comments)))
+        jq = got[0][got[0].index("--jq") + 1]
+        self.assertIn(".updated_at == .created_at", jq)
 
     def test_another_reviewers_comment_doesnt_bind_the_label(self):
         self.comments[7] = [("otherreviewer[bot]",

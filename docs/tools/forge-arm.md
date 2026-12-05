@@ -65,7 +65,7 @@ of `FORGE_AGENT` (see
 
 **Arming** reads the pull request. It refuses (exit 1) unless the pull
 request is open and SHA is its head. It then posts a comment naming
-SHA, unless one by this agent already does:
+SHA, unless one by this agent, never edited, already does:
 
     Not-a-review. Armed at <SHA>: approval follows when the checks are green.
 

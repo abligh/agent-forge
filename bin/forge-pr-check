@@ -2492,11 +2492,13 @@ def armed_prs(heads, fresh=None):
 def armed_named(pr, login, token, run=sh):
     """The head shas a comment by `login` on pull request pr names on an
     `Armed at <sha>` line (designs/0072, `markers.armed_shas`), or None
-    if GitHub can't say."""
+    if GitHub can't say. Only a comment never edited since it was posted
+    counts: the record is the reviewer's word as written."""
     got = gh(["--paginate", "repos/%s/issues/%d/comments?per_page=100"
               % (REPO_SLUG, pr), "--jq",
-              '.[] | {login: (.user.login // ""), body: (.body // "")} '
-              '| tojson'], token, run)
+              '.[] | {login: (.user.login // ""), body: (.body // ""), '
+              'unedited: (.created_at != null '
+              'and .updated_at == .created_at)} | tojson'], token, run)
     if got.returncode != 0:
         return None
     named = set()
@@ -2505,7 +2507,7 @@ def armed_named(pr, login, token, run=sh):
             comment = json.loads(line)
         except ValueError:
             continue
-        if isinstance(comment, dict) \
+        if isinstance(comment, dict) and comment.get("unedited") is True \
                 and str(comment.get("login", "")).lower() == login:
             named |= markers.armed_shas(comment.get("body"))
     return named
