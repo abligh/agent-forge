@@ -238,12 +238,21 @@ So:
    agents' home directory. Only when a filesystem is still at
    `--high-water` after the pressure pass over worktrees and shared
    caches (§1, and the live trim if given), the pass searches each
-   `--stray` directory on that filesystem for caches by the same test
-   as everywhere else: a valid `CACHEDIR.TAG`, or a Cargo profile
-   directory (second amendment). Not a `node_modules`: it carries no
-   tag, and a directory a person could have put there by hand is
-   outside this tool's safety line. If one turns out to matter, it
-   needs its own test first.
+   `--stray` directory on that filesystem for **Cargo's output only**,
+   a narrower test than inside worktrees:
+   - a Cargo profile directory (second amendment: `debug/` or
+     `release/` holding `.fingerprint/` or `.cargo-lock`), or
+   - a target directory whose `CACHEDIR.TAG` is Cargo's (its comment
+     line says it was created by cargo) and which holds a
+     `.rustc_info.json` or a profile directory.
+
+   A tag alone isn't enough outside a worktree. Other tools tag their
+   caches too, and some of those are in use without anyone's cwd or
+   open files inside them: uv tags all of `~/.cache/uv`, which holds the
+   environments that uvx tools and Python servers run from. Clearing
+   one could pull a live server's environment away. So any other
+   tagged directory is left alone, and so is a `node_modules`, which
+   has no tag and could have been put there by hand.
 2. **The search is bounded.** It goes at most `--stray-depth` levels
    down (default 6), never follows a symbolic link, never leaves the
    filesystem, doesn't descend into a cache it found, a `.git`, a
@@ -258,13 +267,32 @@ So:
    caches, and gives way last in the same way.
 4. **Each is reported**: logged `STRAY-CLEARED <path> <size>
    <age>` with the directory that holds it, and, with `--alert-to`,
-   told in the run's alert (one message, at most once an hour as now),
-   so the agent that built it learns where its builds go.
-5. **Paging before the disk fills** is `--alert-percent`, which exists
+   told in the run's alert (one message, at most once an hour as now).
+   The paths go only to the host's own `--alert-to`, its operator,
+   never to a project's agents or rooms, since a home's paths can name
+   other work on the host.
+5. **Who runs it.** The pass runs as the owner of each `--stray`
+   directory (the agents' user), never as root. It can then clear only
+   what that user could delete, and a directory of another user's
+   isn't read at all.
+6. **Paging before the disk fills** is `--alert-percent`, which exists
    (second amendment, §3): a host sets it below 100, e.g. 95, and the
    owner is told while there is still room. Nothing new is needed; the
    docs say so.
 
-The safety line is unchanged: only output a build writes is cleared,
-so a wrong decision costs a rebuild. What changes is where the pass
+The safety line is narrower here: outside a worktree, only Cargo's
+build output is cleared, so a wrong decision still costs a rebuild. What changes is where the pass
 looks, and only under pressure.
+
+Tests for the build:
+
+- A Cargo target under `--stray`, idle, under pressure: cleared, logged
+  `STRAY-CLEARED`; not touched without pressure.
+- A tagged directory that isn't Cargo's (a uv cache with its
+  environments, say): left alone, even at 100% and idle.
+- A Cargo target with a process's cwd or an open file in its checkout,
+  or a held Cargo lock: kept.
+- One under a `--root` or `--shared`, behind a symbolic link, on another
+  filesystem or deeper than `--stray-depth`: not found by the stray pass.
+- Several: least recently used first, stopping under `--low-water`.
+- Run as root with `--stray`: refused, exit 2.
