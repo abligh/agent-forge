@@ -217,7 +217,11 @@ these too, and gives way last as above. Each one cleared is logged:
     STRAY-CLEARED /home/a/scratch/x/target 210.4GB 52h in /home/a/scratch/x
 
 and with `--alert-to`, listed in the run's alert, which is then sent
-even if the filesystem is no longer full (still at most once an hour).
+even if the filesystem is no longer full, and whenever strays were
+cleared (the once-an-hour limit holds only for "nearly full").
+Pressure is read from the `--root` and `--shared` directories, so a
+`--stray` directory on another filesystem is never searched; the run
+says so on standard error.
 The paths go only to the `--alert-to` names, the host's operator, as a
 home's paths can name other work on the host.
 

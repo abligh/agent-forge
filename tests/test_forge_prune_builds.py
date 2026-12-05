@@ -10,6 +10,7 @@ import fcntl
 import os
 import tempfile
 import unittest
+import unittest.mock
 
 from tests.helpers import load_tool
 
@@ -531,6 +532,33 @@ class StrayMain(unittest.TestCase):
         self.assertIn("Cleared Cargo build output outside the worktrees", text)
         self.assertIn(self.cache, text)
         self.assertNotIn("nearly full", text)
+
+    def test_strays_are_told_even_within_the_hour(self):
+        self.main("--alert-to", "HostOps")
+        self.cache = self.fx.cache(os.path.join(self.home, "again"),
+                                   age_hours=100, tag=CARGO_TAG)
+        self.main("--alert-to", "HostOps")
+        self.assertEqual(len(self.sent), 2)
+        self.assertIn(self.cache, self.sent[1][1])
+
+    def test_a_stray_on_another_filesystem_is_reported(self):
+        real_stat = os.stat
+        home = self.home
+
+        class Other:
+            def __init__(self, st):
+                self.st = st
+
+            def __getattr__(self, name):
+                return -1 if name == "st_dev" else getattr(self.st, name)
+
+        def stat(path, *a, **kw):
+            st = real_stat(path, *a, **kw)
+            return Other(st) if str(path) == home else st
+        with unittest.mock.patch.object(prune.os, "stat", stat):
+            _, errors = self.main()
+        self.assertTrue(any("on no --root's or --shared's filesystem" in e
+                            for e in errors), errors)
 
 
 if __name__ == "__main__":

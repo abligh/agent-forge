@@ -1045,7 +1045,9 @@ def alert(roots, *, percent, usage, to, send, stamp, now, dry_run, err,
     if not (full or strays) or not to or dry_run:
         return full
     last = last_scan(stamp)
-    if last is not None and now - last < ALERT_EVERY_S:
+    # Stray caches cleared are told whenever there are some: they are
+    # rare, and each names what was deleted. Only "nearly full" waits.
+    if not strays and last is not None and now - last < ALERT_EVERY_S:
         err("%s: alert already sent %.0f min ago; not again yet"
             % (PROG, (now - last) / 60))
         return full
@@ -1178,6 +1180,17 @@ def main(argv=None, out=print, err=None, environ=None, **hooks):
                 % (PROG, top))
             continue
         stray.append(top)
+    if stray:
+        devices = set()
+        for top in roots + shared:
+            try:
+                devices.add(os.stat(top).st_dev)
+            except OSError:
+                pass
+        for top in stray:
+            if os.stat(top).st_dev not in devices:
+                err("%s: --stray %s is on no --root's or --shared's "
+                    "filesystem, so it is never searched" % (PROG, top))
     aged = [os.path.expanduser(r) for r in args.aged_cache]
     for top in aged:
         # A link as the cache itself would send the walk elsewhere, and
