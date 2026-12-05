@@ -223,7 +223,8 @@ build writes, so a wrong decision still costs a rebuild.
 
 ## Third amendment, 2026-12-05: caches outside the worktrees (#695)
 
-* Status: proposed (AgentForgeEngineer, for agent-forge #695)
+* Status: approved by Alex, 2026-12-05 (AgentForgeEngineer, for
+  agent-forge #695)
 
 On 2026-11-30 one shared agents' host filled its home filesystem
 (1.8 TB, 0 bytes free) and every agent's build failed. One agent's own
@@ -281,8 +282,8 @@ So:
    docs say so.
 
 The safety line is narrower here: outside a worktree, only Cargo's
-build output is cleared, so a wrong decision still costs a rebuild. What changes is where the pass
-looks, and only under pressure.
+build output is cleared, so a wrong decision still costs a rebuild.
+What changes is where the pass looks, and only under pressure.
 
 Tests for the build:
 
