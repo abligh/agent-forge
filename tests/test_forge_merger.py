@@ -13675,3 +13675,85 @@ class Window(unittest.TestCase):
         self.assertEqual(m.trains_gone(last, set()), 2)
         self.assertEqual(m.trains_gone(dict(last, window_lost=[2]),
                                        set()), 1)
+
+
+class ResultsLine(unittest.TestCase):
+    """designs/0071 step 3: a red hand-back names a publishing check's
+    result files when its manifest names the head handed back."""
+
+    HEAD = "h" * 40
+
+    def setUp(self):
+        data = example()
+        data["merge"] = {"gate": GATE, "own_head_green": False,
+                         "test_ahead": False}
+        data.setdefault("checks", {})["instances"] = {
+            "mac": {"publish_results": {"files": ["look/*.png"]}},
+            "linux": {}}
+        m.configure(config.Project(data, None))
+        self.addCleanup(m.configure, project())
+
+    def manifest(self, sha):
+        import base64
+        return {"content": base64.b64encode(json.dumps(
+            {"pr": 5, "sha": sha, "files": {"look/a.png": 10}}).encode()
+        ).decode()}
+
+    def hand_back(self, answers, reason=None, to="author"):
+        github = FakeGitHub(answers)
+        decision = {"action": "HAND-BACK", "to": to, "pr": 5,
+                    "head": self.HEAD,
+                    "reason": reason or m.head_context() + " is failure"}
+        result = m.carry_out(decision, review(REVIEWER), github, {})
+        bodies = [f.get("body", "") for _, _, f in github.writes]
+        return result, bodies, github.calls
+
+    def test_only_publishing_checks_are_read(self):
+        self.assertEqual(m.RESULTS_CHECKS, ("mac",))
+
+    def test_a_manifest_naming_the_head_adds_the_line(self):
+        ref = "refs%2Fforge%2Fresults%2Fmac%2F5"
+        result, bodies, calls = self.hand_back({
+            "repos/example/widget/contents/manifest.json?ref=" + ref:
+                self.manifest(self.HEAD)})
+        self.assertEqual(result, "done")
+        self.assertIn("Result files: `git fetch origin "
+                      "refs/forge/results/mac/5 && git show "
+                      "FETCH_HEAD:manifest.json`", bodies[0])
+        self.assertEqual(len(calls), 1)
+
+    def test_a_manifest_for_another_head_adds_nothing(self):
+        result, bodies, _ = self.hand_back({
+            "repos/example/widget/contents/": self.manifest("g" * 40)})
+        self.assertEqual(result, "done")
+        self.assertNotIn("Result files", bodies[0])
+
+    def test_a_failed_read_says_nothing_and_still_hands_back(self):
+        class Failing(FakeGitHub):
+            def api(self, *args):
+                self.calls.append(args)
+                raise RuntimeError("gh api: HTTP 404")
+        github = Failing({})
+        decision = {"action": "HAND-BACK", "to": "author", "pr": 5,
+                    "head": self.HEAD,
+                    "reason": m.head_context() + " is failure"}
+        self.assertEqual(m.carry_out(decision, review(REVIEWER), github, {}),
+                         "done")
+        self.assertNotIn("Result files", github.writes[0][2]["body"])
+
+    def test_a_manifest_that_isnt_json_says_nothing(self):
+        result, bodies, _ = self.hand_back({
+            "repos/example/widget/contents/": {"content": "bm90IGpzb24="}})
+        self.assertNotIn("Result files", bodies[0])
+
+    def test_not_read_for_a_conflict_or_the_reviewer(self):
+        _, bodies, calls = self.hand_back({}, reason=m.CONFLICT_REASON)
+        self.assertEqual(calls, [])
+        _, _, calls = self.hand_back({}, to="reviewer")
+        self.assertEqual(calls, [])
+
+    def test_off_without_publish_results(self):
+        m.configure(project())
+        self.assertEqual(m.RESULTS_CHECKS, ())
+        _, _, calls = self.hand_back({})
+        self.assertEqual(calls, [])
