@@ -23,6 +23,12 @@ defaults to the last `--hours` (24) up to now.
   `merge.test_ahead.retry_red`), and how many were green the second
   time; and predictions stopped once the Merger no longer predicted
   them (STOPPED-SPENT, with `stop_spent`). Shown only when some were;
+- the seconds lost to train tops stopped because their train changed
+  (`stopped_lost`, agent-forge #706): from the ` ran=<s>s cause=<why>`
+  that ends each STOPPED-SPENT and STOPPED-TOP line that stopped a run,
+  the stops and seconds in the window, by day (UTC) and by cause
+  (`main-moved`, `push`, `left`, `urgent`, `re-cut`, `unknown`). Shown
+  only when some were;
 - the time each run spent waiting for a slot, and running;
 - how busy the slots were: the run time of runs that finished in the
   window, over `checks.slots` times the window. The fast lane's runs
@@ -148,6 +154,11 @@ COVERED_RE = re.compile(r"batch #\d+\.\.#(\d+) tested green as "
 RETRIED_RE = re.compile(r"^(\S+) RETRIED AHEAD \S+ ([0-9a-f]{10}): .*: "
                         r"(green|red again)")
 SPENT_RE = re.compile(r"^(\S+) STOPPED-SPENT ")
+# agent-forge #706: a train top's run stopped because its train changed
+# (STOPPED-SPENT, STOPPED-TOP) ends with what it cost: the seconds it had
+# run and the cause forge-pr-check had from the Merger.
+LOST_RE = re.compile(r"^(\S+) STOPPED-(?:SPENT|TOP) .*; stopping the run "
+                     r".* ran=(\d+)s cause=(\S+)")
 # designs/0055: with checks.quick, a verdict line carries its run's tier
 # (other notes, such as `place=`, may follow it).
 TIER_RE = re.compile(r" tier=(quick|full)(?=\s|$)")
@@ -247,9 +258,22 @@ def check_stats(lines, since, until, slots, quick_slots=0, used=(),
     predictions = {}
     used = set(used)
     retried, retried_green, spent = 0, 0, 0
+    lost = {"stops": 0, "seconds": 0, "by_day": {}, "by_cause": {}}
     tiers = {}
     hosts = {}
     for line in lines:
+        hit = LOST_RE.match(line)
+        if hit and since <= parse_time(hit.group(1)) < until:
+            seconds = int(hit.group(2))
+            lost["stops"] += 1
+            lost["seconds"] += seconds
+            day = lost["by_day"].setdefault(hit.group(1)[:10],
+                                            {"stops": 0, "seconds": 0})
+            day["stops"] += 1
+            day["seconds"] += seconds
+            cause = hit.group(3).split(":")[0]
+            lost["by_cause"][cause] = lost["by_cause"].get(cause, 0) \
+                + seconds
         hit = RETRIED_RE.match(line)
         if hit and since <= parse_time(hit.group(1)) < until:
             retried += 1
@@ -340,6 +364,7 @@ def check_stats(lines, since, until, slots, quick_slots=0, used=(),
                                       if k not in used)},
             "retried": {"run": retried, "green": retried_green},
             "stopped_spent": spent,
+            "stopped_lost": lost if lost["stops"] else None,
             "waited": summary(waited), "ran": summary(ran),
             "pull_request_seen_to_verdict": summary(pr_total),
             "slots": slots, "quick_slots": quick_slots,
@@ -1208,6 +1233,17 @@ def report(name, since, until, check, queue, approval, authors,
     if check.get("stopped_spent"):
         lines.append("  predictions stopped once the Merger no longer "
                      "predicted them: %d" % check["stopped_spent"])
+    lost = check.get("stopped_lost")
+    if lost:
+        lines.append("  train tops stopped as their trains changed: %d, "
+                     "%.1f slot-hours lost (%s)" % (
+                         lost["stops"], lost["seconds"] / 3600, ", ".join(
+                             "%s %.1f h" % (cause, seconds / 3600)
+                             for cause, seconds in sorted(
+                                 lost["by_cause"].items()))))
+        for day, got in sorted(lost["by_day"].items()):
+            lines.append("    %s: %d stopped, %d s lost" % (
+                day, got["stops"], got["seconds"]))
     if check["busy_share"] is not None:
         quick = check.get("quick_slots") or 0
         extra = sum((check.get("helper_slots") or {}).values())

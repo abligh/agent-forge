@@ -76,6 +76,12 @@ lane's slot is not counted) and whether there is a `nightly` section
   second time; with `stop_spent`, the predictions stopped once the
   Merger no longer predicted them (`STOPPED-SPENT`). Each only when
   some were;
+* the seconds lost to train tops stopped because their train changed
+  (`stopped_lost`, agent-forge #706): from the ` ran=<s>s cause=<why>`
+  that ends each `STOPPED-SPENT` and `STOPPED-TOP` line that stopped a
+  run, the stops and seconds in the window, by day (UTC) and by cause
+  (`main-moved`, `push`, `left`, `urgent`, `re-cut`, `unknown`). Only
+  when some were;
 * the wait for a slot, the run time, and a pull-request head's wait
   and run together;
 * the slots busy: the run time of runs that finished in the window,

@@ -173,10 +173,15 @@ stopped this way: it is no pull request's head to begin with.
 commit and tree are in none of `ahead.json`'s entries (later batches'
 included) has been spent by a re-cut: no head or batch will be matched
 to it. Its run is stopped as a superseded head's is, logged
-`STOPPED-SPENT`, and its slot is freed. The old top the Merger keeps as
-`left_top` (`left_top_covers`) is not spent: the members below the one
-that left merge on its green. Nothing is stopped while
-`ahead.json` is stale, unreadable or empty.
+`STOPPED-SPENT`, and its slot is freed. The line ends with what the
+stop cost (agent-forge #706): ` ran=<seconds>s cause=<why> train=<n>`,
+the seconds the run had run, and, from the Merger's ahead.json
+`spent_tops`, why the train changed (`main-moved:<sha>`, `push:#n`,
+`left:#n`, `urgent`, `re-cut`) and its length; `cause=unknown`, and no
+length, when the Merger doesn't say. `STOPPED-TOP` ends the same way.
+The old top the Merger keeps as `left_top` (`left_top_covers`) is not
+spent: the members below the one that left merge on its green. Nothing
+is stopped while `ahead.json` is stale, unreadable or empty.
 
 With it too, once the Merger has folded the trains in front of a later
 train's green top into its batch (amendment of 2026-11-11), a run of a
@@ -307,6 +312,20 @@ and a cap ahead of it would stop merging until the queue drained. A head that fa
 is never overdue, and the default branch's traced run still goes first
 when due or urgent. Without it, a queue kept busy by the Merger's head
 and predictions could leave an ordinary head waiting for hours.
+
+**With `checks.lower_layers_first`, a lower layer goes first**
+(designs/0068): each tick, every open pull request's depth, the number
+of open pull requests beneath it in its stack (walking base branches
+down, as the Merger's `layers_below` does), is kept on its waiting
+heads as `depth`. A head with less depth goes first: among approved
+heads after the Merger's own and its predictions, and before the ones
+it holds; among overdue heads before anything else; among the rest,
+and in the fast lane, after `first_authors`, the Merger's own,
+`checks.order` `"merge"`'s terms and a failure to prepare. An upper
+layer can't merge before the layers under it, and its check would
+only go stale under them. It only orders: an upper layer still runs
+when nothing lower waits. Urgent heads keep their order, and an
+instance keeps its own.
 
 **A pull request keeps its place** (designs/0052 §1): a head's age,
 for `max_wait_minutes` and for oldest-first, counts from when the pull
@@ -506,6 +525,24 @@ tip rather than on the suspects. Its entries count as predictions
 after the others, and its top is started after the later batches'
 tops, the search's own runs, in a slot they leave free; the Merger
 merges it as a train once it is green.
+
+**With `merge.test_ahead.urgent_spare`, a spare train's top runs last**
+(designs/0070). The Merger marks the last of `ahead.json`'s `later`
+batches `"spare": true`: urgent pull requests cut on the last train's
+top while every train is full. Its top is not a later top
+(`merger_later`) but `merger_spare`'s, and it starts only in a free
+full slot once every other top (the batch's, the later batches', a
+bypassing train's) is running or has a verdict, no head wants the slot
+(`later_first` never puts it first), the Merger's own head isn't
+waiting, and the slot isn't one `train_slots` keeps: it logs
+`STARTED-SPARE`. Running, it counts as a head's run against
+`train_slots`, so it holds no kept slot, and nothing is stopped or
+preempted for it. When it wants a run and the tick gives it none, the
+tick says why, once: `SPARE-WAITS #<pr> <sha>: the Merger's spare
+train's top runs only in a free full slot, and <why>` (every full slot
+is busy, another of the Merger's tops goes first, a head takes the
+free slot, the free full slots are kept for the trains' tops, or the
+Merger's own head waits for its run).
 
 An entry is checked out from the object store its worktree shares with
 the Merger's checkout, so nothing is fetched and nothing is pushed; the
@@ -801,6 +838,29 @@ verdict (KEEP), and the verdict's `results` names it. A step that
 leaves more than RESULTS_MAX bytes (10 MiB, or `checks.results_max`)
 keeps none, logged as
 `RESULTS-DROPPED`; one that leaves nothing has no directory.
+
+**With `checks.publish_results`, a red run's result files are
+published** (designs/0071) to `refs/forge/results/<check>/<pr>`
+(`<check>` is `main`, or the instance's name), so an author who can't
+reach the host can fetch them: `git fetch origin
+refs/forge/results/<check>/<pr>`. A posting tick, after the verdicts
+are posted, publishes up to PUBLISH_PER_TICK red verdicts of open pull
+requests' heads that ran here (never a prediction, a train's top or
+the default branch's), as POSTER's App: a parentless commit, moved
+with `force`, holding each file under the run's results directory that
+matches one of `files` (globs; `*` and `?` don't cross `/`, `**`
+does; never a link or a file under one) and `manifest.json` (`pr`,
+`sha`, `check`, `host`, `finished`, `files`, `left_out`). A file over
+`file_max_bytes` (4M) is left out, and if the rest pass `max_bytes`
+(20M), the ones that sort last by path. Logged `RESULTS-PUBLISHED`; a
+run that matches nothing writes nothing. A write GitHub refuses is
+`RESULTS-PENDING` and tried again next tick; the verdict never waits
+for it. The home host (each instance its own) then deletes up to
+PRUNE_PER_TICK refs whose pull request GitHub says is closed
+(`RESULTS-PRUNED`). **The globs are the only gate on what leaves the
+host**: a step that writes a secret into `CHECK_RESULTS` under a
+matching name publishes it to everyone who can read the repository,
+so name file types, not whole directories.
 
 **While a quiet hold is live on the host, a tick starts nothing**
 (`quiet.dir`, agent_forge/quiet.py, `forge-quiet`): someone is timing
@@ -1183,6 +1243,18 @@ TMP_DIR = "tmp"
 DEFAULT_RESULTS_MAX = 10 * 1024 * 1024
 RESULTS_MAX = DEFAULT_RESULTS_MAX
 RESULTS_ORPHAN_AGE = datetime.timedelta(days=1)
+# checks.publish_results (designs/0071): a red run's matching result
+# files go to refs/forge/results/<check>/<pr>, a run's at most
+# max_bytes and each file at most file_max_bytes. None: off.
+PUBLISH_RESULTS = None
+DEFAULT_PUBLISH_MAX = 20 * 1024 * 1024
+DEFAULT_PUBLISH_FILE_MAX = 4 * 1024 * 1024
+RESULTS_REFS = "refs/forge/results/"
+PUBLISH_MANIFEST = "manifest.json"
+# How many red runs a tick publishes, and how many result refs it
+# considers for pruning.
+PUBLISH_PER_TICK = 2
+PRUNE_PER_TICK = 20
 # Each run's step logs, by head, in the state directory (sh_logged):
 # kept for LOGS_AGE, each step's at most LOGS_MAX bytes before
 # compression. A step still printing after that is noted once and the
@@ -1244,6 +1316,9 @@ APPROVED_FIRST = False
 # checks.order (designs/0052): "merge" starts what the Merger's held
 # pull requests wait on first among unapproved heads, and held ones last.
 ORDER = "age"
+# checks.lower_layers_first (designs/0068): among waiting heads, one
+# with fewer open pull requests beneath it in its stack goes first.
+LOWER_LAYERS_FIRST = False
 # designs/0052 §1: how long a pull request keeps its place in the queue
 # after its last head stopped waiting.
 PR_PLACE_KEPT = datetime.timedelta(hours=24)
@@ -1262,6 +1337,9 @@ ARMED_LABEL = None
 APPROVED_FRESH = datetime.timedelta(minutes=5)
 APPROVED_MAX_CALLS = 30
 APPROVED_FILE = "approved.json"
+# When each open head was first seen, and which armed heads had the
+# label put on after that (#665).
+ARMED_FILE = "armed.json"
 # checks.instances.<name>.reviewed_heads (designs/0064): whether the
 # instance runs a head only once its pull request is released (approved
 # by a reviewer agent, armed, or asked for early), and the block's
@@ -1536,8 +1614,8 @@ def configure(project, instance=None):
     (`context`, `poster`, `steps`, `caches`, `slots`, `memory_max`,
     `step_timeout_minutes`, `merger_first`, `depends`,
     `depends_minutes`, `tracer`, `fast_lane`, `merge_default`,
-    `cache_limit`, `results_max`, `reuse`, `fresh`, `first_authors`,
-    `max_wait_minutes`,
+    `cache_limit`, `results_max`, `publish_results`, `reuse`, `fresh`,
+    `first_authors`, `max_wait_minutes`,
     `keep_ignored`, `cpu_share`, `side_by_side`, `warm`,
     `scoped_minutes`, `write_refused_alert`, each step's `always`,
     `pull_requests`,
@@ -1559,7 +1637,7 @@ def configure(project, instance=None):
     global TEST_AHEAD, SPARE_ONLY, STOP_SPENT, LATER_FIRST, TRAIN_SLOTS, RETRY_RED, STOP_ON_RED, MATCH_MAX_AGE, DEPENDS, DEPENDS_WAIT, TRACER, ALWAYS
     global FAST_LANE_S, MERGE_DEFAULT, CACHE_LIMIT, WARM_PATHS, WARM_EVERY
     global CACHE_PRUNE_EVERY
-    global RESULTS_MAX
+    global RESULTS_MAX, PUBLISH_RESULTS
     global REUSE_AGE, VERSIONS, STEP_ENTRIES, NO_BASE, FRESH_WAIT
     global TRACE_MATCHED_MAIN, CHAIN_WRITES_ONLY, DIRS_BY_NAMES, OUTPUTS
     global TRACE_STALE_ONLY
@@ -1576,6 +1654,7 @@ def configure(project, instance=None):
     global ARMED_LABEL, REVIEWED_HEADS, EARLY_LABEL
     global SCOPED, SCOPED_S, TIER, TOPS_BRANCH
     global QUICK_CONTEXT, QUICK_SLOTS, TIERS, ALL_STEPS, MERGE_ONLY
+    global LOWER_LAYERS_FIRST
     global QUICK_STOP_ON_RED
     global HELPERS, TOOLCHAIN, HOME_HOST, HELPER, POSTER_LOGIN
     global WRITE_REFUSED_ALERT, WRITE_LOG
@@ -1683,6 +1762,10 @@ def configure(project, instance=None):
         if "max_wait_minutes" in checks else None
     APPROVED_FIRST = checks.get("approved_first", False) is True
     ORDER = checks.get("order", "age")
+    # designs/0068; the configuration refuses it in an instance's block,
+    # and an instance keeps its own order.
+    LOWER_LAYERS_FIRST = instance is None \
+        and checks.get("lower_layers_first", False) is True
     REVIEWER_LOGINS = frozenset(project.bot_login(name).lower()
                                 for name in project.reviewers())
     OWNER_LOGINS = frozenset({project.owner.lower()}) \
@@ -1764,6 +1847,15 @@ def configure(project, instance=None):
         "cache_prune_minutes", DEFAULT_CACHE_PRUNE_MINUTES))
     RESULTS_MAX = size_bytes(checks["results_max"]) \
         if "results_max" in checks else DEFAULT_RESULTS_MAX
+    # designs/0071: an instance's own block, or none; never inherited.
+    publish = checks.get("publish_results")
+    PUBLISH_RESULTS = {
+        "files": tuple(publish["files"]),
+        "max_bytes": size_bytes(publish["max_bytes"])
+        if "max_bytes" in publish else DEFAULT_PUBLISH_MAX,
+        "file_max_bytes": size_bytes(publish["file_max_bytes"])
+        if "file_max_bytes" in publish else DEFAULT_PUBLISH_FILE_MAX,
+    } if isinstance(publish, dict) and publish.get("files") else None
     WARM_PATHS = tuple(checks["warm"]["paths"]) if "warm" in checks else None
     WARM_EVERY = datetime.timedelta(minutes=(checks.get("warm") or {}).get(
         "minutes", DEFAULT_WARM_MINUTES))
@@ -2429,23 +2521,146 @@ def approved_prs(state_dir, state, heads, token, when, run=sh, every=(),
     return approved
 
 
-def armed_prs(heads):
+def armed_prs(heads, fresh=None):
     """labels.armed: the pull requests among `heads` (`open_heads`'
-    tuples) that carry it, for checks.approved_first."""
+    tuples) that carry it, for checks.approved_first. With `fresh`
+    (`fresh_armed`'s set of head shas), only those whose head the
+    label was put on after (agent-forge #665)."""
     return frozenset(head[0] for head in heads
-                     if ARMED_LABEL in (head[5] if len(head) > 5 else ()))
+                     if ARMED_LABEL in (head[5] if len(head) > 5 else ())
+                     and (fresh is None or head[1] in fresh))
+
+
+def fresh_armed(heads, state_dir, token, when, run=sh, out=print):
+    """agent-forge #665: the head shas among `heads` whose pull request
+    carries labels.armed put on after this instance first saw the head,
+    so that a label left on from an earlier head (a reviewer's waiter
+    that died, or a re-read that left it on) neither orders the new
+    head as approved nor releases it. A stale one is logged ARMED-STALE
+    once per head.
+
+    A head's arrival is the tick this instance first saw it open
+    (`seen` in ARMED_FILE, recorded for every open head, every tick),
+    never a time the head's author sets, such as its commit's committer
+    date: an author could backdate one to make an old label cover new
+    code. A head with no first sighting (one already open when the
+    record began) counts as first seen when the record began: a label
+    put on before then is stale, so after an upgrade a reviewer puts the
+    label on again, and that one counts (agent-forge #740). The label's time is its last `labeled` event,
+    and it counts only if a reviewer agent (REVIEWER_LOGINS) or the
+    owner put it on, logged ARMED-NOT-REVIEWER once otherwise. The
+    owner's orders a head but releases nothing (#578).
+
+    Returns (fresh, by_reviewer): the head shas armed fresh, for
+    ordering, and those of them a reviewer agent armed, for release.
+
+    Answers are kept per head in ARMED_FILE (`heads`): a fresh one for
+    good while the pull request is open, a stale or unread one asked
+    again once older than APPROVED_FRESH (the reviewer may put the
+    label on again), at most APPROVED_MAX_CALLS in a tick. A head
+    GitHub can't say for counts as not armed."""
+    path = os.path.join(state_dir, ARMED_FILE)
+    try:
+        with open(path) as handle:
+            known = json.load(handle)
+    except (OSError, ValueError):
+        known = None
+    if not isinstance(known, dict):
+        known = {}
+    seen = known.get("seen") if isinstance(known.get("seen"), dict) else {}
+    answers = known.get("heads") \
+        if isinstance(known.get("heads"), dict) else {}
+    first = bool(seen) or known.get("started") is not None
+    started = known.get("started") or iso(when)
+    open_shas = {head[1] for head in heads}
+    for sha in open_shas:
+        if sha not in seen:
+            # Before the record began, a head's arrival is unknown.
+            seen[sha] = iso(when) if first else None
+    armed = [(head[0], head[1]) for head in heads
+             if ARMED_LABEL in (head[5] if len(head) > 5 else ())]
+    calls = 0
+    for pr, sha in armed:
+        was = answers.get(sha) if isinstance(answers.get(sha), dict) else {}
+        if was.get("fresh"):
+            continue
+        try:
+            age = when - parse(was["at"])
+        except (KeyError, TypeError, ValueError):
+            age = None
+        if age is not None and age < APPROVED_FRESH:
+            continue
+        if calls >= APPROVED_MAX_CALLS:
+            break
+        calls += 1
+        entry = {"pr": pr, "at": iso(when), "fresh": False}
+        got = labelled_by(pr, token, run, ARMED_LABEL)
+        if got is not None:
+            try:
+                labeled = parse(got[1])
+            except ValueError:
+                labeled = None
+            # Open when the record began: it arrived by then (#740).
+            arrived = seen.get(sha) or started
+            by = (got[0] or "").lower()
+            if labeled is not None and by not in (REVIEWER_LOGINS
+                                                  | OWNER_LOGINS):
+                # Only a reviewer agent's or the owner's label is a
+                # review: an author whose App can label its own pull
+                # request must not arm it.
+                if not was.get("logged"):
+                    log(state_dir, "ARMED-NOT-REVIEWER #%d %s: %s put on "
+                        "by %s, not a reviewer agent or the owner; not "
+                        "counted" % (pr, sha[:10], ARMED_LABEL, got[0]),
+                        when, out)
+                    entry["logged"] = True
+            elif labeled is not None:
+                entry["fresh"] = arrived is not None \
+                    and labeled > parse(arrived)
+                if by not in REVIEWER_LOGINS:
+                    # The owner's: it orders, but releases nothing (#578).
+                    entry["owner"] = True
+                if not entry["fresh"] and not was.get("logged"):
+                    log(state_dir, "ARMED-STALE #%d %s: %s put on at %s, "
+                        "not after the head was first seen (%s); not "
+                        "counted" % (pr, sha[:10], ARMED_LABEL,
+                                     iso(labeled), arrived if
+                                     seen.get(sha) else "before %s"
+                                     % started), when, out)
+                    entry["logged"] = True
+        if was.get("logged"):
+            entry["logged"] = True
+        answers[sha] = entry
+    armed_shas = {sha for _, sha in armed}
+    known = {"started": started,
+             "seen": {k: v for k, v in seen.items() if k in open_shas},
+             "heads": {k: v for k, v in answers.items() if k in armed_shas}}
+    try:
+        fd, tmp = tempfile.mkstemp(dir=state_dir, prefix=".armed.")
+        with os.fdopen(fd, "w") as handle:
+            json.dump(known, handle, indent=1, sort_keys=True)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+    fresh = frozenset(sha for sha, v in known["heads"].items()
+                      if isinstance(v, dict) and v.get("fresh"))
+    by_reviewer = frozenset(sha for sha in fresh
+                            if not known["heads"][sha].get("owner"))
+    return fresh, by_reviewer
 
 
 def open_heads(token, run=sh, why=None):
-    """[(pr, sha, head repository, draft, author, labels)] for every open
-    pull request, or None if GitHub could not be read, with the reason
-    appended to `why` (a list) when given. A head whose repository is
-    gone reports "" for it, and so does an author GitHub didn't give.
-    `labels` is the list of the pull request's label names."""
+    """[(pr, sha, head repository, draft, author, labels, head branch,
+    base branch)] for every open pull request, or None if GitHub could
+    not be read, with the reason appended to `why` (a list) when given.
+    A head whose repository is gone reports "" for it, and so does an
+    author or a branch GitHub didn't give. `labels` is the list of the
+    pull request's label names."""
     got = gh(["--paginate", "repos/%s/pulls?state=open&per_page=100"
               % REPO_SLUG, "--jq", '.[] | [.number, .head.sha, '
               '(.head.repo.full_name // ""), .draft, (.user.login // ""), '
-              '([(.labels // [])[].name] | tojson)] | @tsv'], token, run)
+              '([(.labels // [])[].name] | tojson), (.head.ref // ""), '
+              '(.base.ref // "")] | @tsv'], token, run)
     if got.returncode != 0:
         if why is not None:
             said = [l.strip() for l in (got.stderr or "").splitlines()
@@ -2456,7 +2671,7 @@ def open_heads(token, run=sh, why=None):
     heads = []
     for line in got.stdout.splitlines():
         fields = line.split("\t")
-        if len(fields) not in (4, 5, 6) or not fields[0].isdigit() \
+        if len(fields) not in (4, 5, 6, 8) or not fields[0].isdigit() \
                 or len(fields[1]) != 40:
             if why is not None:
                 why.append("an unreadable line: %r" % line[:100])
@@ -2469,8 +2684,33 @@ def open_heads(token, run=sh, why=None):
             labels = []
         heads.append((int(fields[0]), fields[1], fields[2],
                       fields[3] == "true", (fields[4:] or [""])[0],
-                      [str(name) for name in labels]))
+                      [str(name) for name in labels],
+                      (fields[6:] or [""])[0], (fields[7:] or [""])[0]))
     return heads
+
+
+def layer_depths(heads):
+    """designs/0068: {pr: depth} for the open pull requests in `heads`
+    (open_heads), a pull request's depth being the number of open pull
+    requests beneath it in its stack, found by walking base branches
+    down, as the Merger's `layers_below` does: 0 for one based on the
+    default branch, or on a branch no open pull request of this
+    repository has as its head. The walk is bounded by the number of
+    open pull requests, so a cycle of bases can't loop."""
+    by_head = {}
+    for head in heads:
+        if len(head) > 7 and head[2] == REPO_SLUG and head[6] \
+                and head[6] != MAIN:
+            by_head.setdefault(head[6], head)
+    depths = {}
+    for head in heads:
+        seen, base = {head[0]}, head[7] if len(head) > 7 else ""
+        while base in by_head and by_head[base][0] not in seen \
+                and len(seen) <= len(heads):
+            seen.add(by_head[base][0])
+            base = by_head[base][7]
+        depths[head[0]] = len(seen) - 1
+    return depths
 
 
 def changed_paths(pr, token, run=sh):
@@ -2824,12 +3064,15 @@ def awaiting_release(heads, state, state_dir, busy=()):
 
 
 def reviewed(heads, state_dir, approved, by, busy, when, token=None, run=sh,
-             out=print, checkout=None, posting=False):
+             out=print, checkout=None, posting=False, armed=None):
     """checks.instances.<name>.reviewed_heads (designs/0064): `heads`,
     less those this instance holds until their pull request is
     released: approved by a reviewer agent (`approved`, the reviewer
-    named in `by`), carrying labels.armed, or, on a posting tick,
-    carrying EARLY_LABEL, which releases that head only, for good. A
+    named in `by`), carrying labels.armed put on after this
+    instance first saw the head (`armed`, from `fresh_armed`; agent-forge
+    #665), or, on
+    a posting tick, carrying EARLY_LABEL, which releases that head
+    only, for good. A
     draft, another repository's head, a head with a verdict here, one
     a slot is running (a release taken back never stops a run) and one
     labels.rerun queued again are kept as they are. A new head that
@@ -2878,7 +3121,8 @@ def reviewed(heads, state_dir, approved, by, busy, when, token=None, run=sh,
             entry["early"] = why
         elif pr in approved:
             why = "approved by %s" % by.get(pr, "a reviewer")
-        elif ARMED_LABEL and ARMED_LABEL in labels:
+        elif ARMED_LABEL and ARMED_LABEL in labels \
+                and (armed is None or sha in armed):
             why = "armed"
         elif early_on and posting:
             got = labelled_by(pr, token, run, EARLY_LABEL)
@@ -2995,10 +3239,15 @@ def finish_early_outside(todo, state_dir, token, run=sh, out=print,
                 when or now_utc(), out)
 
 
-def note_heads(state, heads, when, state_dir, out=print, post=None):
+def note_heads(state, heads, when, state_dir, out=print, post=None,
+               depths=None):
     """Queue each open, non-draft head not yet checked, refuse a foreign
     one (posting why, once, with post), and forget a waiting head that
     is no longer any pull request's.
+
+    With checks.lower_layers_first, each waiting head of a pull request
+    in `depths` (layer_depths, of every open pull request) carries its
+    depth as `depth`, recomputed every tick (designs/0068).
 
     A new head that replaces a head of the same pull request still
     waiting here keeps that head's place (its `since`): the pull
@@ -3046,6 +3295,10 @@ def note_heads(state, heads, when, state_dir, out=print, post=None):
             state["waiting"][sha]["approved"] = True
         else:
             state["waiting"][sha].pop("approved", None)
+        if LOWER_LAYERS_FIRST and (depths or {}).get(pr):
+            state["waiting"][sha]["depth"] = depths[pr]
+        else:
+            state["waiting"][sha].pop("depth", None)
     replaced = {}
     for sha in list(state["waiting"]):
         entry = state["waiting"][sha]
@@ -3698,6 +3951,17 @@ def own_overdue(entry, when):
     return wait is not None and wait >= MAX_WAIT
 
 
+def depth(entry):
+    """designs/0068: a waiting head's depth, the number of open pull
+    requests beneath it in its stack, with checks.lower_layers_first;
+    0 without it, or when none is recorded."""
+    if not LOWER_LAYERS_FIRST:
+        return 0
+    got = entry.get("depth", 0)
+    return got if isinstance(got, int) and not isinstance(got, bool) \
+        and got > 0 else 0
+
+
 def order(waiting, sha):
     """A head's place in the queue: one that failed to prepare goes
     behind every one that has not, then an urgent one (`labels.urgent`)
@@ -3714,7 +3978,8 @@ def lane_head(state, cheap, busy=(), when=None):
     live = [s for s in live_heads(state, busy, when) if s in cheap]
     if not live:
         return None
-    sha = min(live, key=lambda s: order(waiting, s))
+    sha = min(live, key=lambda s: (waiting[s].get("errors", 0),
+                                   depth(waiting[s]), order(waiting, s)))
     return sha, waiting[sha]["pr"]
 
 
@@ -3759,7 +4024,14 @@ def next_head(state, busy=(), first_pr=None, when=None, cheap=(),
 
     A head in `slotted`, a resolution holding one of the Merger's resolve
     slots (designs/0053), goes with the approved heads, approved or not:
-    the slot is there to check it."""
+    the slot is there to check it.
+
+    With checks.lower_layers_first (designs/0068), a head with fewer
+    open pull requests beneath it in its stack (`depth`) goes first:
+    among approved heads after the Merger's own and its predictions,
+    before the held ones; among overdue ones before anything else; and
+    among the rest after `first_authors`, the Merger's own and
+    checks.order "merge"'s terms. Urgent heads keep their order."""
     waiting = state["waiting"]
 
     def merge_first(s):
@@ -3808,6 +4080,7 @@ def next_head(state, busy=(), first_pr=None, when=None, cheap=(),
             late = own_overdue(waiting[s], when)
             return (waiting[s]["pr"] != first_pr,
                     waiting[s]["pr"] not in queued,
+                    depth(waiting[s]),
                     waiting[s]["pr"] in blocked,
                     not late,
                     (-own_wait(waiting[s], when).total_seconds(), s)
@@ -3821,15 +4094,16 @@ def next_head(state, busy=(), first_pr=None, when=None, cheap=(),
     # a deep queue every head falls due and the cap would keep it last.
     late = [s for s in heads if overdue(waiting[s], when)]
     if late and not mine:
-        sha = min(late, key=lambda s: (merge_first(s), waiting[s]["since"],
-                                       s))
+        sha = min(late, key=lambda s: (depth(waiting[s]), merge_first(s),
+                                       waiting[s]["since"], s))
         return sha, waiting[sha]["pr"]
     # checks.first_authors go even before the Merger's pull request,
     # unless they failed to prepare.
     top = [s for s in heads
            if first(waiting[s]) and not waiting[s].get("errors")]
     sha = min(top or mine or heads, key=lambda s: (
-        () if top or mine else merge_first(s), order(waiting, s)))
+        () if top or mine else merge_first(s),
+        waiting[s].get("errors", 0), depth(waiting[s]), order(waiting, s)))
     return sha, waiting[sha]["pr"]
 
 
@@ -4038,28 +4312,84 @@ def merger_later(merger_dir, when, repo=None):
     ahead.json can't be read as merger_batch reads it, or a later
     batch's `trees` aren't those of the entries that follow. The top of
     a train bypassing a red train's search (designs/0060) comes after
-    them: it runs only in a slot the search's own runs leave free."""
+    them: it runs only in a slot the search's own runs leave free. A
+    spare train's top (designs/0070) is not among them: `merger_spare`
+    names it."""
+    return later_and_spare(merger_dir, when, repo)[0]
+
+
+def merger_spare(merger_dir, when, repo=None):
+    """designs/0070 (merge.test_ahead.urgent_spare): the top of the
+    Merger's spare train, an entry, or None. It is the last of
+    ahead.json's `later` batches, marked `"spare": true`, read as
+    `merger_later` reads the others; a batch so marked anywhere else
+    ends the list, as a malformed one does. Its run takes only a free
+    full slot that no head, no other prediction and none of
+    merge.test_ahead.train_slots' kept slots wants, and stops
+    nothing."""
+    return later_and_spare(merger_dir, when, repo)[1]
+
+
+def later_and_spare(merger_dir, when, repo=None):
+    """(tops, spare) for `merger_later` and `merger_spare`."""
     batch = merger_batch(merger_dir, when, repo)
     if not batch:
-        return []
+        return [], None
     entries = merger_ahead(merger_dir, when, repo)
     try:
         with open(os.path.join(merger_dir, "ahead.json")) as handle:
             said = json.load(handle)
         later = said.get("later") or []
-        tops, at = [], len(batch)
-        for b in later:
+        tops, spare, at = [], None, len(batch)
+        for k, b in enumerate(later):
             size, trees = b["size"], b["trees"]
             if not isinstance(size, int) or isinstance(size, bool) \
                     or size < 1 or [e["tree"] for e in
                                     entries[at:at + size]] != trees:
                 break
+            if b.get("spare") is True:
+                # Only the last batch can be the spare train.
+                if k == len(later) - 1:
+                    spare = entries[at + size - 1]
+                break
             tops.append(entries[at + size - 1])
             at += size
         tops += bypass_entries(said)[-1:]
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        return []
-    return tops
+        return [], None
+    return tops, spare
+
+
+def spare_waits(state, spare, batch, merger_dir, when, checkout, busy,
+                run, why, out):
+    """designs/0070: log `SPARE-WAITS #<pr> <sha>: ...` saying `why`,
+    when the spare train's top (`merger_spare`) wants a run
+    (`spare_wanted`, `busy` running) that this tick gives it no slot
+    for. Whether it was said."""
+    if spare is None:
+        return False
+    later = merger_later(merger_dir, when, checkout)
+    if not spare_wanted(state, spare, batch, later, busy, when,
+                        busy_trees(busy, checkout, run)):
+        return False
+    out("SPARE-WAITS #%d %s: the Merger's spare train's top runs only in "
+        "a free full slot, and %s" % (spare["pr"], spare["sha"][:10], why))
+    return True
+
+
+def spare_wanted(state, spare, batch, later, busy=(), when=None,
+                 trees=()):
+    """designs/0070: whether the spare train's top `spare` wants a run
+    now, as `next_ahead` would say were every other top taken (the
+    batch's, `later`'s): not running (`busy`, `trees`), just started,
+    given up on or with a verdict on its tree, and not after a red
+    top, which it contains."""
+    if spare is None or not batch:
+        return False
+    others = {e["sha"] for e in batch[-1:] + list(later)}
+    got = next_ahead(state, [], set(busy) | others, when, trees, batch,
+                     list(later) + [spare])
+    return got is not None and got[0] == spare["sha"]
 
 
 def merger_stop(merger_dir, when, repo=None):
@@ -4107,6 +4437,43 @@ def merger_spent(merger_dir, when, running, repo=None, run=sh):
         if tree is not None and tree not in trees:
             spent.add(sha)
     return spent
+
+
+def spent_cost(merger_dir, sha, since, when, tree=lambda: None):
+    """agent-forge #706: what a train top's run stopped because its
+    train changed (STOPPED-SPENT, STOPPED-TOP) cost, said at the end of
+    the stop's line: ` ran=<seconds>s cause=<why>[ train=<n>]`. The
+    seconds run so far are from the run's start, `since`; the cause and
+    the train's length from the Merger's ahead.json `spent_tops`, the
+    entry for the top's commit or, failing that, its tree (`tree()`,
+    asked only then): `main-moved:<sha>`, `push:#n`, `left:#n`, `urgent`
+    or `re-cut`. `unknown`, with no length, when the Merger has none for
+    it (an older Merger, another host's, or a top spent over an hour
+    ago)."""
+    try:
+        ran = max(0, int((when - parse(since)).total_seconds()))
+    except (TypeError, ValueError, AttributeError):
+        ran = None
+    why, size = "unknown", None
+    try:
+        with open(os.path.join(merger_dir, "ahead.json")) as handle:
+            tops = json.load(handle).get("spent_tops") or []
+        found = [t for t in tops if isinstance(t, dict)
+                 and t.get("sha") == sha]
+        if not found and tops:
+            named = tree()
+            found = [t for t in tops if isinstance(t, dict) and named
+                     and t.get("tree") == named]
+        if found and isinstance(found[-1].get("why"), str):
+            why = found[-1]["why"].replace(" ", "-") or why
+            got = found[-1].get("size")
+            if isinstance(got, int) and not isinstance(got, bool):
+                size = got
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
+    return " ran=%ss cause=%s%s" % (
+        "?" if ran is None else ran, why,
+        "" if size is None else " train=%d" % size)
 
 
 def preempt_victim(state, fields, first_pr):
@@ -4525,6 +4892,195 @@ class Refs:
             return None
         return commit, data, written
 
+    def write_files(self, ref, files, message):
+        """check_refs.write_files on any ref under refs/forge/."""
+        tok = self.token()
+        if not tok:
+            return None, "could not mint %s's token" % POSTER, None
+        return check_refs.write_files(tok, REPO_SLUG, ref, files, message,
+                                      self.call)
+
+    def delete(self, ref):
+        tok = self.token()
+        return bool(tok) and check_refs.delete(tok, REPO_SLUG, ref, self.call)
+
+    def matching(self, prefix):
+        tok = self.token()
+        return check_refs.matching(tok, REPO_SLUG, prefix, self.call) \
+            if tok else None
+
+    def pull_state(self, pr):
+        """Pull request pr's `state` ("open" or "closed"), or None when
+        GitHub can't be read."""
+        tok = self.token()
+        if not tok:
+            return None
+        status, got = github.rest(tok, "GET", "/repos/%s/pulls/%d"
+                                  % (REPO_SLUG, pr), None, self.call)
+        return got.get("state") if status == 200 \
+            and isinstance(got, dict) else None
+
+
+def results_check():
+    """The `<check>` in refs/forge/results/<check>/<pr> (designs/0071):
+    `main` for the top-level check, the instance's name otherwise."""
+    return INSTANCE or "main"
+
+
+def results_ref(pr):
+    return "%s%s/%d" % (RESULTS_REFS, results_check(), pr)
+
+
+def glob_re(pattern):
+    """checks.publish_results.files' glob as a regular expression over
+    a path relative to the results directory: `*` and `?` don't cross
+    `/`, `**` does, and `**/` matches no directory too."""
+    out, i = [], 0
+    while i < len(pattern):
+        if pattern.startswith("**/", i):
+            out.append("(?:.*/)?")
+            i += 3
+        elif pattern.startswith("**", i):
+            out.append(".*")
+            i += 2
+        elif pattern[i] == "*":
+            out.append("[^/]*")
+            i += 1
+        elif pattern[i] == "?":
+            out.append("[^/]")
+            i += 1
+        else:
+            out.append(re.escape(pattern[i]))
+            i += 1
+    return re.compile("".join(out) + r"\Z")
+
+
+def results_to_publish(folder, globs, max_bytes, file_max_bytes):
+    """({path: bytes} to publish, {path: why} left out) of the files
+    under `folder` whose path relative to it matches one of `globs`. A
+    link, or a file under one, is never published. A file over
+    file_max_bytes is left out; if the rest still pass max_bytes, the
+    ones that sort last by path go until they fit."""
+    patterns = [glob_re(g) for g in globs]
+    sizes, left = {}, {}
+    for path, st in files_under(folder):
+        rel = os.path.relpath(path, folder).replace(os.sep, "/")
+        if not any(p.match(rel) for p in patterns):
+            continue
+        if st.st_size > file_max_bytes:
+            left[rel] = "over file_max_bytes (%d bytes)" % st.st_size
+        else:
+            sizes[rel] = st.st_size
+    total = sum(sizes.values())
+    for rel in sorted(sizes, reverse=True):
+        if total <= max_bytes:
+            break
+        total -= sizes.pop(rel)
+        left[rel] = "over max_bytes"
+    files = {}
+    for rel in sorted(sizes):
+        try:
+            fd = os.open(os.path.join(folder, rel),
+                         os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            with os.fdopen(fd, "rb") as handle:
+                files[rel] = handle.read(file_max_bytes + 1)
+        except OSError as err:
+            left[rel] = "unreadable: %s" % err.strerror
+            continue
+        if len(files[rel]) > file_max_bytes:
+            del files[rel]
+            left[rel] = "over file_max_bytes (grew while read)"
+    return files, left
+
+
+def publishable(sha, record, open_shas):
+    """Whether sha's verdict `record` is one whose result files are
+    published (designs/0071): red, posted, a pull request's own head
+    that is still open, run here, and not published yet. Predictions,
+    trains' tops and the default branch's runs never are."""
+    return isinstance(record, dict) and record.get("ok") is False \
+        and record.get("posted") is True and "published" not in record \
+        and sha in open_shas and (record.get("pr") or 0) > 0 \
+        and not record.get("ahead") and not record.get("main") \
+        and TIER != "train" and bool(record.get("results"))
+
+
+def publish_run(state_dir, refs, sha, record, out=print):
+    """Publish red run sha's matching result files to its pull
+    request's ref. True when published or there was nothing to publish,
+    False when GitHub refused (`RESULTS-PENDING`, tried again next
+    tick)."""
+    pr = record["pr"]
+    folder = os.path.join(state_dir, record["results"].get("dir") or "")
+    if not record["results"].get("dir") or not os.path.isdir(folder):
+        return True
+    files, left = results_to_publish(
+        folder, PUBLISH_RESULTS["files"], PUBLISH_RESULTS["max_bytes"],
+        PUBLISH_RESULTS["file_max_bytes"])
+    if not files and not left:
+        return True
+    host = claim_host()
+    manifest = {"pr": pr, "sha": sha, "check": results_check(),
+                "host": host, "finished": record.get("finished"),
+                "files": {rel: len(data) for rel, data in files.items()},
+                "left_out": left}
+    ref = results_ref(pr)
+    tree = dict(files)
+    tree[PUBLISH_MANIFEST] = json.dumps(manifest, indent=1,
+                                        sort_keys=True) + "\n"
+    commit, why, _ = refs.write_files(ref, tree, "results of %s on %s"
+                                      % (sha, host))
+    if commit is None:
+        log(state_dir, "RESULTS-PENDING #%d %s: %s; tried again next tick"
+            % (pr, sha[:10], why), now_utc(), out)
+        return False
+    log(state_dir, "RESULTS-PUBLISHED #%d %s: %d files, %d bytes to %s%s"
+        % (pr, sha[:10], len(files), sum(manifest["files"].values()), ref,
+           "; left out %d" % len(left) if left else ""), now_utc(), out)
+    return True
+
+
+def publish_results(state_dir, refs, open_shas, out=print):
+    """designs/0071: publish up to PUBLISH_PER_TICK red runs' result
+    files, oldest verdict first, and mark each published. One GitHub
+    refused stays unmarked, so the next tick tries it again."""
+    if PUBLISH_RESULTS is None or refs is None:
+        return
+    state = load(state_dir)
+    todo = sorted((r.get("finished") or "", sha)
+                  for sha, r in state["results"].items()
+                  if publishable(sha, r, open_shas))
+    for _, sha in todo[:PUBLISH_PER_TICK]:
+        if not publish_run(state_dir, refs, sha, state["results"][sha], out):
+            continue
+        with state_lock(state_dir):
+            state = load(state_dir)
+            if sha in state["results"]:
+                state["results"][sha]["published"] = True
+                save(state_dir, state)
+
+
+def prune_published(refs, open_prs, out=print):
+    """designs/0071, on the home host: delete each
+    refs/forge/results/<check>/<pr> whose pull request is closed, at
+    most PRUNE_PER_TICK a tick. One the open list doesn't hold goes
+    only once GitHub says it is closed."""
+    if PUBLISH_RESULTS is None or refs is None:
+        return
+    prefix = "%s%s/" % (RESULTS_REFS, results_check())
+    listed = refs.matching(prefix)
+    if listed is None:
+        out("RESULTS-UNLISTED: could not list %s" % prefix)
+        return
+    gone = sorted(int(name) for name in listed
+                  if name.isdigit() and int(name) not in open_prs)
+    for pr in gone[:PRUNE_PER_TICK]:
+        if refs.pull_state(pr) != "closed":
+            continue
+        if refs.delete(prefix + str(pr)):
+            out("RESULTS-PRUNED #%d: %s%d, its pull request closed"
+                % (pr, prefix, pr))
+
 
 def final_on(statuses, context):
     """The newest final status (success, failure or error) in `context`
@@ -4598,12 +5154,15 @@ def merge_helpers(state_dir, refs, checkout, when, run=sh, out=print,
                  if isinstance(r, dict) and isinstance(r.get("sha"), str)]
         running_ += [dict(r, host=host) for r in heads]
         with state_lock(state_dir):
-            results = load(state_dir)["results"]
+            loaded = load(state_dir)
+        results = loaded["results"]
+        reruns = loaded.get("reruns") or {}
         old_refused = set(last.get("refused") or ())
         mine = set()
         for sha, record in sorted((data.get("records") or {}).items()):
             if not isinstance(record, dict) or sha in results \
-                    or sha in old_refused or sha in taken:
+                    or sha in old_refused or sha in taken \
+                    or before_rerun(record, reruns.get(sha)):
                 continue
             why = judge_record(sha, record, host, refs, checkout, run)
             if why:
@@ -4619,6 +5178,16 @@ def merge_helpers(state_dir, refs, checkout, when, run=sh, out=print,
     queued = {}
     with state_lock(state_dir):
         state = load(state_dir)
+        for sha, record in list(state["results"].items()):
+            # agent-forge #741: a helper's record of the run a rerun
+            # replaced, taken back before this check: queued again.
+            if record.get("helper") and before_rerun(
+                    record, state.get("reruns", {}).get(sha)):
+                del state["results"][sha]
+                log(state_dir, "RERUN-RESTORED #%s %s: %s's record is of "
+                    "the run before it was queued again; queued again"
+                    % (record.get("pr"), sha[:10], record["helper"]),
+                    when, out)
         for sha, record in taken.items():
             state["results"].setdefault(sha, record)
             entry = state["waiting"].pop(sha, None)
@@ -4650,6 +5219,20 @@ def merge_helpers(state_dir, refs, checkout, when, run=sh, out=print,
         log(state_dir, helper_verdict(sha, record, queued.get(sha)), when,
             out)
     return len(taken)
+
+
+def before_rerun(record, rerun):
+    """agent-forge #741: whether a helper's `record` of a head is of a
+    run that finished before labels.rerun queued the head again
+    (`rerun`, its `reruns` entry, or None): taken, it would put back the
+    verdict the rerun moved aside, and the head would never run again.
+    A record or entry whose time can't be read counts as before."""
+    if not isinstance(rerun, dict):
+        return False
+    try:
+        return parse(record.get("finished")) <= parse(rerun.get("queued"))
+    except (TypeError, ValueError):
+        return True
 
 
 def helper_verdict(sha, record, queued):
@@ -4896,7 +5479,7 @@ def publish_records(state_dir, refs, fields, when, out=print):
 
 def helper_tick(state_dir, token, run=sh, spawn=None, out=print,
                 when=None, post=None, slots=None, checkout=None,
-                claims=None, refs=None, stop=stop_worker):
+                claims=None, refs=None, stop=stop_worker, results=None):
     """A helper's tick (designs/0066): stop runs of heads no open pull
     request has (`SUPERSEDED`), renew running claims, write its records,
     and then, unless draining, fill each free slot with the first head
@@ -4945,6 +5528,9 @@ def helper_tick(state_dir, token, run=sh, spawn=None, out=print,
         publish_records(state_dir, refs, fields, when, out)
         with state_lock(state_dir):
             skew = load(state_dir).get("skew")
+    if results is not None and post is not None:
+        # designs/0071: its own red runs' files; the home host prunes.
+        publish_results(state_dir, results, set(current), out)
     if draining():
         out("DRAINING: checks.helpers.hosts.%s.drain; %d running, claiming "
             "nothing new" % (HELPER, len(busy)))
@@ -6920,7 +7506,8 @@ def worker_scope(slot, sha, environ=None, which=shutil.which,
 
 def tick(state_dir, token, run=sh, spawn=spawn_worker, out=print, when=None,
          post=None, slots=None, checkout=None, merger_dir=None,
-         stop=stop_worker, suspects_dir=None, claims=None, refs=None):
+         stop=stop_worker, suspects_dir=None, claims=None, refs=None,
+         results=None):
     """Queue the open heads and start the next one in a free slot. With
     `merger_dir` (only with MERGER_FIRST), the Merger's pull request goes
     first; with TEST_AHEAD too, its predictions come next (see the
@@ -6930,7 +7517,9 @@ def tick(state_dir, token, run=sh, spawn=spawn_worker, out=print, when=None,
     a red suspect's head runs on the full tier (designs/0044, second
     amendment). With `claims` (checks.helpers, designs/0066), each run
     of a head renews its claim (`renew_claim`), and a head another
-    host's claim holds is left alone, as if running."""
+    host's claim holds is left alone, as if running. With `results`
+    (a Refs, checks.publish_results, designs/0071), red runs' result
+    files are published and closed pull requests' refs pruned."""
     when = when or now_utc()
     why = []
     heads = open_heads(token, run, why)
@@ -6938,8 +7527,12 @@ def tick(state_dir, token, run=sh, spawn=spawn_worker, out=print, when=None,
         out("NO-PULLS: could not list %s's open pull requests: %s"
             % (REPO_SLUG, why[0] if why else "no reason given"))
         return 2
+    open_prs = {head[0] for head in heads}
     # labels.merger_next: read before the scope drops any (designs/0043).
     labelled_first = merger_labelled(heads)
+    # designs/0068: every open pull request counts as a layer beneath,
+    # in scope or not, so the depths are read before the scope too.
+    depths = layer_depths(heads) if LOWER_LAYERS_FIRST else None
     # An instance runs only the pull requests its block names; to the
     # rest of the tick, the others aren't open (designs/0034).
     outside = []
@@ -7011,12 +7604,17 @@ def tick(state_dir, token, run=sh, spawn=spawn_worker, out=print, when=None,
         if REVIEWED_HEADS else (), by=by, fresh=APPROVED_FIRST) \
         if APPROVED_FIRST or REVIEWED_HEADS else frozenset()
     APPROVED_PRS = approvals if APPROVED_FIRST else frozenset()
+    armed, released_by = fresh_armed(heads, state_dir, token, when, run,
+                                     out) \
+        if ARMED_LABEL and (APPROVED_FIRST or REVIEWED_HEADS) \
+        else (None, None)
     if APPROVED_FIRST and ARMED_LABEL:
-        APPROVED_PRS = APPROVED_PRS | armed_prs(heads)
+        APPROVED_PRS = APPROVED_PRS | armed_prs(heads, armed)
     # A head this instance holds until a release isn't open, to the rest
     # of the tick (designs/0064).
     heads, held = reviewed(heads, state_dir, approvals, by, busy, when,
-                           token, run, out, checkout, post is not None)
+                           token, run, out, checkout, post is not None,
+                           armed=released_by)
     todo = []
     with state_lock(state_dir):
         state = load(state_dir)
@@ -7034,7 +7632,7 @@ def tick(state_dir, token, run=sh, spawn=spawn_worker, out=print, when=None,
         # One left out after it was queued here has a pending status
         # that would otherwise never end.
         unrun = [(pr, sha) for pr, sha in dropped if sha in state["waiting"]]
-        note_heads(state, heads, when, state_dir, out, post)
+        note_heads(state, heads, when, state_dir, out, post, depths)
         restarted = take_restarts(state, boot, when, state_dir, out)
         carried = carry is not None and carry_main(
             state, head_of_main[0], carry[0], carry[1], when, state_dir,
@@ -7077,6 +7675,10 @@ def tick(state_dir, token, run=sh, spawn=spawn_worker, out=print, when=None,
     if held:
         finish_reviewed(held, state_dir, token, run, post, out)
     current = {head[1] for head in heads}
+    if post is not None and results is not None:
+        # designs/0071: after the verdicts are posted, their files.
+        publish_results(state_dir, results, current, out)
+        prune_published(results, open_prs, out)
     # designs/0057: the tops the Merger publishes for an instance that
     # checks trains, fetched each tick.
     tops = fetch_tops(checkout, run) if TIER == "train" else None
@@ -7092,6 +7694,9 @@ def tick(state_dir, token, run=sh, spawn=spawn_worker, out=print, when=None,
         if TEST_AHEAD and STOP_SPENT and merger_dir else set()
     batch = merger_batch(merger_dir, when, checkout) \
         if TEST_AHEAD and merger_dir else []
+    # designs/0070: the spare train's top, which only a free full slot
+    # takes, after everything else.
+    spare = merger_spare(merger_dir, when, checkout) if batch else None
     # A later train's green top folded the trains in front of it into the
     # Merger's batch (amendment of 2026-11-11): a member's prediction
     # still running is spent, since the green top covers its tree.
@@ -7145,9 +7750,11 @@ def tick(state_dir, token, run=sh, spawn=spawn_worker, out=print, when=None,
             pr, sha, since, pid, _ = got
             sent = stop(pid)
             log(state_dir, "STOPPED-TOP #%d %s: no train's top has its tree "
-                "any more; %s the run in %s (pid %d), since %s"
+                "any more; %s the run in %s (pid %d), since %s;%s"
                 % (pr, sha[:10], "stopping" if sent else "could not stop",
-                   slot_label(slot), pid, since), when, out)
+                   slot_label(slot), pid, since, spent_cost(
+                       merger_dir, sha, since, when,
+                       lambda: tree_of(checkout, sha, run))), when, out)
         elif got and not got[4] and got[1] not in current and got[3]:
             pr, sha, since, pid, _ = got
             sent = stop(pid)
@@ -7190,9 +7797,11 @@ def tick(state_dir, token, run=sh, spawn=spawn_worker, out=print, when=None,
             pr, sha, since, pid, _ = got
             sent = stop(pid)
             log(state_dir, "STOPPED-SPENT #%d %s: the Merger no longer "
-                "predicts its tree; %s the run in %s (pid %d), since %s"
+                "predicts its tree; %s the run in %s (pid %d), since %s;%s"
                 % (pr, sha[:10], "stopping" if sent else "could not stop",
-                   slot_label(slot), pid, since), when, out)
+                   slot_label(slot), pid, since, spent_cost(
+                       merger_dir, sha, since, when,
+                       lambda: tree_of(checkout, sha, run))), when, out)
         elif got:
             out("RUNNING #%d %s since %s%s; %d waiting"
                 % (got[0], got[1][:10], got[2],
@@ -7224,6 +7833,9 @@ def tick(state_dir, token, run=sh, spawn=spawn_worker, out=print, when=None,
             and not (QUIET_DIR and quiet.live(QUIET_DIR, when)):
         preempt_front(state_dir, fields, batch, busy, when, checkout, run,
                       merger_dir, stop, out)
+    if not free:
+        spare_waits(state, spare, batch, merger_dir, when, checkout, busy,
+                    run, "every full slot is busy", out)
     if not free and not lane_free and not quick_free:
         return 0
     holds = quiet.live(QUIET_DIR, when) if QUIET_DIR else []
@@ -7264,10 +7876,15 @@ def tick(state_dir, token, run=sh, spawn=spawn_worker, out=print, when=None,
     reserve = min(TRAIN_SLOTS, slots - 1) if TEST_AHEAD and merger_dir \
         else 0
     later_all = merger_later(merger_dir, when, checkout) if reserve else []
+    # designs/0070: a spare train's top running counts as a head's run
+    # does, so it never holds a slot train_slots keeps.
+    spare_sha = spare["sha"] if spare else None
     own_running = sum(1 for slot, holder in holders.items()
                       if slot != LANE and not is_quick_slot(slot)
                       and holder is not None
-                      and not is_prediction(fields[slot]))
+                      and (not is_prediction(fields[slot])
+                           or fields[slot][1] == spare_sha))
+    spare_said = False
     # Fill every free slot, not one per tick: a tick's start rate was the
     # queue's ceiling (see the module docstring). What a pass starts is
     # as good as running to the next pass; the listing above isn't redone.
@@ -7352,7 +7969,8 @@ def tick(state_dir, token, run=sh, spawn=spawn_worker, out=print, when=None,
                 for s in twins)
             kept = min(reserve, sum(
                 1 for slot, got in fields.items()
-                if slot != LANE and is_prediction(got))
+                if slot != LANE and is_prediction(got)
+                and got[1] != spare_sha)
                 + waiting_predictions(state, ahead, taken, when, batch,
                                       later_all)) if reserve else 0
             own_full = own_running >= slots - kept
@@ -7417,6 +8035,16 @@ def tick(state_dir, token, run=sh, spawn=spawn_worker, out=print, when=None,
                             state, ahead, taken, when,
                             busy_trees(taken - set(twins), checkout, run), batch,
                             later_tops(merger_dir, when, checkout, pick))
+                        if predicted is None and pick is None \
+                                and not own_full and spare_wanted(
+                                    state, spare, batch, later_tops(
+                                        merger_dir, when, checkout, None),
+                                    taken, when, busy_trees(
+                                        taken - set(twins), checkout, run)):
+                            # designs/0070: every other top is placed
+                            # and no head wants the slot, and it is no
+                            # slot train_slots keeps: the spare's.
+                            predicted = (spare["sha"], spare["pr"])
                 if predicted is not None:
                     state.setdefault("ahead_started", {})[predicted[0]] = \
                         iso(when)
@@ -7468,12 +8096,32 @@ def tick(state_dir, token, run=sh, spawn=spawn_worker, out=print, when=None,
             if quick_free:
                 continue
             return 0
+        if spare_sha and not spare_said and (
+                predicted is None and pick is None or len(free) == 1
+                and (predicted or pick)[0] != spare_sha):
+            # This pass's slot is the last full one, or nothing starts:
+            # say why the spare's top doesn't run, once.
+            spare_said = spare_waits(
+                state, spare, batch, merger_dir, when, checkout, taken, run,
+                "another of the Merger's tops goes first"
+                if predicted is not None else
+                "a head takes the free slot" if pick is not None else
+                "the free full slots are kept for the trains' tops "
+                "(merge.test_ahead.train_slots)" if own_full else
+                "the Merger's own head waits for its run", out)
         if predicted is not None:
             sha, pr = predicted
             place(sha, False, pr)
             spawn(state_dir, sha, pr, post is not None, free[0], checkout, True)
             place_of = {t["sha"]: t["place"] for t in tops or ()}
-            if sha in place_of:
+            if sha == spare_sha:
+                out("STARTED-SPARE #%d %s%s, the Merger's spare train's "
+                    "top, in a free full slot; %d waiting"
+                    % (pr, sha[:10], "" if free[0] == 1
+                       else " in slot %d" % free[0], len(queued - taken)))
+                # It holds its slot as a head's run would (above).
+                own_running += 1
+            elif sha in place_of:
                 out("STARTED-TOP #%d %s%s, the Merger's train top %s%s; %d "
                     "waiting" % (pr, sha[:10], "" if free[0] == 1
                                  else " in slot %d" % free[0], TOPS_BRANCH,
@@ -11221,17 +11869,22 @@ def main(argv=None, run=sh, spawn=spawn_worker, out=print, environ=None,
         suspects_dir = args.merger_dir or locks.state_dir(
             project.name, "merger", environ)
     thaw_untimed(project.section("quiet"), environ, now_utc(), run, out)
+    # designs/0071: red runs' result files, published as POSTER's App.
+    results = make_refs(project) \
+        if PUBLISH_RESULTS is not None and args.post else None
     if HELPER is not None:
         done = helper_tick(state_dir, token, run, spawn, out, post=post,
                            slots=slots_from_env(environ), checkout=repo,
-                           claims=claims, refs=make_refs(project))
+                           claims=claims, refs=make_refs(project),
+                           results=results)
         tell()
         return done
     done = tick(state_dir, token, run, spawn, out, post=post,
                 slots=slots_from_env(environ), checkout=repo,
                 merger_dir=merger_dir, suspects_dir=suspects_dir,
                 claims=claims, refs=make_refs(project)
-                if HELPERS is not None and args.post else None)
+                if HELPERS is not None and args.post else None,
+                results=results)
     if STEP_ALERT is not None and args.post:
         alert_steps(state_dir, repo, make_writer(project, out), out, run)
     if args.post and HELPERS is not None and (HELPERS.get("hosts") or {}):

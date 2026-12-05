@@ -108,9 +108,10 @@ The secret is read once, at start, from `secret_file` (default
 0600. It refuses to start if the file is missing, empty or readable by
 anyone else. The secret is never printed.
 
-**A seam, not yet built.** A sweep that asks GitHub to redeliver what
-was missed would hand each recovered delivery to `accept`, which does
-everything after the signature, against the same `Seen`.
+**What it misses, forge-receiver-sweep asks for again.** GitHub never
+retries a delivery by itself; the sweep, run from cron, asks it to
+redeliver each one that got no success and isn't in `seen-deliveries.json`.
+A redelivery arrives here, signed, like any other.
 
 Exit 2 when it cannot start (no checkout or configuration, no secret,
 the port taken); otherwise it runs until stopped.

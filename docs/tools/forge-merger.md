@@ -354,6 +354,12 @@ head`): the check hands it back when it reaches it.
   files, and then fixed (`TRAIN-CUT`, `TRAIN-LEFT`, `TRAIN-RECUT`).
   A first train whose top is red when a member leaves it is searched
   at once, rather than cut again with the red one in it (`TRAIN-RED`).
+  A pull request that leaves a live train is told why, once, in a
+  `Not-a-review` comment ("Left the Merger's train: <why>.",
+  `TOLD-LEFT`, `train-left.json`; agent-forge #706), or in its
+  `TOLD-RELEASED` note when it was told it had boarded. ahead.json's
+  `spent_tops` says, for an hour, why each top it no longer predicts
+  was spent, for forge-pr-check's `STOPPED-SPENT` line.
   `"dry-run"` only logs the trains it would cut (`TRAIN-DRY`,
   `trains-dry.json`).
 * **Trains an instance checks** (a gated instance's `tier: "train"`,

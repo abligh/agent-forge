@@ -117,8 +117,9 @@ every `FORGE_` variable and `checks.drop_env`, plus the variables in
 * **`nightly`**: through `forge-nightly`'s state, which pull requests
   fix a red nightly.
 
-The poster's App needs *Commit statuses: write*, and *Issues: write*
-for `labels.rerun`, `main_red_issue`, `step_alert` and `red_comment`.
+The poster's App needs *Commit statuses: write*, *Issues: write*
+for `labels.rerun`, `main_red_issue`, `step_alert` and `red_comment`,
+and *Contents: write* for `checks.helpers` and `publish_results`.
 
 ## What it does
 
@@ -151,7 +152,7 @@ for `labels.rerun`, `main_red_issue`, `step_alert` and `red_comment`.
    ([designs/0020](../designs/0020-freeze-untimed-work-during-a-quiet-hold.md)).
 6. Otherwise starts heads in the free slots, in priority order, until
    no slot is free or nothing can start (`STARTED`, `STARTED-AHEAD`,
-   `STARTING`, `IDLE`).
+   `STARTED-SPARE`, `STARTING`, `IDLE`).
 7. With `step_alert` and `--post`, judges whether any step got slower.
 8. With `write_refused_alert` and `--post`, messages its agents if
    GitHub has refused the poster's writes for too long, or works again
@@ -179,7 +180,8 @@ start oldest first. The full order, as each setting adds to it:
    [`labels.merger_next`](../config.md#keys), if exactly one does
    ([designs/0043](../designs/0043-tell-every-check-instance-which-pull-request-is-first.md));
 7. with `test_ahead`, the Merger's predictions in `ahead.json`, then
-   later batches' tops in spare slots;
+   later batches' tops in spare slots, and with `urgent_spare` a spare
+   train's top last of all, in a free full slot only;
 8. the rest, oldest first.
 
 While a head of the Merger's own pull request waits, overdue heads and
@@ -313,10 +315,27 @@ reads history belongs in `merge.gate` instead.
 
 With `stop_spent`, a running prediction whose commit and tree are in
 none of `ahead.json`'s entries is stopped (`STOPPED-SPENT`): a re-cut
-spent it. With `retry_red`, a prediction's red steps run once more in
+spent it. The line ends with what that cost (agent-forge #706):
+` ran=<seconds>s cause=<why> train=<n>`, the seconds the run had run,
+and, from the Merger's `ahead.json` `spent_tops`, why its train changed
+(`main-moved:<sha>`, `push:#n`, `left:#n`, `urgent`, `re-cut`) and the
+train's length; `cause=unknown`, with no length, when the Merger
+doesn't say. With `retry_red`, a prediction's red steps run once more in
 the same slot on the same tree before the red stands (`RETRIED
 AHEAD`); green the second time, the run is green, and the verdict
 records `retried`.
+
+With `urgent_spare`
+([designs/0070](../designs/0070-an-urgent-pull-request-rides-a-spare-train.md)),
+the last of `ahead.json`'s `later` batches may be marked
+`"spare": true`: a train of urgent pull requests cut on the last
+train's top. Its top runs only in a free full slot, after every other
+top has started or has a verdict and when no head wants the slot, and
+never in a slot `train_slots` keeps (`later_first` never puts it
+first): `STARTED-SPARE`. While it runs it counts as a head's run
+against `train_slots`, and nothing is stopped for it. When it wants a
+run and gets no slot, the tick says why, once: `SPARE-WAITS #<pr>
+<sha>: ... runs only in a free full slot, and <why>`.
 
 ### Reports and labels
 
@@ -347,6 +366,18 @@ second `labels.rerun` on one head) start with a `Not-a-review` line, so
 the Merger's `merge.said_since` doesn't hold an approved pull request
 on one posted after the approval.
 
+* **`publish_results`** ([designs/0071](../designs/0071-an-author-can-fetch-a-red-runs-result-files.md))
+  publishes a red verdict's result files that match its globs, after
+  the verdict is posted, to `refs/forge/results/<check>/<pr>`
+  (`<check>` is `main`, or the instance's name), so an author who
+  can't reach the host fetches them with
+  `git fetch origin refs/forge/results/<check>/<pr>` and reads
+  `git show FETCH_HEAD:manifest.json`. Each posting tick publishes up
+  to two (`RESULTS-PUBLISHED #<pr> <sha>: <n> files, <bytes> to
+  <ref>`); a write GitHub refuses is `RESULTS-PENDING`, tried again
+  next tick. The home host deletes the refs of closed pull requests
+  (`RESULTS-PRUNED`, at most 20 a tick).
+
 A post GitHub refuses changes neither the verdict nor the exit status
 (`POST-FAILED`); each tick posts again what never arrived.
 
@@ -370,7 +401,8 @@ fetched each tick into `refs/agent-forge-tops/` in the cron checkout
 trains', then the heads that carry `pull_requests.label`. Its verdict
 is posted on the top, and given to any later top with the same tree
 without a run (`TOP-MATCHED`). A run of a tree no top has any more is
-stopped (`STOPPED-TOP`).
+stopped (`STOPPED-TOP`), its line ending with what that cost, as
+`STOPPED-SPENT`'s does.
 
 ### Helper hosts
 

@@ -192,8 +192,8 @@ class OpenHeads(unittest.TestCase):
         run = FakeRun((is_pulls, done([], 0, heads_tsv(
             (7, SHA_A, REPO, "false"), (8, SHA_B, "", "true")))))
         self.assertEqual(pc.open_heads("tok", run),
-                         [(7, SHA_A, REPO, False, "", []),
-                          (8, SHA_B, "", True, "", [])])
+                         [(7, SHA_A, REPO, False, "", [], "", ""),
+                          (8, SHA_B, "", True, "", [], "", "")])
         call = run.calls[0]
         self.assertEqual(call["env"]["GH_TOKEN"], "tok")
         self.assertIn("--paginate", call["args"])
@@ -2838,6 +2838,56 @@ class Batch(unittest.TestCase):
         self.assertEqual(pc.merger_ahead(self.dir, T0), self.entries[:2])
         self.assertEqual(pc.merger_later(self.dir, T0), [self.entries[1]])
 
+    def spare(self):
+        """designs/0070: #7..#8, then #9, then a spare train of #10."""
+        entries = self.entries + [entry(10, SHA_A, "4" * 40)]
+        write_ahead(self.dir, entries, batch=2, later=(1, 1))
+        with open(os.path.join(self.dir, "ahead.json")) as handle:
+            said = json.load(handle)
+        said["later"][-1]["spare"] = True
+        self.edit_ahead(later=said["later"])
+        return entries
+
+    def test_the_spare_top_is_no_later_top(self):
+        entries = self.spare()
+        self.assertEqual(pc.merger_later(self.dir, T0), entries[2:3])
+        self.assertEqual(pc.merger_spare(self.dir, T0), entries[3])
+        # later_first never puts it before a waiting head.
+        with mock.patch.object(pc, "LATER_FIRST", 5):
+            self.assertEqual(pc.later_tops(self.dir, T0, None,
+                                           ("f" * 40, 99)), entries[2:3])
+        # Unmarked, it is an ordinary later top.
+        later = [{"size": 1, "trees": [TREE_2]},
+                 {"size": 1, "trees": ["4" * 40]}]
+        self.edit_ahead(later=later)
+        self.assertEqual(pc.merger_later(self.dir, T0), entries[2:])
+        self.assertIsNone(pc.merger_spare(self.dir, T0))
+        # Marked anywhere but last, it is no spare, and ends the list.
+        later[0]["spare"] = True
+        self.edit_ahead(later=later)
+        self.assertEqual(pc.merger_later(self.dir, T0), [])
+        self.assertIsNone(pc.merger_spare(self.dir, T0))
+
+    def test_the_spare_top_is_wanted_until_it_runs_or_a_top_is_red(self):
+        entries = self.spare()
+        batch, spare = entries[:2], entries[3]
+        later = pc.merger_later(self.dir, T0)
+        state = empty()
+        # Wanted, whatever the tops ahead are doing ...
+        self.assertTrue(pc.spare_wanted(state, spare, batch, later, (), T0))
+        # ... but not running, started or tested ...
+        self.assertFalse(pc.spare_wanted(state, spare, batch, later,
+                                         {SHA_A}, T0))
+        self.assertFalse(pc.spare_wanted(state, spare, batch, later, (), T0,
+                                         {"4" * 40}))
+        state["results"][SHA_A] = verdict(pr=10, tree="4" * 40)
+        self.assertFalse(pc.spare_wanted(state, spare, batch, later, (), T0))
+        # ... nor after a red top, which it contains.
+        state = empty()
+        state["results"][SHA_C] = verdict(pr=9, tree=TREE_2, ok=False)
+        self.assertFalse(pc.spare_wanted(state, spare, batch, later, (), T0))
+        self.assertFalse(pc.spare_wanted(empty(), None, batch, later, (), T0))
+
     def test_later_first_lets_a_later_top_go_before_a_waiting_head(self):
         entries = self.later()
         pick = ("f" * 40, 99)
@@ -3284,6 +3334,49 @@ class TickAhead(Tick):
         self.assertTrue(any("STOPPED-SPENT #3 %s" % SHA_Q[:10] in line
                             for line in self.lines))
 
+    def spent_tick(self, spent_tops):
+        merger = self.merger(entries=[entry(2, SHA_P, TREE_1)])
+        with open(os.path.join(merger, "ahead.json")) as handle:
+            said = json.load(handle)
+        if spent_tops is not None:
+            said["spent_tops"] = spent_tops
+        with open(os.path.join(merger, "ahead.json"), "w") as handle:
+            json.dump(said, handle)
+        self.hold(2, "#3 %s %s pid=4343 ahead" % (
+            SHA_Q, pc.iso(T0 - datetime.timedelta(seconds=754))))
+        stopped = []
+        run = FakeRun((is_pulls, done([], 0, heads_tsv())))
+        old = pc.STOP_SPENT, pc.tree_of
+        pc.STOP_SPENT, pc.tree_of = True, lambda *a: TREE_2
+        try:
+            pc.tick(self.state_dir, "tok", run, lambda *a: None,
+                    self.lines.append, when=T0, slots=2, merger_dir=merger,
+                    stop=lambda pid: stopped.append(pid) or True)
+        finally:
+            pc.STOP_SPENT, pc.tree_of = old
+        self.assertEqual(stopped, [4343])
+        return [line for line in self.lines if "STOPPED-SPENT" in line]
+
+    def test_a_spent_top_logs_its_cause_and_seconds_once(self):
+        # agent-forge #706: what the stop cost, once, on its own line.
+        got = self.spent_tick([{"sha": SHA_Q, "tree": TREE_2, "size": 4,
+                                "why": "push:#6", "at": pc.iso(T0)}])
+        self.assertEqual(len(got), 1)
+        self.assertTrue(got[0].endswith(
+            "; ran=754s cause=push:#6 train=4"), got[0])
+
+    def test_a_spent_top_is_found_by_its_tree_too(self):
+        got = self.spent_tick([{"sha": "9" * 40, "tree": TREE_2, "size": 2,
+                                "why": "main-moved:abcdef0123",
+                                "at": pc.iso(T0)}])
+        self.assertTrue(got[0].endswith(
+            " ran=754s cause=main-moved:abcdef0123 train=2"), got[0])
+
+    def test_a_spent_top_the_merger_says_nothing_of(self):
+        # An older Merger: the seconds still, and no cause.
+        got = self.spent_tick(None)
+        self.assertTrue(got[0].endswith("; ran=754s cause=unknown"), got[0])
+
     def test_a_green_folded_top_stops_the_tops_in_front_of_it(self):
         # Amendment of 2026-11-11: a later train's green top was folded
         # with the train in front of it into the Merger's batch; that
@@ -3327,6 +3420,92 @@ class TickAhead(Tick):
         finally:
             pc.STOP_SPENT = old
         self.assertNotIn(4242, stopped)
+
+    SHA_9, SHA_10 = "9" * 40, "8" * 40
+
+    def spare_merger(self):
+        """designs/0070: the batch #7..#8 (top SHA_Q), a later train #9
+        (top SHA_9) and a spare train #10 (top SHA_10)."""
+        merger = self.merger_says(7)
+        write_ahead(merger, [entry(7, SHA_P, TREE_1), entry(8, SHA_Q, TREE_3),
+                             entry(9, self.SHA_9, "4" * 40),
+                             entry(10, self.SHA_10, "5" * 40)],
+                    when=T0 - datetime.timedelta(minutes=1), batch=2,
+                    later=(1, 1))
+        with open(os.path.join(merger, "ahead.json")) as handle:
+            said = json.load(handle)
+        said["later"][-1]["spare"] = True
+        with open(os.path.join(merger, "ahead.json"), "w") as handle:
+            json.dump(said, handle)
+        return merger
+
+    def spare_lines(self):
+        return [line for line in self.lines if "SPARE" in line]
+
+    def test_the_spare_top_runs_in_a_free_slot_once_the_tops_run(self):
+        self.slots = 3
+        self.hold(1, "#8 %s %s ahead" % (SHA_Q, pc.iso(T0)))
+        self.hold(2, "#9 %s %s ahead" % (self.SHA_9, pc.iso(T0)))
+        self.tick([], merger_dir=self.spare_merger())
+        self.assertEqual(self.spawned, [(self.state_dir, self.SHA_10, 10,
+                                         False, 3, None, True)])
+        self.assertEqual(self.spare_lines(), [
+            "STARTED-SPARE #10 8888888888 in slot 3, the Merger's spare "
+            "train's top, in a free full slot; 0 waiting"])
+
+    def test_the_spare_top_goes_after_the_other_tops(self):
+        self.tick([], merger_dir=self.spare_merger())
+        self.assertEqual([a[1] for a in self.spawned], [SHA_Q, self.SHA_9])
+        self.assertEqual(self.spare_lines(), [
+            "SPARE-WAITS #10 8888888888: the Merger's spare train's top runs "
+            "only in a free full slot, and another of the Merger's tops "
+            "goes first"])
+
+    def test_a_waiting_head_goes_before_the_spare_top(self):
+        # later_first puts later tops before a head; never the spare.
+        self.slots = 3
+        self.hold(1, "#8 %s %s ahead" % (SHA_Q, pc.iso(T0)))
+        self.hold(2, "#9 %s %s ahead" % (self.SHA_9, pc.iso(T0)))
+        with mock.patch.object(pc, "LATER_FIRST", 5):
+            self.tick([(5, SHA_A, REPO, "false")],
+                      merger_dir=self.spare_merger())
+        self.assertEqual([a[1] for a in self.spawned], [SHA_A])
+        self.assertEqual(self.spare_lines(), [
+            "SPARE-WAITS #10 8888888888: the Merger's spare train's top runs "
+            "only in a free full slot, and a head takes the free slot"])
+
+    def test_no_run_is_stopped_for_the_spare_top(self):
+        self.hold(1, "#8 %s %s pid=4242 ahead" % (SHA_Q, pc.iso(T0)))
+        self.hold(2, "#5 %s %s pid=4343" % (SHA_A, pc.iso(T0)))
+        stopped = []
+        old = pc.STOP_SPENT
+        pc.STOP_SPENT = True
+        try:
+            pc.tick(self.state_dir, "tok", FakeRun((is_pulls, done(
+                [], 0, heads_tsv((5, SHA_A, REPO, "false"))))),
+                lambda *a: None, self.lines.append, when=T0, slots=2,
+                merger_dir=self.spare_merger(),
+                stop=lambda pid: stopped.append(pid) or True)
+        finally:
+            pc.STOP_SPENT = old
+        self.assertEqual(stopped, [])
+        self.assertEqual(self.spare_lines(), [
+            "SPARE-WAITS #10 8888888888: the Merger's spare train's top runs "
+            "only in a free full slot, and every full slot is busy"])
+
+    def test_a_running_spare_top_holds_no_kept_slot(self):
+        # train_slots keeps a slot for the trains' tops: the spare's run
+        # counts as a head's, so the batch's top still has its slot,
+        # before an overdue head.
+        self.reserve()
+        self.hold(1, "#10 %s %s ahead" % (self.SHA_10, pc.iso(T0)))
+        self.write_state({"waiting": {SHA_A: {
+            "pr": 5, "since": pc.iso(T0 - datetime.timedelta(minutes=31))}}})
+        with mock.patch.object(pc, "MAX_WAIT",
+                               datetime.timedelta(minutes=30)):
+            self.tick([(5, SHA_A, REPO, "false")],
+                      merger_dir=self.spare_merger())
+        self.assertEqual([a[1] for a in self.spawned], [SHA_Q])
 
     def reserve(self, n=1):
         """merge.test_ahead.train_slots (amendment of 2026-11-12)."""
@@ -4571,6 +4750,15 @@ class ApprovedFirst(StateCase):
             self.assertEqual(pc.armed_prs(heads), frozenset({1}))
         with mock.patch.object(pc, "ARMED_LABEL", None):
             self.assertEqual(pc.armed_prs(heads), frozenset())
+
+    def test_an_armed_label_counts_only_on_a_head_it_went_on_after(self):
+        # agent-forge #665: `fresh` is fresh_armed's set of head shas.
+        heads = [(1, SHA_A, "o/r", False, "a", ["Review:armed"]),
+                 (2, SHA_B, "o/r", False, "b", ["Review:armed"])]
+        with mock.patch.object(pc, "ARMED_LABEL", "Review:armed"):
+            self.assertEqual(pc.armed_prs(heads, frozenset({SHA_B})),
+                             frozenset({2}))
+            self.assertEqual(pc.armed_prs(heads, frozenset()), frozenset())
 
     def test_only_a_reviewer_agents_approval_counts(self):
         run = self.reviews({1: [self.REVIEWER], 2: ["someone"], 3: []})

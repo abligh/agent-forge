@@ -29,6 +29,8 @@ import time
 import urllib.error
 import urllib.request
 
+from agent_forge import calls
+
 # How long one request may take. Without a bound, a connection GitHub
 # stopped answering holds its caller until the kernel gives up, and a
 # scheduled job doing so holds its lock all that time.
@@ -60,6 +62,9 @@ def api_call(url, token, scheme="Bearer", method="GET", body=None):
     """One request, anonymous when `token` is None. Returns (status,
     decoded body or {}); never raises for an HTTP error. Status 0 means no answer: the network failed, or
     GitHub didn't reply within REQUEST_TIMEOUT_S."""
+    calls.note("graphql" if url.rstrip("/").endswith("/graphql") else "rest",
+               method, "/graphql" if url.rstrip("/").endswith("/graphql")
+               else calls.template(url))
     data = None if body is None else json.dumps(body).encode()
     headers = {"Accept": "application/vnd.github+json",
                "X-GitHub-Api-Version": "2022-11-28",
@@ -220,6 +225,58 @@ def installations(project, name, org, call=api_call, sign=openssl_sign):
         if len(found) < 100:
             return count, all_on
         page += 1
+
+
+def api_call_linked(url, token, scheme="Bearer"):
+    """A GET like api_call that also returns the next page's URL from the
+    `Link` header, or None: (status, decoded body or {}, next URL). For
+    the endpoints that page by an opaque cursor, which only that header
+    carries (a hook's deliveries)."""
+    calls.note("rest", "GET", calls.template(url))
+    headers = {"Accept": "application/vnd.github+json",
+               "X-GitHub-Api-Version": "2022-11-28",
+               "User-Agent": "agent-forge"}
+    if token:
+        headers["Authorization"] = "%s %s" % (scheme, token)
+    req = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT_S) as resp:
+            raw = resp.read()
+            return (resp.status, json.loads(raw) if raw else {},
+                    next_link(resp.headers.get("Link", "")))
+    except urllib.error.HTTPError as err:
+        try:
+            return err.code, json.loads(err.read() or b"{}"), None
+        except ValueError:
+            return err.code, {}, None
+    except (urllib.error.URLError, OSError, ValueError) as err:
+        return 0, {"message": str(err)}, None
+
+
+def next_link(header):
+    """The `rel="next"` URL of a `Link` header, or None."""
+    for part in header.split(","):
+        url, _, params = part.partition(";")
+        if 'rel="next"' in params:
+            return url.strip().strip("<>") or None
+    return None
+
+
+def cursor_paged(token_, path, limit, call=api_call_linked):
+    """Up to `limit` items of a REST list endpoint that pages by cursor,
+    following each `Link: rel="next"`; (status, items, cut), status being
+    the first failure's or 200 and `cut` True when `limit` stopped it
+    with more to read. A failure after the first page still returns
+    status and no items: a part of a list must not pass for all of it."""
+    url, items = api_base() + path, []
+    while url:
+        status, body, url = call(url, token_, scheme="token")
+        if status != 200 or not isinstance(body, list):
+            return status or 0, [], False
+        items.extend(body)
+        if len(items) >= limit:
+            return 200, items[:limit], bool(url) or len(items) > limit
+    return 200, items, False
 
 
 def rest(token_, method, path, body=None, call=api_call):

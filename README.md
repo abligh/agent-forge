@@ -43,17 +43,20 @@ The merge pipeline, which runs from cron and on webhooks:
 | [`forge-units`](docs/tools/forge-units.md) | Says which of a step's test units a head's changes reach, from a table the project keeps of what each reads, failing closed to all of them; in a nightly, traces each unit's reads and reports any the table misses ([designs/0065](docs/designs/0065-a-head-runs-the-test-units-its-changes-reach.md)). |
 | [`forge-router`](docs/tools/forge-router.md) | Wakes each agent whose turn an open issue or pull request is, through the XMPP relay. |
 | [`forge-receiver`](docs/tools/forge-receiver.md) | Takes GitHub's webhook deliveries and ticks the tools an event gives work. |
+| [`forge-receiver-sweep`](docs/tools/forge-receiver-sweep.md) | Asks GitHub to redeliver the webhook deliveries `forge-receiver` missed, from cron; GitHub never retries by itself. |
 | [`forge-cron-run`](docs/tools/forge-cron-run.md) | Runs a project's tool from cron against the reviewed checkout, under locks. |
 
 Identity, signing and decisions, which agents run:
 
 | Tool | What it does |
 | --- | --- |
+| [`forge-api-calls`](docs/tools/forge-api-calls.md) | Counts the GitHub calls each cron job made, from forge-cron-run's tally. |
 | [`forge-app-token`](docs/tools/forge-app-token.md) | Mints an installation token for one agent's GitHub App. |
 | [`forge-git-credential`](docs/tools/forge-git-credential.md) | Gives git the stamped agent's App token as its push credential. |
 | [`forge-worktree-identity`](docs/tools/forge-worktree-identity.md) | Stamps a worktree's git identity as an agent's bot, and verifies it. |
 | [`forge-commit-identity`](docs/tools/forge-commit-identity.md) | Refuses commits made under the host's unconfigured identity. |
 | [`forge-new-body`](docs/tools/forge-new-body.md), [`forge-gh-signed`](docs/tools/forge-gh-signed.md) | Write a signed body file, and run `gh` with it as the agent's App. |
+| [`forge-arm`](docs/tools/forge-arm.md) | Arms a reviewer's approval: puts `labels.armed` on, and posts the approval when the checks are green. |
 | [`forge-decision`](docs/tools/forge-decision.md) | Says whether the owner decided something, on this item, after it was asked. |
 | [`forge-approval-scope`](docs/tools/forge-approval-scope.md) | Says whether a branch adds text to an approved design without saying so. |
 | [`forge-closing-keywords`](docs/tools/forge-closing-keywords.md) | Reports every issue a squash merge will close, refusing a negated one. |

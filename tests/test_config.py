@@ -112,6 +112,23 @@ class Check(unittest.TestCase):
                                        "trains": "off"}
         self.assertEqual(config.check(data), [])
 
+    def test_test_ahead_urgent_spare_needs_live_trains(self):
+        # designs/0070. The build check runs a spare top only in a free
+        # full slot (step 2), so train_slots and later_first may be
+        # anything.
+        data = example()
+        data.setdefault("merge", {})["test_ahead"] = {"urgent_spare": True}
+        self.assertEqual(config.check(data), [])
+        data["merge"]["test_ahead"].update(trains="off")
+        self.assertEqual(config.check(data), [
+            "merge.test_ahead.urgent_spare needs trains \"live\": the spare "
+            "train rides behind the trains"])
+        data["merge"]["test_ahead"] = {"urgent_spare": True, "trains": "live",
+                                       "train_slots": 1, "later_first": 2}
+        self.assertEqual(config.check(data), [])
+        data["merge"]["test_ahead"] = {"urgent_spare": "yes"}
+        self.assertEqual(len(config.check(data)), 1)
+
     def test_test_ahead_window_needs_a_floor_within_batch_and_live(self):
         # designs/0056 item 4.
         data = example()
@@ -746,7 +763,8 @@ class Check(unittest.TestCase):
             "resolve": [{"paths": ["data/table.tsv"],
                          "command": ["tools/gen-table"],
                          "check": ["tools/gen-table", "--check"]}],
-            "hold_labels": ["Hold"], "blocked_by": "everywhere",
+            "hold_labels": ["Hold"], "only_labels": ["Split"],
+            "blocked_by": "everywhere",
             "said_since": {"author": True, "approvals": True,
                            "quiet": ["Helper", "Merger"]},
             "update_once": True, "ci_never_started": 20,
@@ -755,7 +773,8 @@ class Check(unittest.TestCase):
             "resolve": [{"paths": [], "command": ["x"]},
                         {"paths": ["a"], "command": ["x"], "check": ["y"],
                          "extra": 1}, "x"],
-            "hold_labels": ["ok", ""], "blocked_by": "comments",
+            "hold_labels": ["ok", ""], "only_labels": [3],
+            "blocked_by": "comments",
             "said_since": {"author": "yes", "quiet": ["Nobody", 3],
                            "other": 1},
             "update_once": "yes", "ci_never_started": 0,
@@ -766,6 +785,7 @@ class Check(unittest.TestCase):
             "merge.resolve[1]: unknown key 'extra'",
             "merge.resolve[2] must be an object",
             "merge.hold_labels must be a list of label names",
+            "merge.only_labels must be a list of label names",
             "merge.blocked_by must be one of body, everywhere",
             "merge.said_since.author must be true or false",
             "merge.said_since: unknown key 'other'",

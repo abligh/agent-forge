@@ -10122,6 +10122,36 @@ class HoldLabels(unittest.TestCase):
         self.assertIsNotNone(m.eligible(labelled(pr(), "Hold"), set())[0])
 
 
+class OnlyLabels(unittest.TestCase):
+
+    def tearDown(self):
+        m.configure(project())
+
+    def test_without_a_listed_label_it_is_held(self):
+        m.configure(project(only_labels=["Split", "Fix:red-main"]))
+        approval, why = m.eligible(labelled(pr(), "bug"), set())
+        self.assertIsNone(approval)
+        self.assertEqual(
+            why, "merging only pull requests labelled Split or Fix:red-main")
+
+    def test_a_listed_label_lets_it_through(self):
+        m.configure(project(only_labels=["Split", "Fix:red-main"]))
+        self.assertIsNotNone(
+            m.eligible(labelled(pr(), "bug", "Fix:red-main"), set())[0])
+        flat = dict(pr(), labels=["Split"])
+        self.assertIsNotNone(m.eligible(flat, set())[0])
+
+    def test_a_hold_label_still_holds(self):
+        m.configure(project(only_labels=["Split"], hold_labels=["Hold"]))
+        self.assertEqual(
+            m.eligible(labelled(pr(), "Split", "Hold"), set())[1],
+            "labelled Hold")
+
+    def test_without_the_setting_nothing_is_held(self):
+        self.assertEqual(m.ONLY_LABELS, ())
+        self.assertIsNotNone(m.eligible(labelled(pr(), "bug"), set())[0])
+
+
 class BlockedByEverywhere(unittest.TestCase):
     """Blockers named before the approval, so that nothing said since it
     holds the pull request first."""
@@ -12349,6 +12379,25 @@ class Trains(RepoCase):
         self.assertEqual(m.train_batches(entries, [2, 2, 1], red({"t2"})),
                          (2, 2, []))
 
+    def test_a_spare_train_is_marked_in_later(self):
+        # designs/0070: the spare is the last `later` batch, flagged.
+        entries = [{"pr": n, "tree": "t%d" % n} for n in (1, 2, 3, 4, 5)]
+        none = lambda tree: None
+        self.assertEqual(m.train_batches(entries, [2, 2, 1], none,
+                                         spare=2)[2],
+                         [{"size": 2, "trees": ["t3", "t4"], "fixed": True},
+                          {"size": 1, "trees": ["t5"], "fixed": True,
+                           "spare": True}])
+        # A red train ahead ends it, as any train after a red one.
+        self.assertEqual(m.train_batches(
+            entries, [2, 2, 1], lambda tree: False if tree == "t4" else None,
+            spare=2)[2], [{"size": 2, "trees": ["t3", "t4"], "fixed": True}])
+        # Its green top folds the trains ahead into one merge, after
+        # them, never before.
+        self.assertEqual(m.train_batches(
+            entries, [2, 2, 1], lambda tree: True if tree == "t5" else None,
+            spare=2), (5, None, []))
+
     def test_a_later_trains_green_top_folds_the_trains_in_front(self):
         # Amendment of 2026-11-11: its tree contains them all, so they
         # merge at once rather than waiting for their own tops.
@@ -12500,6 +12549,82 @@ class Trains(RepoCase):
         self.assertEqual(record["train_events"], ["left"])
         self.assertIs(record["recut"], True)
 
+    def pushed_mid_train(self, **config):
+        """#6 pushed to mid-train, in a live tick after the one that cut
+        [[5, 6, 8]]: (#6's new head, record, lines, prs)."""
+        self.configure(batch=3, batches=1, **config)
+        six, eight = self.change(6, "y.txt", "y\n"), self.change(
+            8, "x.txt", "x\n")
+        self.tick([self.item(), six, eight], conclusions=(None,), live=True)
+        self.repo.branch("b6", six["headRefOid"])
+        pushed = self.repo.commit("y.txt", "y again\n", "#6 again")
+        self.repo.publish_pr(6, pushed)
+        self.repo.branch("feature", "feature")
+        prs = [self.item(), dict(six, headRefOid=pushed), eight]
+        record, lines = self.tick(prs, conclusions=(None,), live=True,
+                                  minutes=1)
+        return pushed, record, lines, prs
+
+    def left_notes(self, number=None):
+        return [w for w in self.github.writes
+                if w[1].endswith("/comments")
+                and "Left the Merger's train: " in w[2].get("body", "")
+                and (number is None or w[1] == "repos/%s/issues/%d/comments"
+                     % (m.REPO_SLUG, number))]
+
+    def test_one_that_leaves_a_train_is_told_why_once(self):
+        # agent-forge #706: a red mark and no reason, before.
+        pushed, record, lines, prs = self.pushed_mid_train()
+        notes = self.left_notes()
+        self.assertEqual([w[1] for w in notes], [
+            "repos/%s/issues/6/comments" % m.REPO_SLUG])
+        body = notes[0][2]["body"]
+        self.assertTrue(body.startswith("Not-a-review\n"))
+        self.assertIn("Left the Merger's train: pushed %s mid-train."
+                      % pushed[:10], body)
+        self.assertIn("TOLD-LEFT #6 %s" % pushed[:10], lines)
+        self.assertEqual([(t["pr"], t["result"]) for t in
+                          record["told_left"]], [(6, "done")])
+        # The next tick (its own FakeGitHub): nothing more is said.
+        record, lines = self.tick(prs, conclusions=(None,), live=True,
+                                  minutes=2)
+        self.assertEqual(self.left_notes(), [])
+        self.assertNotIn("told_left", record)
+        self.assertFalse([l for l in lines if l.startswith("TOLD-LEFT")])
+
+    def test_a_told_member_reads_why_in_its_release(self):
+        # agent-forge #706 with #700: one comment, not two.
+        pushed, record, lines, _ = self.pushed_mid_train(tell_boarded=True)
+        released = [w for w in self.github.writes
+                    if w[1] == "repos/%s/issues/6/comments" % m.REPO_SLUG
+                    and "may push to it again" in w[2].get("body", "")]
+        self.assertEqual(len(released), 1)
+        self.assertIn("Left the Merger's train: pushed %s mid-train."
+                      % pushed[:10], released[0][2]["body"])
+        self.assertEqual(len(self.left_notes(6)), 1)
+        self.assertNotIn("told_left", record)
+        item = [t for t in record["told_boarded"] if t.get("released")]
+        self.assertEqual([(t["pr"], t["why"]) for t in item],
+                         [(6, "pushed %s mid-train" % pushed[:10])])
+
+    def test_a_spent_top_is_kept_with_why(self):
+        # agent-forge #706: for forge-pr-check's STOPPED-SPENT line.
+        self.configure(batch=3, batches=1)
+        six, eight = self.change(6, "y.txt", "y\n"), self.change(
+            8, "x.txt", "x\n")
+        self.tick([self.item(), six, eight], conclusions=(None,), live=True)
+        top = self.ahead_json()["entries"][-1]
+        self.repo.branch("b6", six["headRefOid"])
+        pushed = self.repo.commit("y.txt", "y again\n", "#6 again")
+        self.repo.publish_pr(6, pushed)
+        self.repo.branch("feature", "feature")
+        self.tick([self.item(), dict(six, headRefOid=pushed), eight],
+                  conclusions=(None,), live=True, minutes=1)
+        spent = self.ahead_json()["spent_tops"]
+        self.assertEqual([(t["sha"], t["tree"], t["size"], t["why"])
+                          for t in spent],
+                         [(top["sha"], top["tree"], 3, "push:#6")])
+
     def test_a_red_mains_fix_that_cannot_board_cuts_only_once(self):
         # Only a red default branch's fix cuts trains already cut; one
         # labelled urgent heads the next train (2026-11-13).
@@ -12644,6 +12769,136 @@ class ToldBoarded(unittest.TestCase):
     def test_a_layer_and_its_base_in_one_train_are_each_told_once(self):
         told = self.tell([5, 5, 9], {5: "a" * 40, 9: "e" * 40})
         self.assertEqual([t["pr"] for t in told], [5, 9])
+
+
+class ToldLeft(unittest.TestCase):
+    """agent-forge #706: a pull request that leaves a live train is told
+    why once."""
+
+    def setUp(self):
+        self.state = tempfile.mkdtemp()
+        self.addCleanup(lambda: subprocess.run(["rm", "-rf", self.state]))
+        self.github = FakeGitHub({})
+
+    def tell(self, reasons, heads, live=True, skip=()):
+        return m.tell_left(self.github, self.state, reasons, heads, live,
+                           skip)
+
+    def test_told_once_for_one_leave(self):
+        heads = {6: "b" * 40}
+        told = self.tell({6: "pushed bbbbbbbbbb mid-train"}, heads)
+        self.assertEqual([(t["pr"], t["head"], t["result"]) for t in told],
+                         [(6, "bbbbbbbbbb", "done")])
+        method, path, fields = self.github.writes[0]
+        self.assertEqual((method, path),
+                         ("POST", "repos/%s/issues/6/comments" % m.REPO_SLUG))
+        self.assertEqual(fields["body"], m.TRAIN_LEFT_NOTE % (
+            "pushed bbbbbbbbbb mid-train", m.SIGNATURE))
+        self.assertEqual(self.tell({6: "pushed bbbbbbbbbb mid-train"},
+                                   heads), [])
+        self.assertEqual(len(self.github.writes), 1)
+        # Another leave is told.
+        self.assertEqual(len(self.tell({6: "left the queue"}, heads)), 1)
+
+    def test_one_released_this_tick_is_left_to_its_release(self):
+        self.assertEqual(self.tell({6: "left the queue"}, {6: "b" * 40},
+                                   skip={6}), [])
+        self.assertEqual(self.github.writes, [])
+
+    def test_a_dry_run_posts_and_keeps_nothing(self):
+        told = self.tell({6: "left the queue"}, {6: "b" * 40}, live=False)
+        self.assertEqual([t["pr"] for t in told], [6])
+        self.assertNotIn("result", told[0])
+        self.assertEqual(self.github.writes, [])
+        self.assertEqual(len(self.tell({6: "left the queue"},
+                                       {6: "b" * 40})), 1)
+
+    def test_a_refused_comment_is_tried_again(self):
+        self.github.refuse = "403"
+        told = self.tell({6: "left the queue"}, {6: "b" * 40})
+        self.assertEqual(told[0]["result"], "refused: 403")
+        self.github.refuse = None
+        told = self.tell({6: "left the queue"}, {6: "b" * 40})
+        self.assertEqual(told[0]["result"], "done")
+
+    def test_closed_ones_are_forgotten_and_not_told(self):
+        self.tell({6: "left the queue"}, {6: "b" * 40})
+        self.assertEqual(self.tell({7: "left the queue"}, {}), [])
+        self.assertFalse(os.path.exists(os.path.join(self.state,
+                                                     m.TRAIN_LEFT_FILE)))
+
+    def test_layers_that_go_with_it_are_told_whose_leave_took_them(self):
+        why = "no longer merges cleanly onto train 2's base"
+        self.assertEqual(m.left_reasons([[6, why, [7]]]), {
+            6: why, 7: "it is stacked on #6, which left: " + why})
+
+    def test_leaves_told_another_way_get_no_reason_comment(self):
+        self.assertEqual(m.left_reasons([
+            [6, "left the queue", [7]],
+            [8, "updated by the Merger to 0123456789; out of the queue "
+                "until its check", []],
+            [9, "pushed 0123456789 mid-train", []]]), {
+            9: "pushed 0123456789 mid-train"})
+
+    def test_a_release_carries_the_reason(self):
+        m.tell_boarded(self.github, self.state, [{"pr": 6}],
+                       {6: "b" * 40}, True)
+        told = m.tell_boarded(self.github, self.state, [], {6: "b" * 40},
+                              True, {6: "left the queue"})
+        self.assertEqual(told[0]["why"], "left the queue")
+        body = self.github.writes[-1][2]["body"]
+        self.assertTrue(body.startswith(
+            "Not-a-review\n\nLeft the Merger's train: left the queue.\n\n"
+            "No longer in the Merger's trains"), body)
+
+
+class SpentTops(unittest.TestCase):
+    """agent-forge #706: ahead.json's `spent_tops`."""
+
+    WHEN = datetime.datetime(2026, 12, 3, 12, 0,
+                             tzinfo=datetime.timezone.utc)
+
+    def last(self, **more):
+        return dict({"at": "2026-12-03T11:59:00Z", "base": "a" * 40,
+                     "trains": True, "entries": [
+                         {"pr": 5, "sha": "1" * 40, "tree": "t1"},
+                         {"pr": 6, "sha": "2" * 40, "tree": "t2"},
+                         {"pr": 7, "sha": "3" * 40, "tree": "t3"}],
+                     "batch": {"size": 2}, "later": [{"size": 1}]}, **more)
+
+    def said(self, entries, base="a" * 40):
+        return {"at": "2026-12-03T12:00:00Z", "base": base,
+                "entries": entries}
+
+    def test_each_spent_top_with_its_trains_length_and_cause(self):
+        got = m.spent_tops(self.last(), self.said(
+            [{"pr": 5, "sha": "1" * 40, "tree": "t1"},
+             {"pr": 7, "sha": "4" * 40, "tree": "t4"}]),
+            [("left", "LEFT #6: left the queue")], {6: "left the queue"},
+            self.WHEN)
+        self.assertEqual(got, [
+            {"sha": "2" * 40, "tree": "t2", "size": 2, "why": "left:#6",
+             "at": "2026-12-03T12:00:00Z"},
+            {"sha": "3" * 40, "tree": "t3", "size": 1, "why": "left:#6",
+             "at": "2026-12-03T12:00:00Z"}])
+
+    def test_main_moving_and_an_unchanged_tree(self):
+        got = m.spent_tops(self.last(), self.said(
+            [{"pr": 5, "sha": "5" * 40, "tree": "t1"},
+             {"pr": 6, "sha": "6" * 40, "tree": "t2"}], base="b" * 40),
+            [("main moved", "RECUT: main moved to bbbbbbbbbb, ...")], {},
+            self.WHEN)
+        # The first train's top has the same tree: it isn't spent.
+        self.assertEqual([(t["sha"], t["why"]) for t in got],
+                         [("3" * 40, "main-moved:bbbbbbbbbb")])
+
+    def test_old_ones_are_dropped_and_others_kept(self):
+        old = [{"sha": "8" * 40, "at": "2026-12-03T10:00:00Z"},
+               {"sha": "9" * 40, "at": "2026-12-03T11:30:00Z"}]
+        got = m.spent_tops(self.last(spent_tops=old),
+                           self.said(self.last()["entries"]), [], {},
+                           self.WHEN)
+        self.assertEqual([t["sha"] for t in got], ["9" * 40])
 
 
 class ReturnedHead(unittest.TestCase):

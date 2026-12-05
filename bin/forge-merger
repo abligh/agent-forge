@@ -750,7 +750,17 @@ unless it is handed back (`TOLD-BOARDED #<pr> <sha>`, the record's
 `told_boarded`); the Merger's own updates don't repeat it. One that
 leaves the trains still open, by any road, is told once that the note
 no longer stands (`TOLD-RELEASED #<pr> <sha>`, agent-forge #700), and
-is told again when it reboards.
+is told again when it reboards. Whether told or not, a pull request
+that leaves a live train (`TRAIN-LEFT`) is told why, once, in a
+`Not-a-review` comment, "Left the Merger's train: <why>." (`TOLD-LEFT
+#<pr> <sha>`, the record's `told_left`; agent-forge #706), with the
+layers of its stack that go with it; one told it had boarded reads it
+in its release note instead, not in a second comment. What each was
+told is kept in `train-left.json` while it is open, so the same leave
+at the same head is said once. ahead.json's `spent_tops` keeps, for an
+hour, each train top a tick no longer predicts, with its train's length
+and the cause (`main-moved:<sha>`, `push:#n`, `left:#n`, `urgent` or
+`re-cut`), which forge-pr-check logs when it stops that top's run.
 
 **With `merge.test_ahead.bypass_search`, one train runs past a red
 train's search** (designs/0060; default off; with `trains: "live"`,
@@ -1229,6 +1239,11 @@ WAIT_RUNS = 6
 # merged as a train when green. The search then stays on its base; its
 # green members are cut again on the new tip when it ends.
 BYPASS_SEARCH = False
+# merge.test_ahead.urgent_spare (designs/0070): an urgent pull request
+# that waits because every train is full rides a spare train, cut on the
+# last train's top, rather than waiting for a train to land and then a
+# whole run of its own. No started train is cut again for it.
+URGENT_SPARE = False
 # The bypass train's predictions, as AHEAD_REF's are the search's.
 BYPASS_REF = "refs/agent-forge-merger/bypass/"
 # merge.test_ahead.window (designs/0056 item 4): {"floor", "grow",
@@ -1262,9 +1277,23 @@ TOLD_BOARDED_NOTE = ("Not-a-review\n\nIn the Merger's train at %s: please "
 # agent-forge #700: one told that leaves the trains unmerged, by any
 # road (TRAIN-LEFT, a hand-back, a hold), is told once that the note no
 # longer stands, so its author doesn't keep off a branch nothing rides.
-TOLD_RELEASED_NOTE = ("Not-a-review\n\nNo longer in the Merger's trains: "
+# agent-forge #706: carrying why it left (TRAIN_LEFT_REASON, or "").
+TOLD_RELEASED_NOTE = ("Not-a-review\n\n%sNo longer in the Merger's trains: "
                       "the note not to push to this branch no longer "
                       "stands, and you may push to it again.\n\n%s")
+# agent-forge #706: a pull request that leaves a live train (TRAIN-LEFT)
+# is told why once, in a Not-a-review comment, so whoever watches it
+# sees the reason for its red mark. One told it had boarded
+# (tell_boarded) is told in its release note instead. What each was told
+# is kept in TRAIN_LEFT_FILE ({pr: {head, why}}) while it is open, so
+# the same leave at the same head is never said twice.
+TRAIN_LEFT_FILE = "train-left.json"
+TRAIN_LEFT_REASON = "Left the Merger's train: %s.\n\n"
+TRAIN_LEFT_NOTE = ("Not-a-review\n\n" + TRAIN_LEFT_REASON + "%s")
+# agent-forge #706: why each train top a tick no longer predicts was
+# spent, kept in ahead.json's `spent_tops` for SPENT_TOPS_KEEP, so
+# forge-pr-check can say what a run it stops for it cost.
+SPENT_TOPS_KEEP = datetime.timedelta(hours=1)
 # merge.test_ahead.unstable_after_recuts and batches_when_unstable
 # (designs/0044, rule 5): when more than UNSTABLE_AFTER ticks in the
 # last UNSTABLE_WINDOW re-cut a batch whose top's run had started, only
@@ -1570,6 +1599,9 @@ HUNK_MAX_BYTES = 2_000_000
 UNION = ()
 # merge.hold_labels: labels that hold a pull request.
 HOLD_LABELS = ()
+# merge.only_labels: when set, only a pull request carrying one of these
+# labels is merged; every other one is held (a freeze).
+ONLY_LABELS = ()
 # checks.instances.<name>.gate: the contexts the Merger requires besides
 # checks.context, on the pull requests each instance applies to, as
 # (context, creator login, path globs or None, label or None).
@@ -1678,7 +1710,7 @@ def configure(project):
     global YIELD_CAP, YIELD_IGNORES_CONFLICTS, RIGHT_OF_WAY, ROW_AFTER
     global ROW_FOR, CODE_OWNERS, CHANGERS, EARLY_CONFLICTS, URGENT_LABEL
     global KEEP_LABEL, MERGER_NEXT_LABEL
-    global STACKS, STACK_MAX_RUN, STACK_WAIT, RESOLVE, HOLD_LABELS, BLOCKED_BY
+    global STACKS, STACK_MAX_RUN, STACK_WAIT, RESOLVE, HOLD_LABELS, ONLY_LABELS, BLOCKED_BY
     global UNION, RESOLVE_SLOTS, RESOLVE_SLOT_MINUTES, RESOLVE_SLOT_ON
     global SAID_AUTHOR, SAID_APPROVALS, UPDATE_ONCE, CI_NEVER_STARTED
     global AHEAD_BLOCKED_BY
@@ -1692,7 +1724,7 @@ def configure(project):
     global RERUN_LABEL, TRAINS, TRAINS_WITHIN, GATED, OWN_HEAD_GREEN
     global TRAIN_MERGE, TRAIN_BRANCH, STALL_RUN_FACTOR, LAYERS_OWN_GREEN
     global AREA_GENERAL
-    global LEFT_TOP_COVERS, BYPASS_SEARCH
+    global LEFT_TOP_COVERS, BYPASS_SEARCH, URGENT_SPARE
     global OWN_GREEN_TO_BOARD, APPROVAL
     global GATE_TIER, HEAD_CONTEXT, STEP_TIERS, GREENS_FILE
     global TRAIN_GATED, TOPS_BRANCH, TRAIN_WAIT
@@ -1781,6 +1813,7 @@ def configure(project):
     TRAIN_MERGE = (ahead or {}).get("train_merge") is True
     LEFT_TOP_COVERS = (ahead or {}).get("left_top_covers") is not False
     BYPASS_SEARCH = (ahead or {}).get("bypass_search") is True
+    URGENT_SPARE = (ahead or {}).get("urgent_spare") is True
     LAYERS_OWN_GREEN = (ahead or {}).get("layers_need_own_green") \
         is not False
     OWN_GREEN_TO_BOARD = (ahead or {}).get("own_green_to_board") \
@@ -1851,6 +1884,7 @@ def configure(project):
                      "check": tuple(rule["check"])}
                     for rule in rules)
     HOLD_LABELS = tuple(merge.get("hold_labels", ()))
+    ONLY_LABELS = tuple(merge.get("only_labels", ()))
     BLOCKED_BY = merge.get("blocked_by", "body")
     said = merge.get("said_since") or {}
     SAID_AUTHOR = said.get("author", False) is True
@@ -2193,6 +2227,9 @@ def eligible(pr, open_numbers, now=None, stacked=None, any_base=False):
     for label in HOLD_LABELS:
         if label in label_names(pr):
             return None, "labelled %s" % label
+    if ONLY_LABELS and not set(ONLY_LABELS) & set(label_names(pr)):
+        return None, "merging only pull requests labelled %s" % \
+            " or ".join(ONLY_LABELS)
     approval = approval_of(pr)
     if approval is None:
         return None, "no Reviewer approval"
@@ -3410,17 +3447,108 @@ def parse_pages(text):
     raise ValueError("%d JSON documents that are not all arrays" % len(docs))
 
 
-class GitHub:
-    """`gh api` with a token, as one place tests replace."""
+# agent-forge #736: a head's statuses, read again each tick, as
+# conditional requests: GitHub answers 304 for an unchanged list, and a
+# 304 doesn't count against the installation's hourly calls. Kept in the
+# state dir as {path: {"etag", "value", "used"}}, an entry dropped once
+# unused for ETAG_KEEP.
+ETAG_FILE = "status-etags.json"
+ETAG_KEEP = datetime.timedelta(hours=6)
+_STATUSES = re.compile(r"/commits/[0-9a-f]{40}/statuses\?")
+_HTTP = re.compile(r"^HTTP/\S+ (\d{3})", re.M)
 
-    def __init__(self, token, run=sh):
+
+def load_etags(state_dir):
+    """The status ETag cache (ETAG_FILE), or {} if there is none."""
+    try:
+        with open(os.path.join(state_dir, ETAG_FILE)) as handle:
+            got = json.load(handle)
+    except (OSError, ValueError):
+        return {}
+    return got if isinstance(got, dict) else {}
+
+
+def save_etags(state_dir, etags, when):
+    """Write the cache back, less entries unused for ETAG_KEEP. Never
+    raises: a cache that can't be written costs calls, nothing else."""
+    kept = {}
+    for path, entry in etags.items():
+        try:
+            if when - parse_time(entry["used"]) <= ETAG_KEEP:
+                kept[path] = entry
+        except (KeyError, TypeError, ValueError):
+            continue
+    try:
+        fd, tmp = tempfile.mkstemp(dir=state_dir, prefix=".etags.")
+        with os.fdopen(fd, "w") as handle:
+            json.dump(kept, handle, separators=(",", ":"))
+        os.replace(tmp, os.path.join(state_dir, ETAG_FILE))
+    except OSError:
+        pass
+
+
+def is_statuses(args):
+    """Whether `args` (`gh api` arguments) are `status_path`'s."""
+    return len(args) == 2 and args[0] == "--paginate" \
+        and bool(_STATUSES.search(args[1]))
+
+
+class GitHub:
+    """`gh api` with a token, as one place tests replace. With `etags`
+    (load_etags' dict), a head's statuses are asked for conditionally
+    (agent-forge #736)."""
+
+    def __init__(self, token, run=sh, etags=None):
         self.env = dict(os.environ, GH_TOKEN=token)
         self.run = run
         self.fetched = {}
+        self.etags = etags
+
+    def conditional(self, args):
+        """`api(*args)` for `status_path`'s arguments, asked with the
+        cached ETag: on 304 the cached list, otherwise the new one,
+        cached with its ETag. A list longer than a page is read whole
+        again with --paginate, keeping the first page's ETag: statuses
+        come newest first, so an unchanged first page means an
+        unchanged list."""
+        path = args[1]
+        entry = self.etags.get(path)
+        head = ["gh", "api", "-i"]
+        if isinstance(entry, dict) and entry.get("etag"):
+            head += ["-H", "If-None-Match: %s" % entry["etag"]]
+        got = self.run(head + [path], env=self.env)
+        status = _HTTP.search(got.stdout or "")
+        now = iso(datetime.datetime.now(datetime.timezone.utc))
+        if status and status.group(1) == "304" and isinstance(entry, dict) \
+                and "value" in entry:
+            entry["used"] = now
+            return entry["value"]
+        if got.returncode != 0:
+            raise RuntimeError("gh api %s: %s" % (path, got.stderr.strip()))
+        text = got.stdout or ""
+        split = re.search(r"\r?\n\r?\n", text)
+        headers, body = (text[:split.start()], text[split.end():]) \
+            if split else ("", text)
+        etag = re.search(r"^etag:\s*(.+?)\s*$", headers, re.M | re.I)
+        link = re.search(r"^link:.*rel=\"next\"", headers, re.M | re.I)
+        if link:
+            full = self.run(["gh", "api"] + list(args), env=self.env)
+            if full.returncode != 0:
+                raise RuntimeError("gh api %s: %s"
+                                   % (path, full.stderr.strip()))
+            value = parse_pages(full.stdout)
+        else:
+            value = parse_pages(body)
+        if etag:
+            self.etags[path] = {"etag": etag.group(1), "value": value,
+                                "used": now}
+        return value
 
     def api(self, *args):
         if args in self.fetched:
             return self.fetched.pop(args)
+        if self.etags is not None and is_statuses(args):
+            return self.conditional(args)
         got = self.run(["gh", "api"] + list(args), env=self.env)
         if got.returncode != 0:
             raise RuntimeError("gh api %s: %s" % (args[0], got.stderr.strip()))
@@ -3442,11 +3570,21 @@ class GitHub:
             return
 
         def get(path):
+            if self.etags is not None and is_statuses(path):
+                try:
+                    return path, self.conditional(path)
+                except (RuntimeError, ValueError):
+                    return path, None
             got = self.run(["gh", "api"] + list(path), env=self.env)
             return path, got
 
         with concurrent.futures.ThreadPoolExecutor(workers) as pool:
             for path, got in pool.map(get, paths):
+                if got is None:
+                    continue
+                if self.etags is not None and is_statuses(path):
+                    self.fetched[path] = got
+                    continue
                 if got.returncode == 0:
                     try:
                         self.fetched[path] = parse_pages(got.stdout)
@@ -6735,7 +6873,7 @@ def cut_trains(repo, main_tip, carriages, last, heads, open_numbers,
                trains=None, red=frozenset(), restacks=None, run=sh,
                files=None, note=None, force_merges=True, started=None,
                acting=None, length=None, unreviewed=frozenset(),
-               live_main=None, scoped=None):
+               live_main=None, scoped=None, spare=False):
     """designs/0047: (entries, sizes, events) for the trains this tick,
     end to end from `main_tip`: the predictions as `predict_ahead` makes
     them, each with `train` (its train's place) and `carriage` (its
@@ -6799,7 +6937,16 @@ def cut_trains(repo, main_tip, carriages, last, heads, open_numbers,
     `scoped(pr)` (designs/0057 §5), when given, says whether `pr` is in
     the scope of an instance that checks trains (`train_scope`): each
     new train's carriages are then ordered with those that have no such
-    member first (`out_of_scope_first`)."""
+    member first (`out_of_scope_first`).
+
+    4. With `spare` (merge.test_ahead.urgent_spare, designs/0070), when
+       every train is full and urgent pull requests still wait for one,
+       they ride one more train, a spare, cut on the last train's top
+       (their stacks with them, in the queue's order; those that rode it
+       last time first, so its run isn't spent by a newcomer). It is no
+       train that counts against `trains`, and no train is cut again
+       for it. Its place is `note["spare"]`. When a train ahead lands,
+       it is the last of the trains `last` cut and is kept as any is."""
     trains = AHEAD_BATCHES if trains is None else trains
     # designs/0056 item 4: new trains are cut at `length` (the window),
     # AHEAD_BATCH without one; trains already cut keep theirs.
@@ -6872,7 +7019,20 @@ def cut_trains(repo, main_tip, carriages, last, heads, open_numbers,
         and e.get("on") is not None}
     for e in (e for t in prior for c in t for e in c):
         was[e.get("pr")], before = before, e.get("sha")
-    for k, train in enumerate(prior[:trains]):
+    # designs/0070: the spare train `last` cut, while every train is
+    # still ahead of it. Once one has landed it is within `trains`, and
+    # kept below as an ordinary train.
+    spare_was = [e.get("pr") for c in prior[trains] for e in c] \
+        if spare and len(prior) > trains else []
+    kept_n = trains
+    if spare_was and any(all(e.get("pr") not in by_number
+                             and e.get("pr") not in open_numbers
+                             for c in t for e in c)
+                         for t in prior[:trains]):
+        # A train ahead has landed: the spare is a train like any, and
+        # its run is kept, as a train's is.
+        kept_n, spare_was = trains + 1, []
+    for k, train in enumerate(prior[:kept_n]):
         start, departed = len(entries), 0
         for carriage in train:
             # What leaves takes the layers on it with it, and only them:
@@ -6931,6 +7091,10 @@ def cut_trains(repo, main_tip, carriages, last, heads, open_numbers,
                     events.append(("left", "LEFT #%d: its resolution "
                                    "waits for its review, and it would "
                                    "head the first train" % n))
+                    if note is not None:
+                        note.setdefault("left", []).append(
+                            [n, "its resolution waits for its review, "
+                             "and it would head the first train", []])
                     gone.add(n)
                     continue
                 if why is None and entry is None:
@@ -6939,6 +7103,10 @@ def cut_trains(repo, main_tip, carriages, last, heads, open_numbers,
                     if entry is None:
                         why = "no longer merges cleanly onto train %d's " \
                             "base" % (k + 1)
+                        if (last or {}).get("base") not in (None, main_tip):
+                            # agent-forge #706: say what moved under it.
+                            why += " after %s moved to %s" % (
+                                MAIN, main_tip[:10])
                 if why is not None:
                     later = carriage[carriage.index(e) + 1:]
                     above = [x.get("pr") for x in later
@@ -6948,6 +7116,9 @@ def cut_trains(repo, main_tip, carriages, last, heads, open_numbers,
                         n, why, "; its stack's layers %s leave with it"
                         % ", ".join("#%d" % a for a in above)
                         if above else "")))
+                    if note is not None:
+                        # agent-forge #706: why, for the pull request.
+                        note.setdefault("left", []).append([n, why, above])
                     gone.update([n] + above)
                     departed += 1
                     continue
@@ -7084,6 +7255,10 @@ def cut_trains(repo, main_tip, carriages, last, heads, open_numbers,
                                    left[0], "; also held back: %s" % ", ".join(
                                        "#%d" % n for n in left[1:])
                                    if left[1:] else "")))
+                if note is not None:
+                    note.setdefault("left", []).append(
+                        [left[0], "won't board with the layers below it, "
+                         "which go without it", left[1:]])
             entries += made
             used.update(e["pr"] for e in made)
             touched |= changed
@@ -7104,6 +7279,24 @@ def cut_trains(repo, main_tip, carriages, last, heads, open_numbers,
             parent, graph = entries[-1]["sha"], entries[-1].get("graph")
         sizes.append(len(entries) - start)
         cut.append(entries[start:])
+    if spare and trains and len(sizes) >= trains:
+        made = spare_train(repo, parent, graph, carriages, used, behind,
+                           waits, red, unreviewed, acting, spare_was,
+                           length, len(sizes), restacks, run)
+        if made:
+            if note is not None:
+                note["spare"] = len(sizes)
+            numbers = [e["pr"] for e in made]
+            if numbers != spare_was:
+                events.append(("spare", "SPARE %d: %s; every train is "
+                               "full, so it rides a spare train on train "
+                               "%d's top" % (
+                                   len(sizes) + 1, " ".join(
+                                       "#%d" % n for n in numbers),
+                                   len(sizes))))
+            entries += made
+            used.update(numbers)
+            sizes.append(len(made))
     if note is not None:
         boarded = {e["pr"] for e in entries}
         for n in by_number:
@@ -7115,6 +7308,53 @@ def cut_trains(repo, main_tip, carriages, last, heads, open_numbers,
             train[0]["train"] + 1, " ".join(
                 "#%d" % e["pr"] for e in train))))
     return entries, sizes, events
+
+
+def spare_train(repo, parent, graph, carriages, used, behind, waits, red,
+                unreviewed, acting, was, length, place, restacks=None,
+                run=sh):
+    """designs/0070: the entries of a spare train cut on `parent` (the
+    last train's top, `graph` its history, as `predict_one` takes it),
+    at train `place`: the urgent carriages of `carriages` (the queue's,
+    in its order) none of whose members boarded (`used`) or waits for
+    anything but room in a train (`waits`, `behind`), none red, none whose
+    resolution waits for its review, nor the one the Merger acts on.
+    Those in `was` (last time's spare) go first, in its order. A layer
+    that won't merge stays behind with the layers on it, as in a train.
+    Carriages are added up to `length`; a longer stack goes alone."""
+    order = {n: k for k, n in enumerate(was)}
+    pool = [c for c in carriages if c and urgent(c[0])]
+    pool.sort(key=lambda c: (c[0]["number"] not in order,
+                             order.get(c[0]["number"], 0)))
+    made, top, top_graph = [], parent, graph
+    for carriage in pool:
+        numbers = {pr["number"] for pr in carriage}
+        members = [pr for pr in carriage if pr["number"] not in used]
+        if not members or numbers & (set(behind) | set(red)
+                                     | set(unreviewed)) \
+                or acting in numbers or not str(waits.get(
+                    members[0]["number"], "no room")).startswith(
+                    ("no room", "touches a file")):
+            # Only one that waits for room rides: any other wait (a
+            # conflict, its review) is its own, and a spare won't end it.
+            continue
+        if made and len(made) + len(members) > length:
+            break
+        bases = carriage_bases(carriage)
+        failing = set()
+        for pr in members:
+            if pr["number"] in failing:
+                continue
+            entry, _failed = predict_one(repo, top, pr, restacks, run,
+                                         top_graph)
+            if entry is None:
+                failing |= {pr["number"]} | stacked_on(pr["number"], bases)
+                continue
+            entry.update(train=place, carriage=members[0]["number"],
+                         on=bases.get(pr["number"]))
+            made.append(entry)
+            top, top_graph = entry["sha"], entry.get("graph")
+    return made
 
 
 def out_of_scope_first(repo, base, graph, made, by_number, scoped,
@@ -7830,7 +8070,7 @@ def trains_gone(last, open_numbers):
     return whole
 
 
-def train_batches(entries, sizes, verdict, fold=None):
+def train_batches(entries, sizes, verdict, fold=None, spare=None):
     """designs/0047: (size, red, later) for trains as `batch_size` and
     `later_batches` give them for batches: the first train's size, that
     size again when its top is red (else None), and the trains after it
@@ -7841,7 +8081,8 @@ def train_batches(entries, sizes, verdict, fold=None):
     whatever their own tops say. `fold(n)`, when given, says whether the
     first `n` entries may be folded so (designs/0057: not while one of
     them waits for an instance's verdict on its own train's top, which
-    folding would take away)."""
+    folding would take away). `spare`, the place in `sizes` of a spare
+    train (designs/0070), marks it `"spare": true` in `later`."""
     if not sizes or sizes[0] > len(entries):
         # Fixed trains longer than what is left (a member handed back
         # since they were cut): none of them holds; the next cut says.
@@ -7862,12 +8103,14 @@ def train_batches(entries, sizes, verdict, fold=None):
             size, first = at, k + 1
     red = size if verdict(entries[size - 1]["tree"]) is False else None
     later, at = [], size
-    for n in sizes[first:] if red is None else ():
+    for k, n in enumerate(sizes[first:] if red is None else (), first):
         if at + n > len(entries):
             break
         later.append({"size": n, "trees": [e["tree"] for e in
                                            entries[at:at + n]],
                       "fixed": True})
+        if spare is not None and k == spare:
+            later[-1]["spare"] = True
         if verdict(entries[at + n - 1]["tree"]) is False:
             break
         at += n
@@ -10198,7 +10441,7 @@ def tell_waited(github, expired, live):
     return told
 
 
-def tell_boarded(github, state_dir, entries, heads, live):
+def tell_boarded(github, state_dir, entries, heads, live, reasons=None):
     """merge.test_ahead.tell_boarded (agent-forge #286): [{pr, head,
     result}] for each pull request in `entries` (this tick's live
     trains) not yet told since it boarded; when `live`,
@@ -10207,7 +10450,9 @@ def tell_boarded(github, state_dir, entries, heads, live):
     still open, that the note no longer stands (TOLD_RELEASED_NOTE,
     agent-forge #700; an item with "released"), and forgotten, so it is
     told again if it reboards. `heads` are the open pull requests' heads by
-    number."""
+    number. `reasons` ({pr: why}, agent-forge #706) are why those that
+    left a train this tick left it: a release carries its reason (and
+    the item its `why`), so it is told in one comment, not two."""
     path = os.path.join(state_dir, TOLD_BOARDED_FILE)
     told_before = load_json(path, {})
     riding = []
@@ -10223,10 +10468,15 @@ def tell_boarded(github, state_dir, entries, heads, live):
         if number in riding or number not in heads:
             continue
         item = {"pr": number, "head": heads[number][:10], "released": True}
+        reason = (reasons or {}).get(number)
+        if reason:
+            item["why"] = reason
         if live:
             ok, why = github.write(
                 "POST", "repos/%s/issues/%d/comments" % (REPO_SLUG, number),
-                body=TOLD_RELEASED_NOTE % SIGNATURE)
+                body=TOLD_RELEASED_NOTE % (
+                    TRAIN_LEFT_REASON % reason if reason else "",
+                    SIGNATURE))
             item["result"] = "done" if ok else "refused: " + why
             if not ok:
                 kept[key] = told_before[key]
@@ -10247,6 +10497,127 @@ def tell_boarded(github, state_dir, entries, heads, live):
     if live and kept != told_before:
         save_json(path, kept)
     return told
+
+
+# agent-forge #706: leaves a pull request already hears about another
+# way, so no reason comment is posted for them: one that left the queue
+# (a hand-back, a lost approval or a hold says so itself) and one the
+# Merger updated (its own update notice says so).
+QUIET_LEAVES = ("left the queue", "updated by the Merger to ")
+
+
+def left_reasons(left):
+    """agent-forge #706: {pr: why} for `left`, cut_trains'
+    `note["left"]` ([pr, why, [layers that went with it]]): each that
+    left a train this tick, and each layer that went with it, said as
+    stacked on the one that left. Leaves in QUIET_LEAVES are left out,
+    with their layers."""
+    reasons = {}
+    for number, why, layers in left or ():
+        if why.startswith(QUIET_LEAVES):
+            continue
+        reasons.setdefault(number, why)
+        for layer in layers:
+            reasons.setdefault(layer, "it is stacked on #%d, which left: %s"
+                               % (number, why))
+    return reasons
+
+
+def tell_left(github, state_dir, reasons, heads, live, skip=()):
+    """agent-forge #706: [{pr, head, why, result}] for each open pull
+    request in `reasons` ({pr: why}, `left_reasons`) not told this very
+    leave before; when `live`, TRAIN_LEFT_NOTE is posted on it and
+    TRAIN_LEFT_FILE records its head and why, so the next tick, or the
+    same leave again, says nothing. Those in `skip` (released this
+    tick by `tell_boarded`, whose note carries the reason) are left
+    out. Entries for pull requests no longer open are forgotten. `heads`
+    are the open pull requests' heads by number."""
+    path = os.path.join(state_dir, TRAIN_LEFT_FILE)
+    before = load_json(path, {})
+    if not isinstance(before, dict):
+        before = {}
+    kept = {key: value for key, value in before.items()
+            if key.isdigit() and int(key) in heads}
+    told = []
+    for number in sorted(reasons):
+        why = reasons[number]
+        if number in skip or number not in heads:
+            continue
+        head = heads[number]
+        if kept.get(str(number)) == {"head": head, "why": why}:
+            continue
+        item = {"pr": number, "head": head[:10], "why": why}
+        if live:
+            ok, refused = github.write(
+                "POST", "repos/%s/issues/%d/comments" % (REPO_SLUG, number),
+                body=TRAIN_LEFT_NOTE % (why, SIGNATURE))
+            item["result"] = "done" if ok else "refused: " + refused
+            if ok:
+                kept[str(number)] = {"head": head, "why": why}
+        told.append(item)
+    if live and kept != before:
+        if kept:
+            save_json(path, kept)
+        elif os.path.exists(path):
+            os.remove(path)
+    return told
+
+
+def spent_tops(last, said, events, reasons, when):
+    """agent-forge #706: ahead.json's `spent_tops` for `said` (this
+    tick's ahead.json, before it is written): `last`'s (ahead.json)
+    `spent_tops` younger than SPENT_TOPS_KEEP, and each top of a train or
+    batch `last` predicted that `said` predicts no more (its commit and
+    tree in none of its entries, nor its `left_top`), as {sha, tree,
+    size, why, at}: `size` is that train's members, and `why` the cause,
+    a word forge-pr-check logs, from this tick's `events` (cut_trains')
+    and `reasons` (`left_reasons`): `main-moved:<sha>`, `push:#n` or
+    `left:#n` (a member up to that top left; `push` when it was pushed
+    to), `urgent`, or `re-cut` when neither says."""
+    kept = []
+    for item in (last or {}).get("spent_tops") or ():
+        try:
+            if when - parse_time(item["at"]) < SPENT_TOPS_KEEP:
+                kept.append(item)
+        except (KeyError, TypeError, ValueError, AttributeError):
+            continue
+    old = (last or {}).get("entries")
+    if not isinstance(old, list):
+        return kept
+    sizes = [b.get("size") for b in [(last or {}).get("batch") or {}]
+             + list((last or {}).get("later") or ()) if isinstance(b, dict)]
+    new = list(said.get("entries") or ()) + [said.get("left_top") or {}]
+    shas = {e.get("sha") for e in new} - {None}
+    trees = {e.get("tree") for e in new} - {None}
+    known = {item.get("sha") for item in kept}
+    causes = [c for c, _ in events or ()]
+    moved = next((line for c, line in events or () if c == "main moved"),
+                 None)
+    at = 0
+    for size in sizes:
+        if not isinstance(size, int) or isinstance(size, bool) \
+                or size < 1 or at + size > len(old):
+            break
+        upto = [e for e in old[:at + size] if isinstance(e, dict)]
+        at += size
+        top = upto[-1] if upto else {}
+        if not top.get("sha") or top.get("sha") in shas \
+                or top.get("tree") in trees or top["sha"] in known:
+            continue
+        left = [e.get("pr") for e in upto if e.get("pr") in reasons]
+        if moved is not None:
+            why = "main-moved:%s" % said.get("base", "")[:10]
+        elif left:
+            why = "%s:#%d" % ("push" if " mid-train" in reasons[left[0]]
+                              else "left", left[0])
+        elif "urgent" in causes:
+            why = "urgent"
+        else:
+            why = "re-cut"
+        kept.append({"sha": top["sha"], "tree": top.get("tree"),
+                     "size": size, "why": why, "at": said["at"]})
+        known.add(top["sha"])
+    return kept
 
 
 def save_stack(state_dir, stack):
@@ -12304,7 +12675,7 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
                 unreviewed=frozenset(UNREVIEWED), live_main=main_tip,
                 scoped=(lambda pr: bool(train_scope(
                     repo, pr, main_tip, gated_files, run)))
-                if TRAIN_GATED else None)
+                if TRAIN_GATED else None, spare=URGENT_SPARE)
             files, note = {}, {}
             red_top = False
             if TELL_BOARDED and TRAINS == "live" and not searching \
@@ -12323,18 +12694,33 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
                 # designs/0047: trains, cut once and kept.
                 entries, sizes, events = cut(trains_before(last))
                 write_ahead_refs(repo, entries, run)
+                open_heads = {pr["number"]: pr["headRefOid"] for pr in prs}
+                reasons = left_reasons(note.get("left"))
+                released = set()
                 if TELL_BOARDED:
                     told = tell_boarded(
-                        github, state_dir, entries,
-                        {pr["number"]: pr["headRefOid"] for pr in prs}, live)
+                        github, state_dir, entries, open_heads, live,
+                        reasons)
                     if told:
                         record["told_boarded"] = told
                     for item in told:
+                        if item.get("released"):
+                            released.add(item["pr"])
                         out("%s #%d %s%s" % (
                             "TOLD-RELEASED" if item.get("released")
                             else "TOLD-BOARDED", item["pr"], item["head"],
                             "" if item.get("result", "done") == "done"
                             else ": " + item["result"]))
+                # agent-forge #706: why each that left its train left.
+                told = tell_left(github, state_dir, reasons, open_heads,
+                                 live, released)
+                if told:
+                    record["told_left"] = told
+                for item in told:
+                    out("TOLD-LEFT #%d %s%s" % (
+                        item["pr"], item["head"],
+                        "" if item.get("result", "done") == "done"
+                        else ": " + item["result"]))
                 if live and (RESOLVE or UNION):
                     record["decisions"] += resolve_ahead(
                         repo, state_dir, ahead_queue + instance_held,
@@ -12416,6 +12802,9 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
                 if note.get("urgent_cut"):
                     said_ahead["urgent_cut"] = note["urgent_cut"]
                 record["trains"] = train_lists(entries, sizes)
+                if note.get("spare") is not None:
+                    # designs/0070: the last of them is a spare train.
+                    record["spare"] = True
                 if note.get("waits"):
                     # Why each that didn't board waits (2026-11-12: four
                     # waited an hour, and nothing said why).
@@ -12574,7 +12963,7 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
                 size, red, later = train_batches(
                     entries, sizes, verdict, instance_fold(
                         repo, entries, prs, main_tip, gated_files, run)
-                    if TRAIN_GATED else None) \
+                    if TRAIN_GATED else None, note.get("spare")) \
                     if sizes is not None else batch_size(
                         entries, (last or {}).get("batch"), verdict,
                         (last or {}).get("later") or (), urgents) + (None,)
@@ -12636,6 +13025,11 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
                     if n in by_pr else ())
                     if TRAIN_GATED and sizes and not searching else [])
                     + ([probe] if probe else []), github, out, run)
+            # agent-forge #706: why each top no longer predicted was spent.
+            spent_now = spent_tops(last, said_ahead, events,
+                                   left_reasons(note.get("left")), when)
+            if spent_now:
+                said_ahead["spent_tops"] = spent_now
             save_json(os.path.join(state_dir, AHEAD_FILE), said_ahead)
     if live and TEST_AHEAD and AHEAD_BATCH > 1:
         # designs/0035 part 3: each batch's outcome.
@@ -13180,8 +13574,10 @@ def main(argv=None, run=sh, out=print, environ=None, mint=mint,
         try:
             # After a merge, the next pull request is taken at once
             # rather than on the next event or cron tick.
+            etags = load_etags(state_dir)
             for _ in range(TICKS_PER_RUN):
-                record = tick(repo, state_dir, GitHub(token, run), run,
+                record = tick(repo, state_dir, GitHub(token, run, etags),
+                              run,
                               out, live=not args.dry_run, send=send,
                               **({"check_state": check_state}
                                  if check_state is not None else {}))
@@ -13190,6 +13586,10 @@ def main(argv=None, run=sh, out=print, environ=None, mint=mint,
         except (RuntimeError, KeyError, TypeError, ValueError) as err:
             out("FAILED: %s" % err)
             return 2
+        finally:
+            if "etags" in locals():
+                save_etags(state_dir, etags,
+                           datetime.datetime.now(datetime.timezone.utc))
     return 2 if "stalled" in (record or {}) else 0
 
 

@@ -138,7 +138,7 @@ MERGE = {"merger": str, "ci_workflow": str, "gate": list,
          "yield_cap": int, "yield_ignores_conflicts": bool,
          "right_of_way": dict, "code_owners": bool,
          "early_conflicts": bool, "stacks": dict, "resolve": (list, dict),
-         "hold_labels": list, "blocked_by": str, "said_since": dict,
+         "hold_labels": list, "only_labels": list, "blocked_by": str, "said_since": dict,
          "update_once": bool, "ci_never_started": int,
          "queued_stall_minutes": int, "read_as": str, "age_first": dict,
          "hand_back_once_per_head": bool, "own_head_green": bool,
@@ -190,6 +190,7 @@ TEST_AHEAD = {"depth": int, "max_age_hours": int, "spare_slots_only": bool,
               "own_green_to_board": bool, "left_top_covers": bool,
               "search_cuts": int, "window": dict,
               "bypass_search": bool, "wait_runs": int,
+              "urgent_spare": bool,
               "blocked_by": bool}
 TRAINS = ("dry-run", "live", "off")
 # agent-forge #454: the most prefixes a red batch's search runs at once.
@@ -231,7 +232,12 @@ CHECKS = {"context": str, "poster": str, "steps": list, "caches": dict,
           "gate": bool, "flake_issue": dict, "order": str, "quick": dict,
           "main_paths": bool, "reviewed_heads": (bool, dict),
           "tier": str, "train_wait_minutes": int, "helpers": dict,
-          "merge_only": dict, "write_refused_alert": dict}
+          "merge_only": dict, "lower_layers_first": bool,
+          "write_refused_alert": dict, "publish_results": dict}
+# checks.publish_results (designs/0071): which of a red run's result
+# files are published, as globs relative to its results directory, and
+# the caps on a run's and on one file's bytes.
+PUBLISH_RESULTS = {"files": list, "max_bytes": str, "file_max_bytes": str}
 # checks.helpers (designs/0066): helper hosts that run heads from the
 # home host's queue. `hosts` maps a hostname to its own resources.
 HELPERS = {"lease_minutes": int, "renew_minutes": int, "toolchain": list,
@@ -313,11 +319,12 @@ INSTANCE_INHERITED = ("slots", "memory_max", "cpu_weight", "cpu_quota",
                       "side_by_side", "warm", "approved_first", "order",
                       "write_refused_alert")
 INSTANCE_BLOCK_ONLY = ("depends", "tracer", "depends_minutes", "fast_lane",
-                       "reuse", "fresh", "main", "main_red_issue")
+                       "reuse", "fresh", "main", "main_red_issue",
+                       "publish_results")
 INSTANCE_CHECKS_ONLY = ("first_authors", "merger_first",
                         "merger_cpu_weight", "main_cpu_weight",
                         "docker_slices", "flake_issue", "quick",
-                        "merge_only")
+                        "merge_only", "lower_layers_first")
 # And from the block alone, never `checks`: a context the Merger requires
 # can't leave heads unrun (designs/0034). `gate`: the Merger also waits
 # for the instance's context on the pull requests it applies to.
@@ -410,7 +417,9 @@ RED_FIRST = ("fallback_hours", "everyone")
 NIGHTLY_WAKE = {"label": str}
 RECEIVER = {"address": str, "port": int, "path": str, "secret_file": str,
             "max_body": int, "ticks": dict, "actions": dict,
-            "route": list, "run_timeout": int}
+            "route": list, "run_timeout": int,
+            # forge-receiver-sweep's (#729).
+            "hook_id": int, "sweep_pages": int, "sweep_as": str}
 # The webhook events forge-receiver reads; `receiver.ticks` keys are
 # these. bin/forge-receiver says when each one gives a tool work.
 RECEIVER_EVENTS = ("issues", "issue_comment", "pull_request",
@@ -1042,6 +1051,13 @@ def check(data):
     if isinstance(checks.get("instances"), dict):
         _check_instances(checks["instances"], data, problems)
     _check_receiver(data.get("receiver", {}), problems)
+    receiver = data.get("receiver")
+    sweep_as = receiver.get("sweep_as") if isinstance(receiver, dict) \
+        else None
+    if isinstance(sweep_as, str) and sweep_as not in data.get("machinery",
+                                                              {}):
+        problems.append("receiver.sweep_as %r is not in machinery"
+                        % sweep_as)
     closing = data.get("closing_keywords", {})
     if _fields("closing_keywords", closing, CLOSING_KEYWORDS, problems):
         for key in CLOSING_KEYWORDS:
@@ -1236,6 +1252,10 @@ def _check_merge_0026(merge, data, problems):
     if isinstance(labels, list) and not all(
             isinstance(l, str) and l.strip() for l in labels):
         problems.append("merge.hold_labels must be a list of label names")
+    labels = merge.get("only_labels")
+    if isinstance(labels, list) and not all(
+            isinstance(l, str) and l.strip() for l in labels):
+        problems.append("merge.only_labels must be a list of label names")
     if isinstance(merge.get("blocked_by"), str) and \
             merge["blocked_by"] not in BLOCKED_BY:
         problems.append("merge.blocked_by must be one of %s"
@@ -1397,6 +1417,27 @@ def _check_flake_issue(flake, data, problems, where):
                         "no step is run again, so none can flake" % where)
 
 
+def _check_publish_results(block, problems, where):
+    """checks.publish_results (designs/0071): a list of relative globs
+    that can't leave the results directory, and sizes."""
+    if not _fields(where, block, PUBLISH_RESULTS, problems):
+        return
+    files = block.get("files")
+    if not isinstance(files, list) or not files:
+        problems.append("%s.files must be a list of one glob or more" % where)
+        files = files if isinstance(files, list) else []
+    for glob in files:
+        if not isinstance(glob, str) or not glob:
+            problems.append("%s.files: %r is not a glob" % (where, glob))
+        elif glob.startswith("/") or ".." in glob.split("/"):
+            problems.append("%s.files: %r must be relative to the results "
+                            "directory, without .." % (where, glob))
+    for key in ("max_bytes", "file_max_bytes"):
+        if isinstance(block.get(key), str) and not SIZE_RE.match(block[key]):
+            problems.append("%s.%s must be a size such as 20M "
+                            "(K, M, G or T)" % (where, key))
+
+
 def _check_checks(checks, data, problems, where="checks"):
     """The `checks` section, or a block of `checks.instances`, whose
     problems then name it as `where`."""
@@ -1548,6 +1589,9 @@ def _check_checks(checks, data, problems, where="checks"):
             and not SIZE_RE.match(checks["results_max"]):
         problems.append("%s.results_max must be a size such as 64M "
                         "(K, M, G or T)" % where)
+    if isinstance(checks.get("publish_results"), dict):
+        _check_publish_results(checks["publish_results"], problems,
+                               where + ".publish_results")
     if isinstance(checks.get("tracer"), str) \
             and checks["tracer"] not in TRACERS:
         problems.append("%s.tracer must be one of %s"
@@ -2042,6 +2086,12 @@ def _check_test_ahead(ahead, checks, problems):
             problems.append("%s.bypass_search needs hand_back_red_suspect: "
                             "a search it ends early hands back the one "
                             "found red" % where)
+    if ahead.get("urgent_spare") is True:
+        # designs/0070: a spare train rides behind live trains (`ahead`
+        # is as it applies, defaults included).
+        if ahead.get("trains") != "live":
+            problems.append("%s.urgent_spare needs trains \"live\": the "
+                            "spare train rides behind the trains" % where)
     if _is(ahead.get("later_first"), int) and ahead["later_first"] < 0:
         problems.append("%s.later_first must be at least 0" % where)
     if _is(ahead.get("wait_runs"), int) and ahead["wait_runs"] < 1:
@@ -2508,6 +2558,10 @@ def _check_receiver(receiver, problems):
     run_timeout = receiver.get("run_timeout")
     if _is(run_timeout, int) and run_timeout < 1:
         problems.append("receiver.run_timeout must be at least 1")
+    for key in ("hook_id", "sweep_pages"):
+        value = receiver.get(key)
+        if _is(value, int) and value < 1:
+            problems.append("receiver.%s must be at least 1" % key)
     for event, tools in receiver.get("ticks", {}).items():
         where = "receiver.ticks.%s" % event
         if event.startswith("_"):

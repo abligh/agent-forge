@@ -129,17 +129,28 @@ GitHub when the configuration names the repository):
     train's own merge, else on its own), the **culprit** by a
     hand-back with `suspect: true` (found red on its own by the
     search), **left** by any other hand-back or by dropping out of the
-    trains without boarding another (its hold, if any, says why),
+    trains without boarding another (the record's `told_left`, the
+    Merger's `TRAIN-LEFT` reason, says why, else its hold, if any): a
+    member that left is never shown as a red test,
     **re-cut** by boarding a train cut later (the record's
     `train_events` say why), and **still in the train** otherwise;
+  * the train's tops are the runs of its members' predictions started
+    while each was in it; a run of one that left or boarded a later
+    train after that is the other train's. A top's run during which a
+    member left (or was re-cut) is *spent*: its tree held that member
+    and is predicted no more, so it is not the train's red, whether it
+    was stopped or went on to a red verdict ("top run red …, after #n
+    left the train"). A red given before a member left still counts;
   * the train is **merged** when every member merged, **partly
-    merged** when some did, **red** when none did and its top's run was
-    red or a culprit was found, **re-cut** otherwise, and **running**
-    while it is still in the trains. A red one says whether the
-    Merger's culprit search ran in its time and who the culprit was.
+    merged** when some did, **red** when none did and a top's run that
+    was not spent was red, or a culprit was found, **re-cut**
+    otherwise, and **running** while it is still in the trains. A red
+    one says whether the Merger's culprit search ran in its time and
+    who the culprit was.
   In `flow.json` as `recent_trains` (`cut`, `end`, `minutes`, `prs`,
   `carriages`, `outcome`, `why`, `members` by number with `outcome`,
-  `why`, `at`, `tops`, `searched`).
+  `why`, `at`, `tops` (each with `spent`, the members that left
+  during it, when there were any), `searched`).
 * **Trains now**, from `merger/ahead.json`: one row per train, the
   one merging next first, drawn as a train: an engine at the front,
   then its carriages, each a box on wheels coupled to the next, and
@@ -152,11 +163,17 @@ GitHub when the configuration names the repository):
   for a slot (no run in `worker.log`); steaming, testing (the steam
   moves unless the reader asks for reduced motion); flag out and a
   green lamp, green (merging); a red lamp, red. A train cut for urgent
-  pull requests (`urgent_cut`) says so. An `ahead.json` without trains
-  is cut by its batch's and later batches' sizes, and what is left is
-  shown as predicted but in no train yet. In `flow.json` as `trains`
-  (`train`, `prs`, `carriages`, `top`, `state`, `since`, `urgent`) and
-  `ahead_at`.
+  pull requests (`urgent_cut`) says so. With
+  `merge.test_ahead.urgent_spare`
+  ([designs/0070](../designs/0070-an-urgent-pull-request-rides-a-spare-train.md)),
+  the spare train (the last of `ahead.json`'s `later` batches, marked
+  `"spare": true`) is the last row, labelled "Spare train N (urgent
+  PRs, in a free slot)"; its top, which the build check runs only in a
+  free full slot, is "waiting for a free slot" until it runs. An
+  `ahead.json` without trains is cut by its batch's and later batches'
+  sizes, and what is left is shown as predicted but in no train yet.
+  In `flow.json` as `trains` (`train`, `prs`, `carriages`, `top`,
+  `state`, `since`, `urgent`, `spare`) and `ahead_at`.
 * **Stacks now**, from the last Merger record's `stacked on #N` holds:
   each stack a tree rooted at its base (the pull request on the
   default branch), largest first, with its layers, depth, and where

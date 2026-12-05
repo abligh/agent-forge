@@ -467,6 +467,7 @@ why merging is slow when it is.
 | Slow jobs queued, with a message when done | [forge-queue](tools/forge-queue.md), `queue` |
 | A second build host (another OS) | [`checks.instances`](config.md#checksinstances) |
 | Your own rules for whose turn an item is | [router.md](router.md), `router.rules` |
+| Reviewers' armed approvals and `labels.armed` kept together | [forge-arm](tools/forge-arm.md) |
 | Decisions and design approvals checked | [forge-decision](tools/forge-decision.md), [forge-approval-scope](tools/forge-approval-scope.md) |
 | Markdown checked in CI | [forge-doc-format](tools/forge-doc-format.md), [forge-doc-width](tools/forge-doc-width.md), [forge-doc-links](tools/forge-doc-links.md) |
 | Issues closed only by the pull request meant to | [forge-closing-keywords](tools/forge-closing-keywords.md) as a `merge.gate` |

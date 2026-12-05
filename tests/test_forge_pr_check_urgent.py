@@ -92,7 +92,7 @@ class UrgentHeads(unittest.TestCase):
             SHA_A, REPO, LEAD, json.dumps([URGENT, "bug"]))
         run = FakeRun((is_pulls, done([], 0, text)))
         self.assertEqual(pc.open_heads("t", run),
-                         [(7, SHA_A, REPO, False, LEAD, [URGENT, "bug"])])
+                         [(7, SHA_A, REPO, False, LEAD, [URGENT, "bug"], "", "")])
 
     def test_unreadable_labels_are_none(self):
         text = "7\t%s\t%s\tfalse\t%s\tnot json\n" % (SHA_A, REPO, LEAD)

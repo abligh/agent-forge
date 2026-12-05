@@ -80,6 +80,68 @@ class CheckRefs(unittest.TestCase):
         self.assertEqual(check_refs.listed("tok", "o/r", call),
                          {"h": "c" * 40})
 
+    def test_write_files_puts_bytes_in_blobs_and_text_inline(self):
+        call = FakeCall(**{
+            "POST git/blobs": (201, {"sha": "b" * 40}),
+            "POST git/trees": (201, {"sha": "t" * 40}),
+            "POST git/commits": (201, {"sha": "c" * 40}),
+            "PATCH git/refs/forge/results/main/7": (200, {})})
+        commit, why, _ = check_refs.write_files(
+            "tok", "o/r", "refs/forge/results/main/7",
+            {"look/a.png": b"\x89PNG\x00", "manifest.json": "{}\n"},
+            "results of x on h", call)
+        self.assertEqual((commit, why), ("c" * 40, None))
+        blob = call.calls[0]
+        self.assertEqual(blob[0], "POST")
+        self.assertEqual(base64.b64decode(blob[2]["content"]),
+                         b"\x89PNG\x00")
+        self.assertEqual(blob[2]["encoding"], "base64")
+        tree = {e["path"]: e for e in call.calls[1][2]["tree"]}
+        self.assertEqual(tree["look/a.png"]["sha"], "b" * 40)
+        self.assertNotIn("content", tree["look/a.png"])
+        self.assertEqual(tree["manifest.json"]["content"], "{}\n")
+        self.assertEqual(call.calls[2][2]["message"], "results of x on h")
+        self.assertEqual(call.calls[3][1],
+                         "o/r/git/refs/forge/results/main/7")
+
+    def test_write_files_refuses_a_ref_outside_forge(self):
+        call = FakeCall()
+        commit, why, _ = check_refs.write_files(
+            "tok", "o/r", "refs/heads/main", {"a": "b"}, "m", call)
+        self.assertIsNone(commit)
+        self.assertIn("not under refs/forge/", why)
+        self.assertEqual(call.calls, [])
+
+    def test_a_refused_blob_says_which(self):
+        call = FakeCall(**{"POST git/blobs": (422, {})})
+        self.assertEqual(check_refs.write_files(
+            "tok", "o/r", "refs/forge/results/main/7", {"p.png": b"x"},
+            "m", call), (None, "blob p.png: HTTP 422", None))
+
+    def test_delete(self):
+        call = FakeCall(**{"DELETE git/refs/forge/results/main/7": (204, {})})
+        self.assertTrue(check_refs.delete(
+            "tok", "o/r", "refs/forge/results/main/7", call))
+        # Already gone counts as gone; a refusal doesn't.
+        self.assertTrue(check_refs.delete(
+            "tok", "o/r", "refs/forge/results/main/8", call))
+        call = FakeCall(**{"DELETE git/refs/forge/results/": (403, {})})
+        self.assertFalse(check_refs.delete(
+            "tok", "o/r", "refs/forge/results/main/7", call))
+        self.assertFalse(check_refs.delete("tok", "o/r", "refs/heads/x",
+                                           call))
+        self.assertEqual(len(call.calls), 1)
+
+    def test_matching(self):
+        call = FakeCall(**{"GET git/matching-refs/forge/results/": (200, [
+            {"ref": "refs/forge/results/main/7", "object": {"sha": "c" * 40}},
+            {"ref": "refs/forge/results/mac/9", "object": {"sha": "d" * 40}}])})
+        self.assertEqual(check_refs.matching(
+            "tok", "o/r", "refs/forge/results/", call),
+            {"main/7": "c" * 40, "mac/9": "d" * 40})
+        self.assertIsNone(check_refs.matching("tok", "o/r", "refs/heads/",
+                                              call))
+
 
 if __name__ == "__main__":
     unittest.main()

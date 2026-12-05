@@ -21,7 +21,11 @@ It changes nothing else. The files it reads:
   each run (its slot, and `ahead` for a Merger prediction);
 * `pr-check/verdicts.log`: how each run ended (VERDICT, MAIN-GREEN,
   MAIN-RED, STOPPED) and what was posted without a run (MATCHED,
-  COVERED);
+  COVERED). A helper host's run (designs/0066) has no header here: its
+  `VERDICT … host=<h>` line is a run of its own, on slot `<h> <tier>`,
+  begun `ran` seconds before the line, and a worker here that lost its
+  claim to it (CLAIM-LOST) ran nothing (agent-forge #753). Capacity
+  counts a helper's `slots` from checks.helpers.hosts;
 * `merger/merger.jsonl`: one record a Merger tick;
 * `merger/ahead.json` and `merger/handed-back.json`: the batch and the
   hand-backs now;
@@ -88,9 +92,13 @@ Between panels 2 and 3, the recent trains (the last
 `--recent-trains`, default 8, from merger.jsonl: when each was cut, its
 carriages, what became of each member, merged, left, the culprit or
 re-cut, and of the train, merged, partly merged, red or re-cut, and how
-long it took), the trains now (merger/ahead.json, drawn as
+long it took; a member that left says why, from the Merger's TRAIN-LEFT,
+and only a red verdict on a top whose tree the train still predicted
+makes the train red, never a run stopped, or ended, after a member
+left it), the trains now (merger/ahead.json, drawn as
 trains: an engine, then each carriage, a base and the stacked layers
-boarding with it, a box) and the stacks now (the last Merger record's
+boarding with it, a box; designs/0070's spare train, the `later`
+batch marked `"spare": true`, last and labelled so) and the stacks now (the last Merger record's
 `stacked on #N` holds, each a tree rooted at its base, with where the
 base waits and a status dot for each layer: green can merge, orange
 testing underway, red cannot merge; a pull request not approved yet
@@ -173,6 +181,8 @@ OPEN_RUN = datetime.timedelta(hours=1)
 WINDOWS = (("1h", HOUR), ("6h", 6 * HOUR), ("24h", DAY))
 BASELINE = ("7d", 7 * DAY)
 LANE = "fast"
+# The prefix of a quick slot's name in a run's `slot` (designs/0055).
+QUICK = "quick-"
 HISTORY_DAYS = 7
 # The build-time graph's buckets, in hours.
 BUCKET_HOURS = 6
@@ -210,8 +220,16 @@ RECUT_SAYS = {"main moved": "the default branch moved to a tree no train "
 # A layer's status dot on the page, and a pull request's priority.
 GREEN, ORANGE, RED = "green", "orange", "red"
 URGENT, ELEVATED = "urgent", "elevated"
+# A run's header: `slot N`, `quick slot N` (designs/0055) or `fast lane`,
+# then ` ahead` for a Merger prediction, then the tier forge-pr-check
+# adds with checks.quick (` quick` or ` full`).
 HEADER_RE = re.compile(r"^=== (\S+) worker (?:#(\d+)|main) ([0-9a-f]+) "
-                       r"(?:slot (\d+)|fast lane)( ahead)? ===")
+                       r"(?:(quick )?slot (\d+)|fast lane)( ahead)?"
+                       r"(?: (?:quick|full))? ===")
+# A worker that lost its claim on a head to a helper (designs/0066): it
+# ran nothing, and the helper's VERDICT line is the head's run.
+CLAIM_LOST_RE = re.compile(r"^(\S+) CLAIM-LOST #(\d+) ([0-9a-f]+) to (\S+)")
+HOST_RE = re.compile(r" host=(\S+)\s*$")
 STOPPED_RE = re.compile(r"^(\S+) STOPPED (?:#(\d+)|main) ([0-9a-f]+) "
                         r"after (\d+)s")
 MATCHED_AHEAD_RE = re.compile(
@@ -285,10 +303,14 @@ def read_starts(lines, until):
         if at >= until:
             continue
         pr = int(got.group(2)) if got.group(2) else None
-        kind = ("main" if pr is None else "ahead" if got.group(5)
-                else "fast" if got.group(4) is None else "head")
+        number = got.group(5)
+        kind = ("main" if pr is None else "ahead" if got.group(6)
+                else "fast" if number is None else "head")
+        # A quick slot is named apart from the full slot of its number.
+        slot = (LANE if number is None
+                else QUICK + number if got.group(4) else number)
         runs.append({"t": at, "pr": pr, "sha": got.group(3),
-                     "slot": got.group(4) or LANE, "kind": kind})
+                     "slot": slot, "kind": kind})
     runs.sort(key=lambda r: r["t"])
     return runs
 
@@ -325,7 +347,7 @@ def read_verdicts(lines, until):
                 "steps": (got.group(6) or "").strip("()"),
                 "waited": int(got.group(7)) if got.group(7) else None,
                 "ran": int(got.group(8)) if got.group(8) else 0,
-                "tier": line_tier(line)})
+                "tier": line_tier(line), "host": line_host(line)})
             if kind == "head" and got.group(5) == "green":
                 events[(pr, sha)].append((at, ("head", pr, sha)))
             continue
@@ -343,6 +365,14 @@ def read_verdicts(lines, until):
             at = parse_time(got.group(1))
             if at < until:
                 ends[("main", None, got.group(2)[:10])].append(matched_end(at))
+            continue
+        got = CLAIM_LOST_RE.match(line)
+        if got:
+            at = parse_time(got.group(1))
+            if at < until:
+                ends[("head", int(got.group(2)), got.group(3)[:10])].append(
+                    {"t": at, "res": "claim lost", "steps": "",
+                     "waited": None, "ran": 0, "lost_to": got.group(4)})
             continue
         got = STOPPED_RE.match(line)
         if got:
@@ -382,6 +412,35 @@ def read_verdicts(lines, until):
     return ends, events
 
 
+def line_host(line):
+    """agent-forge #703: the helper host a VERDICT line ends with
+    (` host=<h>`), which ran it; None for this host's own runs."""
+    got = HOST_RE.search(line)
+    return got.group(1) if got else None
+
+
+def helper_runs(ends, until):
+    """agent-forge #753: a run for each helper's VERDICT line, since a
+    helper's run has no header in this host's worker.log. It started
+    `ran` seconds before the line, on slot `<host> <tier>`, and carries
+    its own end (`own_end`). A line without `ran` (a conflict) can't be
+    placed and is left out."""
+    runs = []
+    for (kind, pr, sha10), got in ends.items():
+        for end in got:
+            if not end.get("host") or not end["ran"]:
+                continue
+            at = end["t"] - datetime.timedelta(seconds=end["ran"])
+            if at >= until:
+                continue
+            runs.append({"t": at, "pr": pr, "sha": sha10,
+                         "slot": "%s %s" % (end["host"],
+                                            end.get("tier") or "full"),
+                         "kind": kind, "host": end["host"],
+                         "own_end": end})
+    return runs
+
+
 def matched_end(at):
     """The end of a run that found its tree already green and posted
     without building (MATCHED, COVERED): it is not counted as a run."""
@@ -396,9 +455,16 @@ def match_runs(runs, ends, now):
     pointer = {}
     seen = collections.Counter()
     for run in runs:
+        if "own_end" in run:
+            run["end"] = run.pop("own_end")
+            same = (run["kind"], run["pr"], run["sha"][:10])
+            run["nth"] = seen[same]
+            seen[same] += 1
+            continue
         kind = "head" if run["kind"] == "fast" else run["kind"]
         key = (kind, run["pr"], run["sha"][:10])
-        found = ends.get(key, [])
+        # A helper's end is its own run's (helper_runs), not this host's.
+        found = [e for e in ends.get(key, []) if not e.get("host")]
         i = pointer.get(key, 0)
         while i < len(found) and found[i]["t"] < run["t"]:
             i += 1
@@ -408,9 +474,12 @@ def match_runs(runs, ends, now):
         else:
             run["end"] = None
         pointer[key] = i
-        same = (run["kind"], run["pr"], run["sha"])
+        same = (run["kind"], run["pr"], run["sha"][:10])
         run["nth"] = seen[same]
-        seen[same] += 1
+        # A worker that lost its claim ran nothing: the helper's run of
+        # the same commit is the first.
+        if not (run["end"] and run["end"]["res"] == "claim lost"):
+            seen[same] += 1
     by_slot = collections.defaultdict(list)
     for run in runs:
         by_slot[run["slot"]].append(run)
@@ -430,6 +499,8 @@ def category(run):
     res = run["end"]["res"] if run["end"] else None
     if res == "stopped":
         return "stopped or superseded"
+    if res == "claim lost":
+        return "lost to a helper"
     if run["nth"]:
         return "rerun"
     if run["kind"] == "main":
@@ -757,7 +828,7 @@ class Flow:
     """Every record, parsed once and indexed by time."""
 
     def __init__(self, state_dir, now, slots=None, reviewers=(),
-                 approvals=None, labelled=None):
+                 approvals=None, labelled=None, helper_slots=None):
         self.now = now
         self.state_dir = state_dir
         # The build check's queue (check_queue), when main() read it.
@@ -783,6 +854,8 @@ class Flow:
         self.ends = ends
         self.tiered = any(e.get("tier") for got in ends.values()
                           for e in got)
+        self.runs += helper_runs(ends, now)
+        self.runs.sort(key=lambda r: r["t"])
         match_runs(self.runs, ends, now)
         self.arrived = {}
         for run in self.runs:
@@ -804,12 +877,42 @@ class Flow:
         self.run_times = [r["t"] for r in self.runs]
         self.tick_times = [r["_t"] for r in self.records]
         self.slots = slots or self._slots_seen()
+        self.quick_slots = self._quick_slots_seen()
+        # {helper host: slots}: checks.helpers.hosts' `slots`, else what
+        # its runs show.
+        self.helper_slots = dict(self._helper_slots_seen(),
+                                 **(helper_slots or {}))
         self._index()
 
     def _slots_seen(self):
         recent = [r["slot"] for r in self.runs[bisect.bisect_left(
-            self.run_times, self.now - BASELINE[1]):] if r["slot"] != LANE]
-        return max((int(s) for s in recent), default=1)
+            self.run_times, self.now - BASELINE[1]):]]
+        return max((int(s) for s in recent if s.isdigit()), default=1)
+
+    def _quick_slots_seen(self):
+        """How many quick slots (designs/0055) ran in the baseline."""
+        return len({r["slot"] for r in self.runs[bisect.bisect_left(
+            self.run_times, self.now - BASELINE[1]):]
+            if r["slot"].startswith(QUICK)})
+
+    def _helper_slots_seen(self):
+        """{host: how many runs it ran at once at most} for each helper
+        in the baseline, for a helper the configuration doesn't give
+        `slots` for. Its runs are placed by when this host took their
+        records, so this can overstate it."""
+        events = collections.defaultdict(list)
+        for run in self.runs[bisect.bisect_left(
+                self.run_times, self.now - BASELINE[1]):]:
+            if run.get("host") and run["end"]:
+                events[run["host"]] += [(run["t"], 1), (run["end"]["t"], -1)]
+        most = {}
+        for slot, got in events.items():
+            busy = top = 0
+            for _, step in sorted(got):
+                busy += step
+                top = max(top, busy)
+            most[slot] = top
+        return most
 
     def tick_at(self, when):
         i = bisect.bisect_right(self.tick_times, when) - 1
@@ -1105,8 +1208,11 @@ class Flow:
         ran = [r["end"]["ran"] for r in runs if built(r)]
         return {"slot_hours": {k: round(v, 1) for k, v in by.most_common()},
                 "slot_hours_used": round(sum(by.values()), 1),
-                "slot_hours_available": round(self.slots * hours, 1),
-                "slots": self.slots,
+                "slot_hours_available": round(
+                    (self.slots + self.quick_slots
+                     + sum(self.helper_slots.values())) * hours, 1),
+                "slots": self.slots, "quick_slots": self.quick_slots,
+                "helper_slots": self.helper_slots,
                 "head_wait_seconds": spread(waited),
                 "run_seconds": dict(spread(ran), mean=mean(ran)),
                 "run_seconds_by_kind": run_times(runs)}
@@ -1317,8 +1423,10 @@ class Flow:
     def trains(self):
         """The trains in ahead.json now, the first being merged or
         tested: each with its carriages, its top (the commit tested for
-        it), whether its top's run is waiting, testing or done, and
-        whether it was cut for urgent pull requests."""
+        it), whether its top's run is waiting, testing or done, whether
+        it was cut for urgent pull requests, and whether it is the
+        spare train (designs/0070: the last of ahead.json's `later`
+        batches, marked `"spare": true`; it is the last train)."""
         entries = []
         for e in self.ahead.get("entries") or ():
             try:
@@ -1348,6 +1456,12 @@ class Flow:
                 at += size
             if entries[at:]:
                 groups[None] = entries[at:]
+        later = self.ahead.get("later") or ()
+        spare = None
+        if later and isinstance(later[-1], dict) \
+                and later[-1].get("spare") is True:
+            spare = next((k for k in reversed(groups) if k is not None),
+                         None)
         out = []
         below = {}
         if self.records:
@@ -1372,7 +1486,9 @@ class Flow:
             if n == 0 and "green" in said:
                 state = "green, merging"
             elif run is None:
-                state = "waiting for a slot"
+                # The spare's top takes only a slot nothing else wants.
+                state = "waiting for a free slot" if train == spare \
+                    and train is not None else "waiting for a slot"
             elif run["end"] is None:
                 state = "testing"
             else:
@@ -1386,6 +1502,7 @@ class Flow:
                 "top": top[:10], "state": state,
                 "since": stamp(run["t"]) if run else None,
                 "urgent": bool(urgent & {e["pr"] for e in cars}),
+                "spare": train == spare and train is not None,
                 # designs/0055: each member's quick check on its own
                 # head; the train's state is its full check.
                 "quick": {e["pr"]: self.context(e["pr"], e.get("head"),
@@ -1609,9 +1726,12 @@ class Flow:
         true is the train's own merge), a hand-back (`suspect`: true is
         the culprit a red train's search found red on its own), by
         boarding a train cut later (re-cut), or by going missing from
-        the trains (left: its hold says why, else a push, a lost
+        the trains (left: the record's `told_left` says why, as the
+        Merger's TRAIN-LEFT did, else its hold, else a push, a lost
         approval or a close). A record without `trains` (a search going
-        on, say) only settles members by its decisions."""
+        on, say) only settles members by its decisions. When each
+        member went is kept (`gone`), so the train's story counts only
+        the runs of its own predictions."""
         cut, active = [], []
         # A record's `trains` are as cut before its own merges: a member
         # merged is never a train again (#10777 on 2026-11-12 showed as
@@ -1623,11 +1743,17 @@ class Flow:
                 t["current"].remove(pr)
             t["out"][str(pr)] = {"outcome": outcome, "why": why,
                                  "at": stamp(at)}
+            t["gone"][pr] = at
             t["last"] = at
 
         for r in self.records:
             at = r["_t"]
             held = {str(k): str(v) for k, v in (r.get("held") or {}).items()}
+            # agent-forge #706: why each that left a train this tick
+            # left it (the Merger's TRAIN-LEFT), when it was told.
+            told = {i.get("pr"): str(i.get("why")) for i in
+                    r.get("told_left") or () if isinstance(i, dict)
+                    and i.get("why")}
             for d in r.get("decisions") or ():
                 pr = d.get("pr")
                 if d.get("action") == "MERGE" \
@@ -1673,7 +1799,8 @@ class Flow:
                     t = {"cut_t": at, "prs": list(part),
                          "carriages": carriages_of(
                              [{"pr": n} for n in part], below),
-                         "current": list(part), "out": {}, "end": None,
+                         "current": list(part), "out": {}, "gone": {},
+                         "end": None,
                          "last": at, "events": events}
                     fresh.append(t)
                 going[id(t)] = part
@@ -1689,8 +1816,9 @@ class Flow:
                                "at %s (%s)" % (stamp(at), why_recut), at)
                     else:
                         settle(t, pr, "left", "left the trains: %s" % (
-                            held.get(str(pr)) or "a push, a lost approval "
-                            "or a close took it out of the queue"), at)
+                            told.get(pr) or held.get(str(pr)) or "a push, "
+                            "a lost approval or a close took it out of "
+                            "the queue"), at)
                 if not t["current"]:
                     active.remove(t)
                     t["end"] = at
@@ -1703,16 +1831,43 @@ class Flow:
         return out
 
     def _train_story(self, t):
-        """One train of `recent_trains`, as the page shows it."""
+        """One train of `recent_trains`, as the page shows it.
+
+        Its tops are the runs of its own predictions: a member's runs
+        started while it was in the train. One that has left it, or
+        boarded a later train, is tested for another tree from then on,
+        and that tree's red is not this train's. The train is red only
+        on a red verdict on a tree it still predicted (agent-forge
+        #706): a top's run during which a member left the train (or was
+        re-cut) is `spent`, the members that went listed: its tree held
+        them and is predicted no more, so whatever the run says judges
+        nothing here (stopped, as stop_spent stops it, or red, as a run
+        kept for a left top can go). A red given before a member left
+        is still the train's. A member that left is shown as left, with
+        why, never as a red test."""
         end = t["end"]
         until = end or self.now
+        gone = t.get("gone") or {}
         runs = [r for r in self.runs if r["kind"] == "ahead"
-                and r["pr"] in t["prs"] and t["cut_t"] <= r["t"] <= until]
-        tops = [{"pr": r["pr"], "sha": r["sha"][:10],
-                 "res": r["end"]["res"] if r["end"] else "running",
-                 "ran": r["end"]["ran"] if r["end"] else None,
-                 "at": stamp(r["t"])} for r in runs]
-        red = any(x["res"].startswith("red") for x in tops)
+                and r["pr"] in t["prs"]
+                and t["cut_t"] <= r["t"] <= gone.get(r["pr"], until)]
+        tops = []
+        for r in runs:
+            top = {"pr": r["pr"], "sha": r["sha"][:10],
+                   "res": r["end"]["res"] if r["end"] else "running",
+                   "ran": r["end"]["ran"] if r["end"] else None,
+                   "at": stamp(r["t"])}
+            # The members that left while it ran: its tree held them.
+            spent = sorted(int(k) for k, m in t["out"].items()
+                           if m["outcome"] in ("left", "recut")
+                           and r["t"] < gone[int(k)] and (
+                               r["end"] is None
+                               or r["end"]["t"] > gone[int(k)]))
+            if spent:
+                top["spent"] = spent
+            tops.append(top)
+        red = any(x["res"].startswith("red") and not x.get("spent")
+                  for x in tops)
         searched = any(r.get("_state") == SEARCH for r in self.records
                        if t["cut_t"] <= r["_t"] <= until)
         members = {}
@@ -2790,9 +2945,12 @@ def recent_html(data):
         last = tops[-1] if tops else None
         top = ""
         if last:
-            top = " · top run %s%s" % (esc(last["res"]), " after %s"
-                                       % duration_text(last["ran"] // 60)
-                                       if last.get("ran") else "")
+            top = " · top run %s%s%s" % (
+                esc(last["res"]), " after %s" % duration_text(
+                    last["ran"] // 60) if last.get("ran") else "",
+                ", after %s left the train" % ", ".join(
+                    "#%d" % n for n in last["spent"])
+                if last.get("spent") else "")
         n, c = len(t["prs"]), len(t["carriages"])
         rows.append(
             '<div class="rtrain %s%s"><p class="lab"><span class="ob o-%s">'
@@ -2820,7 +2978,10 @@ def recent_html(data):
             "hand-backs (<i>suspect</i>: the culprit a red train's search "
             "found), and the build check's runs of the tops. A member that "
             "boards a train cut later was re-cut; one that drops out of "
-            "the trains otherwise left (its hold says why). Hover a "
+            "the trains otherwise left (the Merger's TRAIN-LEFT, else its "
+            "hold, says why): it is never the train's red. A top run that "
+            "a member left during judges a tree no longer predicted, and "
+            "doesn't make the train red. Hover a "
             "member for what became of it. The time is from the cut to "
             "the train's last member leaving it.</p></section>"
             % ("".join(rows), key, len(recent)))
@@ -2891,6 +3052,8 @@ def trains_html(data):
         cls = train_class(t["state"])
         label = "%s · %s · %s%s · top %s%s" % (
             "Train %d (merging next)" % t["train"] if n == 0 else
+            "Spare train %d (urgent PRs, in a free slot)" % t["train"]
+            if t.get("spare") else
             "Train %d" % t["train"], count, esc(t["state"]),
             " since %s" % esc(t["since"]) if t.get("since") else "",
             esc(t["top"]),
@@ -2904,7 +3067,11 @@ def trains_html(data):
             "ahead.json at %s. Each train leaves engine first and merges "
             "front to back once its top (the double border, in the guard's "
             "van at the back), tested with every pull request before it, "
-            "is green. A carriage is a pull request with the stacked "
+            "is green. The spare train, when there is one, is last: urgent "
+            "pull requests that found every train full, cut on the last "
+            "train's top; its top runs only in a free slot "
+            "(merge.test_ahead.urgent_spare). "
+            "A carriage is a pull request with the stacked "
             "layers that board with it (ahead.json's <i>carriage</i>, or "
             "a layer held as stacked on the one before it). Priority: "
             "<b>!!</b> urgent, carrying the urgent label (read from GitHub "
@@ -3383,18 +3550,24 @@ def main(argv=None, out=print, err=None, environ=None, now=None,
         project.name, "merger", environ, create=False))
     now = parse_time(args.now) if args.now else (
         now or datetime.datetime.now(datetime.timezone.utc))
-    slots, reviewers, name = None, set(), os.path.basename(
+    slots, helper_slots, reviewers, name = None, {}, set(), os.path.basename(
         os.path.normpath(state_dir))
     if project is not None:
         name = project.name
-        slots = project.section("checks").get("slots")
+        checks = project.section("checks")
+        slots = checks.get("slots")
+        hosts = (checks.get("helpers") or {}).get("hosts") or {}
+        helper_slots = {h: v["slots"] for h, v in hosts.items()
+                        if isinstance(v, dict)
+                        and isinstance(v.get("slots"), int)}
         agents = set(project.reviewers())
         reviewers = {s for s, a in project.by_session().items()
                      if a in agents} | agents
     os.makedirs(args.out, exist_ok=True)
     cache_path = os.path.join(args.out, "approvals.json")
     approvals = load_json(cache_path, {}) if args.github else {}
-    flow = Flow(state_dir, now, slots, reviewers, approvals)
+    flow = Flow(state_dir, now, slots, reviewers, approvals,
+                helper_slots=helper_slots)
     if not flow.records and not flow.runs:
         err("NO-RECORDS: nothing in %s" % state_dir)
         return 2

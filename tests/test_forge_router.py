@@ -508,6 +508,17 @@ class PullRequestRules(unittest.TestCase):
         self.assertTurn(d, "Reviewer", 8, T1)
         self.assertEqual(d["line"], "#41 needs your review (green at 5b257c8)")
 
+    def test_8_an_armed_approval_is_nobodys_turn(self):
+        # agent-forge #745: the approval waits for a slow check; the
+        # reviewer was offered it again every idle period.
+        self.addCleanup(setattr, rules, "ARMED", rules.ARMED)
+        rules.ARMED = "Review:armed"
+        self.assertNobody(decide_pr(pr_node(labels=["Review:armed"])), 8)
+        self.assertTurn(decide_pr(pr_node()), "Reviewer", 8, T1)
+        rules.ARMED = None
+        self.assertTurn(decide_pr(pr_node(labels=["Review:armed"])),
+                        "Reviewer", 8, T1)
+
     def test_8_the_authors_later_comment_is_the_event(self):
         d = decide_pr(pr_node(comments=[comment(LEADDEV, T3)]))
         self.assertTurn(d, "Reviewer", 8, T3)
