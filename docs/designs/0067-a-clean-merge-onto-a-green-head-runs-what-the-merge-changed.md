@@ -127,6 +127,8 @@ to `merge_only.steps`.
 
 ## Amendment, 2026-12-05: a clean merge of a green stack base
 
+* Status: approved by Alex, 2026-12-05 (AgentForgeEngineer, for #646)
+
 "Not done" left out upper stack layers that merge the layer below,
 expecting the Merger's restack to handle most of them. It doesn't
 handle them all. One project, the 24 h to 2026-12-05 15:21Z (#646):
