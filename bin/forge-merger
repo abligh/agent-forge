@@ -1437,6 +1437,14 @@ INSTANCE_SEARCH_REASON = ("%s is red on its train's top; held while a "
 INSTANCE_MAIN_RED_REASON = ("%s is red on %s as on its train's top (%s); "
                             "held until that is fixed")
 INSTANCE_RED_REASON = "%s is failure on the Merger's train with this head"
+# designs/0071 step 3: the checks that publish a red run's result files
+# (checks.publish_results, the top-level check's `main` or an
+# instance's name), and the line a red hand-back adds when one of their
+# refs holds the files of the head handed back.
+RESULTS_CHECKS = ()
+RESULTS_REFS = "refs/forge/results/"
+RESULTS_LINE = ("Result files: `git fetch origin %s && git show "
+                "FETCH_HEAD:manifest.json`")
 INSTANCE_RED_DETAIL = ("%s was red on %s, the Merger's train with this "
                        "head (%s) merged onto %s%s. %s It stays out of the "
                        "Merger's trains until this pull request has a new "
@@ -1820,6 +1828,13 @@ def configure(project):
         is not False
     TRAIN_BRANCH = (ahead or {}).get("train_branch", "forge/train-")
     blocks = checks.get("instances") or {}
+    global RESULTS_CHECKS
+    RESULTS_CHECKS = tuple(
+        (["main"] if isinstance(checks.get("publish_results"), dict)
+         else []) + sorted(
+            name for name, block in blocks.items()
+            if isinstance(block, dict)
+            and isinstance(block.get("publish_results"), dict)))
     TRAIN_GATED = tuple(
         (name, context, project.bot_login(poster or ACT_AS),
          tuple((scope or {}).get("paths", ())) if scope else None,
@@ -3877,6 +3892,33 @@ def others_text(number, view=None):
             "branch, than side by side.\n\n" % "\n".join(lines))
 
 
+def results_line(github, pr, head):
+    """designs/0071 step 3: the RESULTS_LINE for the first check in
+    RESULTS_CHECKS whose `refs/forge/results/<check>/<pr>` manifest
+    names `head`, or None. One read per publishing check (usually one);
+    a read that fails, or a manifest that isn't one, says nothing. The
+    manifest's sha is only compared, never trusted for anything else."""
+    for check in RESULTS_CHECKS:
+        ref = "%s%s/%d" % (RESULTS_REFS, check, pr)
+        try:
+            got = github.api("repos/%s/contents/manifest.json?ref=%s"
+                             % (REPO_SLUG, urllib.parse.quote(ref, safe="")))
+            manifest = json.loads(base64.b64decode(got["content"]))
+        except (RuntimeError, ValueError, KeyError, TypeError):
+            continue
+        if isinstance(manifest, dict) and manifest.get("sha") == head:
+            return RESULTS_LINE % ref
+    return None
+
+
+def red_for_results(reason):
+    """Whether a hand-back's `reason` is a red verdict, whose run may
+    have published result files: the head's own (`red_hand_back`) or
+    any check's `… is failure`."""
+    return red_hand_back(reason) or (
+        isinstance(reason, str) and " is failure" in reason)
+
+
 def hand_back_text(decision, approver):
     """The comment a hand-back posts. To the author it is plain, with the
     decision's `detail` when it has one; for a conflict, with what to
@@ -3893,11 +3935,14 @@ def hand_back_text(decision, approver):
                         conflict_advice(),
                         others_text(decision["pr"]),
                         SIGNATURE))
-        return ("Not merging %s: %s.\n\n%sThis is back with its author. "
+        results = decision.get("results")
+        return ("Not merging %s: %s.\n\n%s%sThis is back with its author. "
                 "Once a reviewer approves a head that fixes it, the Merger "
                 "takes it again.\n\n%s" % (decision["head"][:10],
                                              decision["reason"],
                                              detail + "\n\n" if detail
+                                             else "",
+                                             results + "\n\n" if results
                                              else "", SIGNATURE))
     return ("Not-a-review\n\nNot merging %s: %s. The approval doesn't "
             "cover the head, so this needs %s's approval of it.\n\n%s%s"
@@ -4035,6 +4080,10 @@ def carry_out(decision, approval, github, said):
             if decision.get("retry") and before.get("reason") == key["reason"]:
                 said[str(number)] = dict(before, at=asked["at"])
             return "already said"
+        if RESULTS_CHECKS and decision["to"] == "author" \
+                and red_for_results(decision["reason"]):
+            decision = dict(decision, results=results_line(
+                github, number, head))
         ok, why = github.write(
             "POST", "repos/%s/issues/%d/comments" % (REPO_SLUG, number),
             body=hand_back_text(decision, approver))
