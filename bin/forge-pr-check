@@ -37,9 +37,11 @@ asked by <login>`). A waiting head's approvals are read every tick; an
 approval found stays in approved.json while the pull request is open,
 so a later push is run at once. A head that only merges the default
 branch into a head judged green here is not run (`UPDATED`): the
-Merger takes the earlier verdict for it. A run already started is
-never stopped for a release taken back. Which heads were held,
-released or updated is kept in reviewed.json.
+Merger takes the earlier verdict for it, and its context is posted
+success once, `carried from <base>: ...` (agent-forge #730).
+`labels.rerun` on such a head drops the carry and queues it (#735).
+A run already started is never stopped for a release taken back.
+Which heads were held, released or updated is kept in reviewed.json.
 
 **With the block's `tier: "train"` (designs/0057), it checks the
 Merger's trains, not heads.** Each tick fetches the tops the Merger
@@ -258,7 +260,9 @@ the head as if new, takes the label off, logs `RERUN` and posts the
 status back to pending. The second verdict's description says `(run
 again after red(<steps>))` and stands. A head already run again keeps
 its verdict, and the label comes off with a comment; on a pending or
-unrun head the label just comes off. A pull request's green head is run
+unrun head the label just comes off, unless `reviewed_heads` carried it
+from an earlier green, when it is queued to run here, posting pending,
+as its first run (agent-forge #735). A pull request's green head is run
 again too, once, the same way (designs/0044, amendment): a Merger's
 batch can find a head red that was green on its own, and a flake there
 is lifted by a green run since. That run is forced: it is neither
@@ -1349,6 +1353,9 @@ REVIEWED_HEADS = False
 EARLY_LABEL = None
 REVIEWED_FILE = "reviewed.json"
 HELD_TEXT = "runs once a reviewer approves or arms it"
+# agent-forge #730: the success a head carried by `updated_from` gets
+# here, once: the earlier head it is judged by, and the default branch.
+CARRIED_HEAD_TEXT = "carried from %s: only merges %s into a head green here"
 # How many merges of the default branch a head is walked back through
 # to a head judged here (`updated_from`).
 UPDATE_DEPTH = 10
@@ -3045,6 +3052,16 @@ def save_reviewed(state_dir, known):
     os.replace(tmp, os.path.join(state_dir, REVIEWED_FILE))
 
 
+def carried_heads(state_dir):
+    """{sha: base} of the heads reviewed.json records as carried by
+    `updated_from` (designs/0064), judged by `base`'s green verdict and
+    never run here; {} without reviewed_heads."""
+    if not REVIEWED_HEADS:
+        return {}
+    return {sha: e["updated"] for sha, e in load_reviewed(state_dir).items()
+            if isinstance(e, dict) and isinstance(e.get("updated"), str)}
+
+
 def awaiting_release(heads, state, state_dir, busy=()):
     """designs/0064: the pull requests whose head may be held for want
     of a release, whose approvals are read every tick: open, not a
@@ -3081,9 +3098,13 @@ def reviewed(heads, state_dir, approved, by, busy, when, token=None, run=sh,
     it into a head judged red here runs. A held head is
     logged UNREVIEWED once, and a release RELEASED once.
 
-    Returns (heads kept, [(pr, sha, what)] still to do on GitHub):
-    "held" to post HELD_TEXT pending on the head, once, and "early" to
-    take EARLY_LABEL off its pull request."""
+    A carried head's context is posted success once, CARRIED_HEAD_TEXT
+    (agent-forge #730), so whoever reads its statuses sees it judged.
+
+    Returns (heads kept, [(pr, sha, what, ...)] still to do on GitHub):
+    "held" to post HELD_TEXT pending on the head, once, "carried" (and
+    the base) to post CARRIED_HEAD_TEXT success on it, once, and
+    "early" to take EARLY_LABEL off its pull request."""
     if not REVIEWED_HEADS:
         return heads, []
     known = load_reviewed(state_dir)
@@ -3106,14 +3127,22 @@ def reviewed(heads, state_dir, approved, by, busy, when, token=None, run=sh,
             continue
         if was.get("updated"):
             entries[sha] = was
+            if posting and not was.get("posted"):
+                # agent-forge #730: posted once; again while GitHub
+                # refuses it.
+                entries[sha] = dict(was, posted=True)
+                todo.append((pr, sha, "carried", was["updated"]))
             continue
         if not was and sha not in waiting and checkout:
             base = updated_from(sha, pr, results, checkout, run)
             if base is not None:
-                entries[sha] = {"pr": pr, "updated": base}
+                entries[sha] = {"pr": pr, "updated": base,
+                                "posted": posting}
                 log(state_dir, "UPDATED #%d %s: only merges %s into %s, "
                     "judged here; not run" % (pr, sha[:10], MAIN,
                                               base[:10]), when, out)
+                if posting:
+                    todo.append((pr, sha, "carried", base))
                 continue
         entry = {"pr": pr}
         why = was.get("early")
@@ -3160,13 +3189,18 @@ def reviewed(heads, state_dir, approved, by, busy, when, token=None, run=sh,
 
 
 def finish_reviewed(todo, state_dir, token, run=sh, post=None, out=print):
-    """GitHub's half of `reviewed`: the held heads' pending status, and
-    EARLY_LABEL taken off. A pending GitHub refuses is posted again next
-    tick; a label left on is taken off by a later tick."""
+    """GitHub's half of `reviewed`: the held heads' pending status, the
+    carried heads' success, and EARLY_LABEL taken off. A status GitHub
+    refuses is posted again next tick; a label left on is taken off by
+    a later tick."""
     failed = set()
-    for pr, sha, what in todo:
+    for pr, sha, what, *extra in todo:
         if what == "held" and post is not None:
             if not post(sha, "pending", HELD_TEXT):
+                failed.add(sha)
+        if what == "carried" and post is not None:
+            if not post(sha, "success", CARRIED_HEAD_TEXT % (extra[0][:10],
+                                                             MAIN)):
                 failed.add(sha)
         if what == "early":
             got = gh(["-X", "DELETE", "repos/%s/issues/%d/labels/%s"
@@ -3397,24 +3431,30 @@ def given_up(entry):
             or entry.get("faults", 0) >= MAX_ERRORS)
 
 
-def rerun_kind(state, sha, draft=False, repo=None):
+def rerun_kind(state, sha, draft=False, repo=None, carried=None):
     """What labels.rerun does to head sha (designs/0022): "stuck" for a
     waiting head given up on, which is tried again (its failures were
     not its own, so this is not its one run again), "again" for a head
     already run again once, "red" for one to run again, "green" for a
     pull request's green head to run again as a forced run (designs/
     0044, amendment: a Merger's red suspect whose own check was green),
-    else "nothing", for a pending or unrun head, the default branch's
-    green head, or a draft's or another repository's, which aren't
-    run."""
+    "carried" for a head `carried` ({sha: base}, from `carried_heads`)
+    says is judged by an earlier head's green and never run here, which
+    is then run (agent-forge #735), else "nothing", for a pending or
+    unrun head, the default branch's green head, or a draft's or another
+    repository's, which aren't run. A carried head's run is its first,
+    so it doesn't count as its one run again."""
     if draft or (repo is not None and repo != REPO_SLUG):
         return "nothing"
     if given_up(state["waiting"].get(sha, {})):
         return "stuck"
-    if sha in state.get("reruns", {}):
+    reruns = state.get("reruns", {})
+    if sha in reruns and not reruns[sha].get("carried"):
         return "again"
     r = state["results"].get(sha)
     if r is None:
+        if carried and sha in carried and sha not in reruns:
+            return "carried"
         return "nothing"
     if not r.get("ok"):
         return "red"
@@ -3464,7 +3504,7 @@ def reds_elsewhere(sha, token, run=sh):
 
 
 def take_reruns(state, labelled, labellers, when, state_dir, out=print,
-                others=None, suspects=frozenset()):
+                others=None, suspects=frozenset(), carried=None):
     """labels.rerun, under the state lock, before the heads are queued:
     move each labelled red head's verdict into `reruns`, so note_heads
     queues it as if new, and say what is still to do on GitHub, as
@@ -3492,7 +3532,14 @@ def take_reruns(state, labelled, labellers, when, state_dir, out=print,
     `suspects`, the heads the Merger keeps out as red on their own
     (merger_suspect_heads): under checks.quick, such a head runs again
     on the full tier, forced (`full_rerun`), since only a full green
-    releases it (designs/0044, second amendment)."""
+    releases it (designs/0044, second amendment).
+
+    `carried` ({sha: base}, from `carried_heads`): a head carried by an
+    earlier head's green (`updated_from`) and never run here has its
+    carry dropped (agent-forge #735): it goes into `reruns` marked
+    `carried`, so `reviewed` keeps it and note_heads queues it in its
+    usual place, and its todo is "carried" (who), to post pending and
+    take the label off."""
     todo = []
     reruns = state.setdefault("reruns", {})
     others = others or {}
@@ -3500,7 +3547,7 @@ def take_reruns(state, labelled, labellers, when, state_dir, out=print,
         if sha in others and others[sha] is None:
             continue
         elsewhere = bool(others.get(sha))
-        kind = rerun_kind(state, sha, draft, repo)
+        kind = rerun_kind(state, sha, draft, repo, carried)
         answered = kind == "again" and (
             reruns[sha].get("answered") == (labellers.get(sha) or (0, 0))[1])
         if kind in ("nothing", "green") or answered:
@@ -3522,6 +3569,15 @@ def take_reruns(state, labelled, labellers, when, state_dir, out=print,
                 "tried again next tick" % (pr, sha[:10], RERUN_LABEL))
             continue
         login, at = got
+        if kind == "carried":
+            base = carried[sha]
+            reruns[sha] = {"pr": pr, "verdict": None, "carried": base,
+                           "by": login, "labelled": at, "queued": iso(when),
+                           "answered": at}
+            log(state_dir, "RERUN #%d %s: carried from %s, never run here; "
+                "queued by %s" % (pr, sha[:10], base[:10], login), when, out)
+            todo.append((pr, sha, "carried", login))
+            continue
         if kind == "stuck":
             entry = state["waiting"][sha]
             why = ("%d host faults" % entry["faults"]
@@ -3591,6 +3647,9 @@ def finish_reruns(todo, token, run=sh, post=None, out=print):
         if what == "stuck" and post is not None:
             post(sha, "pending", "queued again after it was given up on, "
                  "by %s" % login)
+        if what == "carried" and post is not None:
+            post(sha, "pending", "queued to run here, not carried, by %s"
+                 % login)
         if what == "again":
             got = gh(["-X", "POST", "repos/%s/issues/%d/comments"
                       % (REPO_SLUG, pr), "-f", "body=" + rerun_text(sha)],
@@ -3648,7 +3707,8 @@ def mark_rerun(state, sha, record):
     """A verdict on a head run again (labels.rerun) names the red it
     replaces, for its description, or none (`[]`) for a green."""
     moved = state.get("reruns", {}).get(sha)
-    if moved is not None:
+    # A carried head's run (agent-forge #735) replaces no verdict.
+    if moved is not None and isinstance(moved.get("verdict"), dict):
         record["rerun_of"] = list(moved["verdict"].get("failed", []))
 
 
@@ -7580,9 +7640,11 @@ def tick(state_dir, token, run=sh, spawn=spawn_worker, out=print, when=None,
     carry = main_carry(seen, head_of_main, checkout, run) \
         if head_of_main and head_of_main[0] not in main_issue else None
     labellers, others = {}, {}
+    # agent-forge #735: the heads carried here, which the label runs.
+    carried = carried_heads(state_dir) if labelled else {}
     if labelled:
         for pr, sha, draft, repo in labelled:
-            if rerun_kind(seen, sha, draft, repo) != "nothing":
+            if rerun_kind(seen, sha, draft, repo, carried) != "nothing":
                 labellers[sha] = labelled_by(pr, token, run)
             if OTHER_CONTEXTS and sha not in main_issue:
                 others[sha] = reds_elsewhere(sha, token, run)
@@ -7612,6 +7674,7 @@ def tick(state_dir, token, run=sh, spawn=spawn_worker, out=print, when=None,
         APPROVED_PRS = APPROVED_PRS | armed_prs(heads, armed)
     # A head this instance holds until a release isn't open, to the rest
     # of the tick (designs/0064).
+    before_review = heads
     heads, held = reviewed(heads, state_dir, approvals, by, busy, when,
                            token, run, out, checkout, post is not None,
                            armed=released_by)
@@ -7628,7 +7691,17 @@ def tick(state_dir, token, run=sh, spawn=spawn_worker, out=print, when=None,
         if labelled:
             todo = take_reruns(state, labelled, labellers, when, state_dir,
                                out, others,
-                               suspects=merger_suspect_heads(suspects_dir))
+                               suspects=merger_suspect_heads(suspects_dir),
+                               carried=carried)
+            # A carried head the label runs (agent-forge #735) was left
+            # out by `reviewed` this tick: queued now, not a tick late.
+            uncarried = {item[1] for item in todo if item[2] == "carried"}
+            heads = heads + [h for h in before_review if h[1] in uncarried
+                             and h[1] not in {k[1] for k in heads}]
+            # Nor is its carry posted: an unposted one's success would
+            # land after the rerun's pending and stand over the run.
+            held = [item for item in held
+                    if not (item[2] == "carried" and item[1] in uncarried)]
         # One left out after it was queued here has a pending status
         # that would otherwise never end.
         unrun = [(pr, sha) for pr, sha in dropped if sha in state["waiting"]]
