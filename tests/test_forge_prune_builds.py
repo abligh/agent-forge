@@ -284,6 +284,255 @@ class PullRequestState(unittest.TestCase):
         self.assertIn("head=own%3Ax%2Fy%20z", self.urls[0])
 
 
+CARGO_TAG = (b"Signature: 8a477f597d28d172789f06886806bc55\n"
+             b"# This file is a cache directory tag created by cargo.\n")
+
+
+class Stray(unittest.TestCase):
+    """designs/0041, third amendment: under pressure, Cargo's build
+    output outside the worktrees, under --stray, and nothing else."""
+
+    def setUp(self):
+        self.fx = Fixture(self)
+        self.agents = os.path.join(self.fx.root, "agents")
+        self.home = os.path.join(self.fx.root, "home")
+        os.makedirs(self.agents)
+        os.makedirs(self.home)
+        self.watched = []
+
+    def checkout(self, rel, age=100, tag=CARGO_TAG, target="target"):
+        co = os.path.join(self.home, rel)
+        os.makedirs(co, exist_ok=True)
+        with open(os.path.join(co, "Cargo.toml"), "w") as f:
+            f.write("[package]\n")
+        cache = self.fx.cache(co, rel=target, age_hours=age, tag=tag)
+        self.watched.append(cache)
+        return co, cache
+
+    def left(self):
+        return [c for c in self.watched if os.path.exists(c)]
+
+    def usage(self, base=70, per=20):
+        return lambda r: base + per * len(self.left())
+
+    def go(self, *, usage=None, high=85, low=70, floor=1.0, busy=(),
+           targets=(), depth=6, dev_of=None, shared=(), dry_run=False):
+        lines, reported = [], []
+        result = prune.prune(
+            [self.agents], dry_run=dry_run, merged_hours=6, idle_hours=48,
+            repo="o/r", token=None, now=NOW, busy=set(busy),
+            branch_of=lambda wt: "b", finished_of=lambda *a: False,
+            out=lines.append, shared=list(shared), high_water=high,
+            low_water=low, floor_hours=floor, targets=set(targets),
+            usage=usage or self.usage(), stray=[self.home],
+            stray_depth=depth, dev_of=dev_of, reported=reported)
+        return result, lines, reported
+
+    def test_an_idle_cargo_target_goes_under_pressure_and_is_reported(self):
+        co, cache = self.checkout("scratch/mutants")
+        (cleared, _, kib), lines, reported = self.go()
+        self.assertFalse(os.path.exists(cache))
+        self.assertTrue(os.path.exists(os.path.join(co, "Cargo.toml")))
+        self.assertEqual(cleared, 1)
+        self.assertTrue(any(l.startswith("STRAY-CLEARED %s " % cache)
+                            and l.endswith(" in %s" % co) for l in lines))
+        self.assertEqual([(r[0], r[3]) for r in reported], [(cache, co)])
+
+    def test_not_touched_without_pressure(self):
+        _, cache = self.checkout("scratch/mutants")
+        _, lines, reported = self.go(usage=lambda r: 84)
+        self.assertTrue(os.path.exists(cache))
+        self.assertEqual(reported, [])
+        self.assertFalse(any("stray" in l for l in lines))
+
+    def test_a_tag_that_isnt_cargos_is_left_alone_even_full(self):
+        uv = os.path.join(self.home, ".cache", "uv")
+        os.makedirs(os.path.join(uv, "archive-v0", "env", "debug"))
+        with open(os.path.join(uv, "CACHEDIR.TAG"), "wb") as f:
+            f.write(TAG)
+        open(os.path.join(uv, "archive-v0", "env", "debug", ".cargo-lock"),
+             "w").close()
+        _, lines, reported = self.go(usage=lambda r: 100)
+        self.assertTrue(os.path.isdir(os.path.join(uv, "archive-v0", "env",
+                                                   "debug")))
+        self.assertEqual(reported, [])
+
+    def test_a_cargo_tag_without_rustc_info_or_profile_is_left_alone(self):
+        odd = os.path.join(self.home, "odd")
+        os.makedirs(os.path.join(odd, "stuff"))
+        with open(os.path.join(odd, "CACHEDIR.TAG"), "wb") as f:
+            f.write(CARGO_TAG)
+        self.go(usage=lambda r: 100)
+        self.assertTrue(os.path.isdir(os.path.join(odd, "stuff")))
+
+    def test_a_target_with_only_rustc_info_is_found(self):
+        co = os.path.join(self.home, "c")
+        tgt = os.path.join(co, "target")
+        os.makedirs(tgt)
+        with open(os.path.join(tgt, "CACHEDIR.TAG"), "wb") as f:
+            f.write(CARGO_TAG)
+        with open(os.path.join(tgt, ".rustc_info.json"), "w") as f:
+            f.write("{}")
+        t = NOW - 100 * HOUR
+        os.utime(os.path.join(tgt, ".rustc_info.json"), (t, t))
+        self.watched.append(tgt)
+        self.go()
+        self.assertFalse(os.path.exists(tgt))
+
+    def test_node_modules_is_never_entered(self):
+        _, cache = self.checkout("app/node_modules/pkg")
+        self.go(usage=lambda r: 100)
+        self.assertTrue(os.path.exists(cache))
+
+    def test_a_busy_checkout_keeps_it(self):
+        co, cache = self.checkout("scratch/mutants")
+        _, lines, _ = self.go(busy=[os.path.join(co, "src")])
+        self.assertTrue(os.path.exists(cache))
+        self.assertTrue(any(l.startswith("stray: kept %s: busy" % cache)
+                            for l in lines))
+
+    def test_an_open_file_in_the_checkout_keeps_it(self):
+        co, cache = self.checkout("scratch/mutants")
+        self.go(busy=[os.path.join(co, "Cargo.toml")])
+        self.assertTrue(os.path.exists(cache))
+
+    def test_named_as_cargo_target_dir_keeps_it(self):
+        _, cache = self.checkout("scratch/mutants")
+        self.go(targets=[os.path.realpath(cache)])
+        self.assertTrue(os.path.exists(cache))
+
+    def test_a_held_cargo_lock_keeps_it(self):
+        _, cache = self.checkout("scratch/mutants")
+        with open(os.path.join(cache, "debug", ".cargo-lock"), "rb") as h:
+            fcntl.flock(h, fcntl.LOCK_EX)
+            _, lines, reported = self.go()
+        self.assertTrue(os.path.exists(cache))
+        self.assertEqual(reported, [])
+
+    def test_under_a_root_or_shared_it_is_not_the_stray_passs(self):
+        os.rename(self.agents, os.path.join(self.home, "agents"))
+        self.agents = os.path.join(self.home, "agents")
+        shared = os.path.join(self.home, "shared")
+        os.makedirs(shared)
+        in_root = self.fx.cache(os.path.join(self.agents, "loose"),
+                                age_hours=100, tag=CARGO_TAG)
+        in_shared = self.fx.cache(shared, rel="t", age_hours=10, tag=CARGO_TAG)
+        _, lines, reported = self.go(usage=lambda r: 100, shared=[shared])
+        self.assertTrue(os.path.exists(in_root))
+        self.assertEqual(reported, [])
+        self.assertFalse(any(in_shared in l and "STRAY" in l for l in lines))
+
+    def test_a_link_is_not_followed(self):
+        elsewhere = os.path.join(self.fx.root, "elsewhere")
+        os.makedirs(elsewhere)
+        cache = self.fx.cache(elsewhere, age_hours=100, tag=CARGO_TAG)
+        os.symlink(elsewhere, os.path.join(self.home, "link"))
+        self.go(usage=lambda r: 100)
+        self.assertTrue(os.path.exists(cache))
+
+    def test_another_filesystem_is_not_searched(self):
+        _, cache = self.checkout("mnt/other/c")
+        other = os.path.join(self.home, "mnt")
+
+        def dev_of(path):
+            return 2 if path.startswith(other) else 1
+        self.go(usage=lambda r: 100, dev_of=dev_of)
+        self.assertTrue(os.path.exists(cache))
+
+    def test_deeper_than_the_depth_is_not_found(self):
+        _, deep = self.checkout("a/b/c/d")          # target at level 5
+        self.go(usage=lambda r: 100, depth=4)
+        self.assertTrue(os.path.exists(deep))
+        self.go(usage=lambda r: 100, depth=5)
+        self.assertFalse(os.path.exists(deep))
+
+    def test_least_recently_used_first_until_under_low_water(self):
+        _, old = self.checkout("x", age=50)
+        _, mid = self.checkout("y", age=20)
+        _, new = self.checkout("z", age=5)
+        # 120% "used" with three: one must go to be under 110.
+        self.go(usage=self.usage(base=60, per=20), high=85, low=110)
+        self.assertEqual(self.left(), [mid, new])
+
+    def test_the_floor_holds_then_gives_way_last(self):
+        _, recent = self.checkout("x", age=0.2)
+        _, lines, reported = self.go(usage=lambda r: 90 if self.left() else 50)
+        self.assertTrue(any("stray: kept %s: used 0.2h ago, inside the floor"
+                            % recent in l for l in lines))
+        self.assertFalse(os.path.exists(recent))
+        self.assertEqual([r[0] for r in reported], [recent])
+
+    def test_the_floor_holds_when_the_disk_comes_under_high_water(self):
+        _, recent = self.checkout("x", age=0.2)
+        _, old = self.checkout("y", age=50)
+        self.go(usage=lambda r: 60 + 15 * len(self.left()), high=85, low=80)
+        self.assertEqual(self.left(), [recent])
+
+    def test_a_dry_run_deletes_nothing(self):
+        _, cache = self.checkout("x")
+        _, lines, _ = self.go(dry_run=True)
+        self.assertTrue(os.path.exists(cache))
+        self.assertTrue(any(l.startswith("would be STRAY-CLEARED")
+                            for l in lines))
+
+
+class StrayMain(unittest.TestCase):
+    """--stray at the command line: refusals and the alert."""
+
+    def setUp(self):
+        self.fx = Fixture(self)
+        self.home = os.path.join(self.fx.root, "home")
+        os.makedirs(self.home)
+        self.cache = self.fx.cache(os.path.join(self.home, "scratch"),
+                                   age_hours=100, tag=CARGO_TAG)
+        self.state = tempfile.TemporaryDirectory()
+        self.addCleanup(self.state.cleanup)
+        self.env = {"FORGE_STATE_DIR": self.state.name,
+                    "HOME": self.state.name}
+        self.sent = []
+
+    def main(self, *extra, euid=None, high=True):
+        errors = []
+        args = ["--root", self.fx.root, "--stray", self.home, *extra]
+        if high:
+            args += ["--high-water", "85", "--low-water", "70"]
+        rc = prune.main(
+            args, out=lambda m: None, err=errors.append, environ=self.env,
+            finished_of=lambda *a: None, busy=set(), targets=set(),
+            branch_of=lambda wt: "b", now=NOW,
+            usage=lambda r: 90 if os.path.exists(self.cache) else 50,
+            send=lambda n, t: self.sent.append((n, t)),
+            euid=os.geteuid() if euid is None else euid)
+        return rc, errors
+
+    def test_run_as_root_is_refused(self):
+        rc, errors = self.main(euid=0)
+        self.assertEqual(rc, 2)
+        self.assertTrue(any("not run as root" in e for e in errors))
+        self.assertTrue(os.path.exists(self.cache))
+
+    def test_it_needs_a_high_water_mark(self):
+        rc, _ = self.main(high=False)
+        self.assertEqual(rc, 2)
+
+    def test_another_users_directory_is_not_searched(self):
+        rc, errors = self.main(euid=os.geteuid() + 1)
+        self.assertEqual(rc, 0)
+        self.assertTrue(any("belongs to another user" in e for e in errors))
+        self.assertTrue(os.path.exists(self.cache))
+
+    def test_the_alert_lists_what_it_cleared_even_when_no_longer_full(self):
+        rc, _ = self.main("--alert-to", "HostOps")
+        self.assertEqual(rc, 0)
+        self.assertFalse(os.path.exists(self.cache))
+        self.assertEqual(len(self.sent), 1)
+        name, text = self.sent[0]
+        self.assertEqual(name, "HostOps")
+        self.assertIn("Cleared Cargo build output outside the worktrees", text)
+        self.assertIn(self.cache, text)
+        self.assertNotIn("nearly full", text)
+
+
 if __name__ == "__main__":
     unittest.main()
 

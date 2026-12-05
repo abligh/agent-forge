@@ -20,6 +20,7 @@ caches such as Go's.
                        [--high-water PCT --low-water PCT]
                        [--pressure-floor-hours H] [--live-trim-hours H]
                        [--alert-percent PCT] [--alert-to NAME ...]
+                       [--stray DIR ...] [--stray-depth N]
                        [--every-minutes N]
                        [--aged-cache DIR ...] [--aged-days D] [--dry-run]
 
@@ -57,6 +58,8 @@ To see what it would clear, run it by hand with `--dry-run`.
 | `--live-trim-hours H` | off | If the pressure pass isn't enough, trim the caches in use too, of worktrees and shared ones, and those the floor kept, taking outputs unused for `H` hours. Needs `--high-water`; above 0. |
 | `--alert-percent PCT` | `97` | With `--high-water`, report a filesystem still at least this full after the run on standard error. Above 0, at most 100. |
 | `--alert-to NAME` | none | An agent (of the configuration's `agents`) or an XMPP address told of such a filesystem through the relay, at most once an hour. Needs `--high-water`. Repeatable. |
+| `--stray DIR` | none | Under pressure, after every other pass but the floor's last resort, also clear idle Cargo build output found under `DIR` (typically the agents' home), outside the roots and shared directories. See "Stray Cargo output" below. Needs `--high-water`. Repeatable. |
+| `--stray-depth N` | `6` | How many levels below `--stray` to search. At least 1. |
 | `--every-minutes N` | off | Skip the run when every root is under `--high-water` (or no `--high-water` is given) and the last full scan was less than `N` minutes ago. Above 0. |
 | `--aged-cache DIR` | none | An untagged cache, such as `GOCACHE`, whose files are deleted once `--aged-days` old. Repeatable. |
 | `--aged-days D` | `5` | Days unused before an `--aged-cache` file is deleted. Above 0. |
@@ -154,8 +157,8 @@ filesystem is under `--low-water`. A cache used in the last
 (`pressure: kept <cache>: used 0.4h ago, inside the floor (1h)`).
 
 If the filesystem is still at or over `--high-water` after the live
-trim below, the caches the floor kept are cleared too, least recently
-used first, until it is under `--low-water`
+trim and the stray pass below, the caches the floor kept are cleared
+too, least recently used first, until it is under `--low-water`
 (`pressure: <root> is still 99% used; clearing caches inside the
 floor`). Nothing is using them (rule 1) and `clear` keeps one whose
 locks a build holds (rule 2). A full disk fails every build on the
@@ -181,6 +184,46 @@ read nor written for `H` hours and not open. The caches the pressure
 floor kept, which nothing is using, are trimmed the same way. Rule 2
 still holds, and the locks are held while it trims, so a running build
 is never touched.
+
+### Stray Cargo output (`--stray`)
+
+If a filesystem is still at or over `--high-water` after the live trim,
+each `--stray` directory on it is searched for Cargo's build output,
+such as a scratch checkout's `target/` from mutation-test runs, which
+no `--root` or `--shared` reaches. Outside a worktree the test is
+narrower:
+
+* a Cargo profile directory (`debug/` or `release/` holding
+  `.fingerprint/` or `.cargo-lock`), or
+* a target directory whose `CACHEDIR.TAG` Cargo wrote (its comment says
+  "created by cargo") and which holds a `.rustc_info.json` or a profile
+  directory.
+
+Any other tagged directory is left alone: uv tags all of `~/.cache/uv`,
+which holds the environments uvx tools and Python servers run from. So
+is a `node_modules`. The search goes at most `--stray-depth` levels
+down, never follows a symbolic link or leaves the filesystem, skips a
+directory it can't read, and doesn't enter a cache, a `.git`, a
+`node_modules`, a Cargo home, a `--root` or a `--shared`. It runs only
+under pressure, so a quiet host never walks its home.
+
+A stray cache is cleared only if no process has its working directory
+or a file open in the checkout that holds it (the directory above the
+target), no process names it as `CARGO_TARGET_DIR`, and no build holds
+its Cargo locks. It goes least recently used first, until the
+filesystem is under `--low-water`. `--pressure-floor-hours` holds for
+these too, and gives way last as above. Each one cleared is logged:
+
+    STRAY-CLEARED /home/a/scratch/x/target 210.4GB 52h in /home/a/scratch/x
+
+and with `--alert-to`, listed in the run's alert, which is then sent
+even if the filesystem is no longer full (still at most once an hour).
+The paths go only to the `--alert-to` names, the host's operator, as a
+home's paths can name other work on the host.
+
+The run refuses `--stray` as root (exit 2): run it as the directory's
+owner, the agents' user, so it can clear only what that user could. A
+`--stray` directory owned by another user is reported and not searched.
 
 ### Aged caches (`--aged-cache`)
 
@@ -220,7 +263,7 @@ Under `forge-cron-run`, the output goes to
 | Status | Meaning |
 | --- | --- |
 | 0 | The scan finished, whatever it cleared or kept, or it was skipped by `--every-minutes`. |
-| 2 | Bad arguments (thresholds out of order, flags missing their partner), a `--root` or `--shared` that isn't a directory, or an `--aged-cache` that isn't a cache directory. |
+| 2 | Bad arguments (thresholds out of order, flags missing their partner), a `--root`, `--shared` or `--stray` that isn't a directory, an `--aged-cache` that isn't a cache directory, or `--stray` run as root. |
 
 ## See also
 

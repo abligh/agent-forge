@@ -76,6 +76,29 @@ Designs/0041 adds, each off unless given:
      CARGO_TARGET_DIR. One in use is trimmed by --live-trim-hours as a
      live worktree's cache is.
 
+Caches outside the worktrees (designs/0041, third amendment; off
+unless given, and only with --high-water):
+
+  --stray DIR (repeatable), typically the agents' home: if a
+     filesystem is still at --high-water after the passes above, the
+     stray pass searches each --stray directory on it for Cargo's
+     build output only: a Cargo profile directory, or a target whose
+     CACHEDIR.TAG Cargo wrote ("created by cargo") and which holds a
+     `.rustc_info.json` or a profile directory. Any other tagged
+     directory (uv tags all of ~/.cache/uv) and any `node_modules` is
+     left alone. The search goes at most --stray-depth levels down
+     (default 6), never follows a link or leaves the filesystem, and
+     doesn't enter a cache, a `.git`, a `node_modules`, a Cargo home,
+     a --root or a --shared. A cache is cleared only if nothing has its
+     cwd or a file open in the directory that holds it (its checkout),
+     no process names it as CARGO_TARGET_DIR, and its Cargo locks are
+     free; least recently used first, until under --low-water. The
+     floor holds for them, and gives way last as above. Each is logged
+     `STRAY-CLEARED <path> <size> <age> in <holder>` and, with
+     --alert-to, listed in the run's alert, which goes only to those
+     names. It refuses to run as root, and a --stray directory owned by
+     another user is not searched.
+
 Trimming by age (off unless given):
 
   --aged-cache DIR: DIR is a cache that keeps entries rather than a
@@ -126,6 +149,13 @@ CARGO_LOCKS = (".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock")
 CARGO_PROFILES = ("debug", "release")
 LOCK_DEPTH = 2
 PRUNING = ".forge-pruning"
+# --stray: what marks a CACHEDIR.TAG as Cargo's (its comment line), and
+# what besides a profile marks a tagged directory as a Cargo target.
+CARGO_TAG_MARK = b"created by cargo"
+RUSTC_INFO = ".rustc_info.json"
+STRAY_DEPTH = 6
+# Never entered by the stray search.
+STRAY_SKIP = (".git", "node_modules")
 # --alert-to: how often the same roots' alert is sent again.
 ALERT_EVERY_S = 3600
 BIN = os.path.dirname(os.path.realpath(__file__))
@@ -365,6 +395,155 @@ class Locks:
         self.handles = []
 
 
+def is_cargo_target(path):
+    """True if `path` is a target directory Cargo made: a CACHEDIR.TAG
+    with the signature whose comment says Cargo created it, and a
+    `.rustc_info.json` or a Cargo profile directory inside."""
+    try:
+        with open(os.path.join(path, TAG), "rb") as handle:
+            head = handle.read(512)
+    except OSError:
+        return False
+    if not head.startswith(SIGNATURE) or CARGO_TAG_MARK not in head.lower():
+        return False
+    return os.path.isfile(os.path.join(path, RUSTC_INFO)) or any(
+        is_cargo_profile(os.path.join(path, n)) for n in CARGO_PROFILES)
+
+
+def find_strays(top, *, depth=STRAY_DEPTH, skip=(), dev_of=None):
+    """(caches, leftovers) under `top` for the stray pass: Cargo targets
+    (`is_cargo_target`) and profile directories outside one, down to
+    `depth` levels, on `top`'s filesystem, without following links or
+    entering a cache, a .git, a node_modules, a Cargo home or a
+    directory in `skip` (resolved paths: the roots and shared
+    directories). An unreadable directory is skipped."""
+    dev_of = dev_of or (lambda p: os.lstat(p).st_dev)
+    try:
+        device = dev_of(top)
+    except OSError:
+        return [], []
+    skip = {os.path.realpath(s) for s in skip}
+    caches, leftovers = [], []
+    stack = [(top, 0)]
+    while stack:
+        path, level = stack.pop()
+        try:
+            entries = sorted((e for e in os.scandir(path)
+                              if e.is_dir(follow_symlinks=False)),
+                             key=lambda e: e.name)
+        except OSError:
+            continue
+        for entry in reversed(entries):
+            child = entry.path
+            if entry.name in STRAY_SKIP or os.path.realpath(child) in skip:
+                continue
+            try:
+                if dev_of(child) != device:
+                    continue
+            except OSError:
+                continue
+            if entry.name.endswith(PRUNING):
+                leftovers.append(child)
+            elif is_cargo_target(child):
+                caches.append(child)
+            elif entry.name in CARGO_PROFILES and is_cargo_profile(child) \
+                    and not is_cache_dir(child):
+                caches.append(child)
+            elif is_cache_dir(child) or is_cargo_home(child):
+                continue
+            elif level + 1 < depth:
+                stack.append((child, level + 1))
+    return sorted(caches), sorted(leftovers)
+
+
+def stray_holder(cache):
+    """The checkout that holds a stray cache: the directory above a
+    target, or above the target holding an untagged profile."""
+    parent = os.path.dirname(cache.rstrip("/"))
+    if os.path.basename(cache.rstrip("/")) in CARGO_PROFILES and \
+            not is_cache_dir(cache):
+        parent = os.path.dirname(parent)
+    return parent
+
+
+def strays(stray, tops, *, dry_run, now, high_water, low_water,
+           floor_hours, depth, busy, targets, usage, out, dev_of=None,
+           reported=None):
+    """The stray pass: for each --stray directory on a filesystem (among
+    `tops`') still at `high_water`, clear its idle Cargo output, least
+    recently used first, until under `low_water`; (cleared, KiB, the
+    ones the floor kept as (newest, cache, top)). Each cleared one is
+    logged STRAY-CLEARED and added to `reported` as (path, KiB, age
+    hours, holder)."""
+    dev_of = dev_of or (lambda p: os.lstat(p).st_dev)
+    cleared = freed = 0
+    floored = []
+    pressed = {}
+    for top in tops:
+        try:
+            pressed.setdefault(dev_of(top), top)
+        except OSError:
+            continue
+    for top in stray:
+        try:
+            device = dev_of(top)
+        except OSError:
+            continue
+        if device not in pressed:
+            continue
+        before = usage(pressed[device])
+        if before < high_water:
+            continue
+        caches, leftovers = find_strays(top, depth=depth, skip=tops,
+                                        dev_of=dev_of)
+        drop_leftovers(leftovers, dry_run=dry_run, out=out)
+        found = []
+        for cache in caches:
+            holder = stray_holder(cache)
+            real = os.path.realpath(cache)
+            if is_busy(holder, busy) or any(names_cache(t, real)
+                                            for t in targets):
+                out("stray: kept %s: busy (a process is using %s)"
+                    % (cache, holder))
+                continue
+            found.append((newest_file_time(cache), cache, top))
+        out("stray: %s is %.0f%% used; %d stray cache(s) under %s" % (
+            pressed[device], before, len(found), top))
+        st = os.statvfs(top)
+        total_kib = ((st.f_blocks - st.f_bfree) + st.f_bavail) * st.f_frsize / 1024
+        now_used = before
+        for newest, cache, where in sorted(found):
+            if now_used < low_water:
+                break
+            idle = hours(now - newest)
+            if idle < floor_hours:
+                out("stray: kept %s: used %.1fh ago, inside the floor (%gh)"
+                    % (cache, idle, floor_hours))
+                floored.append((newest, cache, where))
+                continue
+            kib = clear(cache, "stray, used %.0fh ago" % idle,
+                        dry_run=dry_run, out=out)
+            if kib is None:
+                continue
+            cleared += 1
+            freed += kib
+            stray_report(cache, kib, idle, dry_run=dry_run, out=out,
+                         reported=reported)
+            if dry_run:
+                now_used -= 100.0 * kib / total_kib if total_kib else 0
+            else:
+                now_used = usage(pressed[device])
+    return cleared, freed, floored
+
+
+def stray_report(cache, kib, idle, *, dry_run, out, reported):
+    out("%sSTRAY-CLEARED %s %.1fGB %.0fh in %s" % (
+        "would be " if dry_run else "", cache, kib / 1048576, idle,
+        stray_holder(cache)))
+    if reported is not None:
+        reported.append((cache, kib, idle, stray_holder(cache)))
+
+
 def current_branch(worktree, run=subprocess.run):
     """The worktree's branch, or None when detached or unreadable."""
     try:
@@ -472,9 +651,12 @@ def prune(roots, *, dry_run, merged_hours, idle_hours, repo, token,
           now=None, busy=None, branch_of=current_branch, finished_of=pr_finished,
           out=print, shared=(), high_water=None, low_water=None,
           floor_hours=1.0, targets=None, usage=used_percent,
-          live_trim_hours=None):
+          live_trim_hours=None, stray=(), stray_depth=STRAY_DEPTH,
+          dev_of=None, reported=None):
     """Scan `roots` (and `shared`), clear what the rules allow, then,
-    with `high_water`, clear more under pressure; (cleared, kept, KiB)."""
+    with `high_water`, clear more under pressure, and then, with
+    `stray`, Cargo output outside them; (cleared, kept, KiB).
+    Cleared stray caches are added to `reported`."""
     now = time.time() if now is None else now
     busy = busy_paths() if busy is None else busy
     cleared = kept = freed = 0
@@ -512,7 +694,7 @@ def prune(roots, *, dry_run, merged_hours, idle_hours, repo, token,
                     continue
                 cleared += 1
                 freed += kib
-    if shared:
+    if shared or stray:
         targets = target_dirs() if targets is None else targets
     seen = set()
     for root in shared:
@@ -562,11 +744,22 @@ def prune(roots, *, dry_run, merged_hours, idle_hours, repo, token,
                 busy=busy, low_water=low_water, high_water=high_water,
                 usage=usage, out=out)
             freed += kib
-        n, kib = break_floor(floored, tops, dry_run=dry_run, now=now,
-                             high_water=high_water, low_water=low_water,
-                             usage=usage, out=out)
+        if stray:
+            n, kib, more = strays(
+                stray, tops, dry_run=dry_run, now=now, high_water=high_water,
+                low_water=low_water, floor_hours=floor_hours,
+                depth=stray_depth, busy=busy, targets=targets, usage=usage,
+                out=out, dev_of=dev_of, reported=reported)
+            cleared += n
+            freed += kib
+            floored = floored + more
+        n, kib, n_stray = break_floor(
+            floored, tops + [s for s in stray if s not in tops],
+            dry_run=dry_run, now=now, high_water=high_water,
+            low_water=low_water, usage=usage, out=out, stray=stray,
+            reported=reported)
         cleared += n
-        kept -= n
+        kept -= n - n_stray
         freed += kib
     return cleared, kept, freed
 
@@ -617,13 +810,15 @@ def relieve(spare, roots, *, dry_run, now, high_water, low_water,
 
 
 def break_floor(floored, roots, *, dry_run, now, high_water, low_water,
-                usage, out):
+                usage, out, stray=(), reported=None):
     """The last resort: for each root still at `high_water` after every
     other pass, clear the spare caches the floor kept (`floored`,
     [(newest, cache, root)]), least recently used first, until it is
     under `low_water`. Nothing is using them, and `clear` keeps one
-    whose Cargo locks are held. Returns (cleared, KiB)."""
-    cleared = freed = 0
+    whose Cargo locks are held. Those found by the stray pass (their
+    root is in `stray`) are reported as it reports its own. Returns
+    (cleared, KiB, how many of them were stray)."""
+    cleared = freed = strayed = 0
     for root in roots:
         now_used = usage(root)
         mine = sorted(c for c in floored if c[2] == root)
@@ -633,7 +828,7 @@ def break_floor(floored, roots, *, dry_run, now, high_water, low_water,
             "floor" % (root, now_used))
         st = os.statvfs(root)
         total_kib = ((st.f_blocks - st.f_bfree) + st.f_bavail) * st.f_frsize / 1024
-        for newest, cache, _ in mine:
+        for newest, cache, where in mine:
             if now_used < low_water:
                 break
             if not os.path.exists(cache):
@@ -645,13 +840,17 @@ def break_floor(floored, roots, *, dry_run, now, high_water, low_water,
                 continue
             cleared += 1
             freed += kib
+            if where in stray:
+                strayed += 1
+                stray_report(cache, kib, hours(now - newest),
+                             dry_run=dry_run, out=out, reported=reported)
             if dry_run:
                 now_used -= 100.0 * kib / total_kib if total_kib else 0
             else:
                 now_used = usage(root)
         out("pressure: %s %s %.0f%% used after clearing inside the floor" % (
             root, "would be" if dry_run else "now", now_used))
-    return cleared, freed
+    return cleared, freed, strayed
 
 
 def stamp_path(roots, environ):
@@ -820,12 +1019,15 @@ def relay_sender(environ):
     return merger.relay_sender(project, environ)
 
 
-def alert(roots, *, percent, usage, to, send, stamp, now, dry_run, err):
+def alert(roots, *, percent, usage, to, send, stamp, now, dry_run, err,
+          strays=()):
     """--alert-percent: report each filesystem among `roots` still at
     least `percent` used on stderr, and, with `to`, tell each name
     through `send()` (a function returning the sender), at most once
-    every ALERT_EVERY_S, as `stamp` records. Returns the roots so
-    full."""
+    every ALERT_EVERY_S, as `stamp` records. The stray caches cleared
+    (`strays`, [(path, KiB, idle hours, holder)]) go in the same
+    message, which is sent for them even when no filesystem is still
+    full. Returns the roots so full."""
     full, devices = [], set()
     for root in roots:
         try:
@@ -840,17 +1042,26 @@ def alert(roots, *, percent, usage, to, send, stamp, now, dry_run, err):
             full.append((root, used))
             err("%s: ALERT: %s is %.0f%% used after pruning (alert at %g%%)"
                 % (PROG, root, used, percent))
-    if not full or not to or dry_run:
+    if not (full or strays) or not to or dry_run:
         return full
     last = last_scan(stamp)
     if last is not None and now - last < ALERT_EVERY_S:
         err("%s: alert already sent %.0f min ago; not again yet"
             % (PROG, (now - last) / 60))
         return full
-    text = ("From: %s\nThe disk is nearly full on %s, after pruning: %s. "
-            "Builds there fail with no space left; clear build output by "
-            "hand." % (PROG, socket.gethostname(), ", ".join(
-                "%s %.0f%% used" % (root, used) for root, used in full)))
+    text = "From: %s\n" % PROG
+    if full:
+        text += ("The disk is nearly full on %s, after pruning: %s. "
+                 "Builds there fail with no space left; clear build output "
+                 "by hand." % (socket.gethostname(), ", ".join(
+                     "%s %.0f%% used" % (root, used) for root, used in full)))
+    if strays:
+        text += ("%sCleared Cargo build output outside the worktrees on %s, "
+                 "under disk pressure:\n%s" % (
+                     "\n" if full else "", socket.gethostname(), "\n".join(
+                         "- %s (%.1f GB, unused %.0fh), in %s"
+                         % (path, kib / 1048576, idle, holder)
+                         for path, kib, idle, holder in strays)))
     try:
         sender = send()
     except config.ConfigError as e:
@@ -908,6 +1119,13 @@ def main(argv=None, out=print, err=None, environ=None, **hooks):
     parser.add_argument("--alert-to", action="append", default=[],
                         help="an agent or XMPP address told of such a "
                              "filesystem through the relay (repeatable)")
+    parser.add_argument("--stray", action="append", default=[],
+                        help="under pressure, also clear idle Cargo build "
+                             "output found under this directory, outside "
+                             "the roots (repeatable; needs --high-water)")
+    parser.add_argument("--stray-depth", type=int, default=STRAY_DEPTH,
+                        help="how many levels below --stray to search "
+                             "(default %d)" % STRAY_DEPTH)
     parser.add_argument("--every-minutes", type=float,
                         help="skip the scan if every root is under "
                              "--high-water and the last was this recent")
@@ -938,8 +1156,28 @@ def main(argv=None, out=print, err=None, environ=None, **hooks):
             args.every_minutes is not None and args.every_minutes <= 0):
         err("%s: --pressure-floor-hours must be >= 0, --every-minutes > 0" % PROG)
         return 2
+    if args.stray and (args.high_water is None or args.stray_depth < 1):
+        err("%s: --stray needs --high-water, and --stray-depth must be "
+            ">= 1" % PROG)
+        return 2
+    euid = hooks.pop("euid", None)
+    euid = os.geteuid() if euid is None else euid
+    if args.stray and euid == 0:
+        err("%s: --stray is not run as root; run it as the directory's "
+            "owner" % PROG)
+        return 2
     roots = [os.path.expanduser(r) for r in args.root]
     shared = [os.path.expanduser(r) for r in args.shared]
+    stray = []
+    for top in (os.path.expanduser(s) for s in args.stray):
+        if os.path.islink(top) or not os.path.isdir(top):
+            err("%s: --stray %s is not a directory" % (PROG, top))
+            return 2
+        if os.stat(top).st_uid != euid:
+            err("%s: --stray %s belongs to another user; not searched"
+                % (PROG, top))
+            continue
+        stray.append(top)
     aged = [os.path.expanduser(r) for r in args.aged_cache]
     for top in aged:
         # A link as the cache itself would send the walk elsewhere, and
@@ -975,13 +1213,15 @@ def main(argv=None, out=print, err=None, environ=None, **hooks):
             err("%s: no configuration (%s); judging every worktree by --idle-hours"
                 % (PROG, e))
     send = hooks.pop("send", None)
+    reported = []
     hooks = dict(hooks, now=now)
     cleared, kept, kib = prune(
         roots, dry_run=args.dry_run, merged_hours=args.merged_hours,
         idle_hours=args.idle_hours, repo=repo, token=token, out=out,
         shared=shared, high_water=args.high_water, low_water=args.low_water,
         floor_hours=args.pressure_floor_hours,
-        live_trim_hours=args.live_trim_hours, **hooks)
+        live_trim_hours=args.live_trim_hours, stray=stray,
+        stray_depth=args.stray_depth, reported=reported, **hooks)
     for top in aged:
         trim_aged(top, args.aged_days * 86400, now=now,
                   dry_run=args.dry_run, out=out)
@@ -993,7 +1233,7 @@ def main(argv=None, out=print, err=None, environ=None, **hooks):
               send=(lambda: send) if send else (lambda: relay_sender(environ)),
               stamp=os.path.join(os.path.dirname(stamp), "alert-" +
                                  os.path.basename(stamp).split("-")[-1]),
-              now=now, dry_run=args.dry_run, err=err)
+              now=now, dry_run=args.dry_run, err=err, strays=reported)
     out("%s: %s %d, kept %d, %.1f GB" % (
         PROG, "would clear" if args.dry_run else "cleared", cleared, kept, kib / 1048576))
     return 0
