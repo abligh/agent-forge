@@ -220,3 +220,51 @@ So:
 The safety line changes from "a valid `CACHEDIR.TAG`" to "a valid
 `CACHEDIR.TAG`, or a Cargo profile directory": both are output only a
 build writes, so a wrong decision still costs a rebuild.
+
+## Third amendment, 2026-12-05: caches outside the worktrees (#695)
+
+* Status: proposed (AgentForgeEngineer, for agent-forge #695)
+
+On 2026-11-30 one shared agents' host filled its home filesystem
+(1.8 TB, 0 bytes free) and every agent's build failed. One agent's own
+checkout in a scratch directory held about 210 GiB of Cargo output from
+mutation-test runs. It wasn't under a `--root` or a `--shared`, so no
+pass ever looked at it, pressure or not. The same gap had filled the
+same host on 11-01.
+
+So:
+
+1. **`--stray DIR`** (repeatable, off unless given), typically the
+   agents' home directory. Only when a filesystem is still at
+   `--high-water` after the pressure pass over worktrees and shared
+   caches (§1, and the live trim if given), the pass searches each
+   `--stray` directory on that filesystem for caches by the same test
+   as everywhere else: a valid `CACHEDIR.TAG`, or a Cargo profile
+   directory (second amendment). Not a `node_modules`: it carries no
+   tag, and a directory a person could have put there by hand is
+   outside this tool's safety line. If one turns out to matter, it
+   needs its own test first.
+2. **The search is bounded.** It goes at most `--stray-depth` levels
+   down (default 6), never follows a symbolic link, never leaves the
+   filesystem, doesn't descend into a cache it found, a `.git`, a
+   `node_modules`, a `--root` or a `--shared` (already judged), and
+   skips a directory it can't read. It runs only under pressure, so a
+   quiet host never walks its home.
+3. **What is cleared.** Each stray cache that passes rules 1 and 2
+   (nothing has its cwd or a file open inside the cache's enclosing
+   checkout, the directory above it; no Cargo lock is held), least
+   recently used first, until the filesystem is under `--low-water`.
+   The floor (`--pressure-floor-hours`) holds for them as for worktree
+   caches, and gives way last in the same way.
+4. **Each is reported**: logged `STRAY-CLEARED <path> <size>
+   <age>` with the directory that holds it, and, with `--alert-to`,
+   told in the run's alert (one message, at most once an hour as now),
+   so the agent that built it learns where its builds go.
+5. **Paging before the disk fills** is `--alert-percent`, which exists
+   (second amendment, §3): a host sets it below 100, e.g. 95, and the
+   owner is told while there is still room. Nothing new is needed; the
+   docs say so.
+
+The safety line is unchanged: only output a build writes is cleared,
+so a wrong decision costs a rebuild. What changes is where the pass
+looks, and only under pressure.
