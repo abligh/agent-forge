@@ -147,8 +147,11 @@ is queue time.
 
 In "Recognising the head", test 2 becomes: the second parent is an
 ancestor of the default branch's head, **or** `verdicts.log` holds a
-green verdict for it, at any tier, with the steps' configuration digest
-of now (as test 4 asks of the first parent). Tests 1, 3 and 4 are
+green verdict for it that is not itself merge-only (a quick or full
+run of its own), with the steps' configuration digest of now. A
+merge-only green doesn't count for the second parent, so a stack can't
+climb on narrowed runs alone: each layer below was run in full at
+least once. Tests 1, 3 and 4 are
 unchanged, so a hand-resolved merge or a red or unchecked first parent
 still gets a normal run, and `labels.rerun` still asks for one.
 
@@ -166,8 +169,9 @@ steps it names, over what the layer below changed.
 
 - A clean merge of a head green here onto a green first parent is
   merge-only and runs only the named steps, from the first parent.
-- The same with the second parent red here, unchecked, or green under
-  other steps' digest is a normal run, with that reason logged.
+- The same with the second parent red here, unchecked, green under
+  other steps' digest, or green only by a merge-only run is a normal
+  run, with that reason logged.
 - A second parent on the default branch behaves as before.
 
 ### Docs
