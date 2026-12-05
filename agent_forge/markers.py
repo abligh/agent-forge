@@ -7,6 +7,10 @@
   it until N closes. One line may name several, `Blocked-by: #N, #M`
   (commas, `and` or spaces between them): hold it until all close.
 * `Defer-until: <time>`: hold it until then. The newest such line wins.
+* `Armed at <sha>`, the full 40-character commit id, in a reviewer
+  agent's comment (`forge-arm` writes it, after `Not-a-review.`): the
+  head that reviewer armed its approval for, so that `labels.armed`
+  counts for that head only (designs/0072).
 
 Only prose counts: a marker quoted in a fenced or indented code block
 is not one, so a comment can explain the markers without setting them.
@@ -23,6 +27,8 @@ NUMBER_RE = re.compile(r"#(\d+)")
 FENCE_RE = re.compile(r"^\s*(```|~~~).*?(^\s*\1|\Z)", re.MULTILINE | re.DOTALL)
 DEFER_RE = re.compile(r"^Defer-until:[ \t]*(.+?)[ \t]*$",
                       re.MULTILINE | re.IGNORECASE)
+ARMED_RE = re.compile(r"\bArmed at ([0-9a-f]{40})(?![0-9A-Za-z])",
+                      re.IGNORECASE)
 DEFER_FORMATS = ("%Y-%m-%dT%H:%M:%S%z", "%Y-%m-%dT%H:%M%z", "%Y-%m-%d")
 
 
@@ -42,6 +48,19 @@ def blockers(text):
     lines."""
     return {int(n) for m in BLOCKED_RE.finditer(prose(text))
             for n in NUMBER_RE.findall(m.group(1))}
+
+
+def armed_shas(text):
+    """The commit ids `text` names on `Armed at <sha>` lines, in prose,
+    lower-cased. Only a full 40-character id counts: a short one could
+    name a later commit too."""
+    return {m.group(1).lower() for m in ARMED_RE.finditer(prose(text))}
+
+
+def armed_text(sha):
+    """The comment `forge-arm` posts for an approval armed at `sha`."""
+    return ("Not-a-review. Armed at %s: approval follows when the checks "
+            "are green." % sha)
 
 
 def parse_time(value):
