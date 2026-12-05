@@ -115,7 +115,8 @@ to `merge_only.steps`.
   the resolution is new code.
 * Upper stack layers that merge the layer below, not the default
   branch: the second-parent rule excludes them. The Merger's restack
-  already handles most of these.
+  already handles most of these. (Changed by the 2026-12-05 amendment
+  below.)
 
 ## Steps
 
@@ -123,3 +124,53 @@ to `merge_only.steps`.
    config check. One release.
 2. The start-order place.
 3. `merge_only_escapes`.
+
+## Amendment, 2026-12-05: a clean merge of a green stack base
+
+"Not done" left out upper stack layers that merge the layer below,
+expecting the Merger's restack to handle most of them. It doesn't
+handle them all. One project, the 24 h to 2026-12-05 15:21Z (#646):
+
+| Quick runs | Runs | Run time |
+| --- | ---: | ---: |
+| All | 323 | 68.5 h |
+| A merge of a green stack base onto a green head | 32 | 7.5 h |
+| … of which clean (tree equals the parents' `git merge-tree`) | 20 | 4.8 h |
+
+The 20 were 13 pull requests, all in stacks; each second parent was
+the head of the pull request below. All 32 were green. The median wait
+for a quick slot was 58 s that day, so the gain is slot time, not
+queue time; on a day like 11-29 (an 88-minute median wait) slot time
+is queue time.
+
+### Change
+
+In "Recognising the head", test 2 becomes: the second parent is an
+ancestor of the default branch's head, **or** `verdicts.log` holds a
+green verdict for it, at any tier, with the steps' configuration digest
+of now (as test 4 asks of the first parent). Tests 1, 3 and 4 are
+unchanged, so a hand-resolved merge or a red or unchecked first parent
+still gets a normal run, and `labels.rerun` still asks for one.
+
+Nothing else changes: such a head runs `checks.merge_only.steps`,
+narrowed from its first parent, so the stack base's changes are what
+the narrowing measures. It is still a run, not a skip, for 0067's
+reason. The verdict's tier is `merge-only`, and its note names the
+second parent's kind (`main` or `green head`), so the
+`merge_only_escapes` figure, when built, can tell the two apart.
+
+The gain is less than the 4.8 h: a merge-only run still runs the
+steps it names, over what the layer below changed.
+
+### Tests
+
+- A clean merge of a head green here onto a green first parent is
+  merge-only and runs only the named steps, from the first parent.
+- The same with the second parent red here, unchecked, or green under
+  other steps' digest is a normal run, with that reason logged.
+- A second parent on the default branch behaves as before.
+
+### Docs
+
+`docs/tools/forge-pr-check.md` and the `merge_only_from` docstring:
+the second parent's two kinds.
