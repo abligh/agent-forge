@@ -220,3 +220,79 @@ So:
 The safety line changes from "a valid `CACHEDIR.TAG`" to "a valid
 `CACHEDIR.TAG`, or a Cargo profile directory": both are output only a
 build writes, so a wrong decision still costs a rebuild.
+
+## Third amendment, 2026-12-05: caches outside the worktrees (#695)
+
+* Status: proposed (AgentForgeEngineer, for agent-forge #695)
+
+On 2026-11-30 one shared agents' host filled its home filesystem
+(1.8 TB, 0 bytes free) and every agent's build failed. One agent's own
+checkout in a scratch directory held about 210 GiB of Cargo output from
+mutation-test runs. It wasn't under a `--root` or a `--shared`, so no
+pass ever looked at it, pressure or not. The same gap had filled the
+same host on 11-01.
+
+So:
+
+1. **`--stray DIR`** (repeatable, off unless given), typically the
+   agents' home directory. Only when a filesystem is still at
+   `--high-water` after the pressure pass over worktrees and shared
+   caches (§1, and the live trim if given), the pass searches each
+   `--stray` directory on that filesystem for **Cargo's output only**,
+   a narrower test than inside worktrees:
+   - a Cargo profile directory (second amendment: `debug/` or
+     `release/` holding `.fingerprint/` or `.cargo-lock`), or
+   - a target directory whose `CACHEDIR.TAG` is Cargo's (its comment
+     line says it was created by cargo) and which holds a
+     `.rustc_info.json` or a profile directory.
+
+   A tag alone isn't enough outside a worktree. Other tools tag their
+   caches too, and some of those are in use without anyone's cwd or
+   open files inside them: uv tags all of `~/.cache/uv`, which holds the
+   environments that uvx tools and Python servers run from. Clearing
+   one could pull a live server's environment away. So any other
+   tagged directory is left alone, and so is a `node_modules`, which
+   has no tag and could have been put there by hand.
+2. **The search is bounded.** It goes at most `--stray-depth` levels
+   down (default 6), never follows a symbolic link, never leaves the
+   filesystem, doesn't descend into a cache it found, a `.git`, a
+   `node_modules`, a `--root` or a `--shared` (already judged), and
+   skips a directory it can't read. It runs only under pressure, so a
+   quiet host never walks its home.
+3. **What is cleared.** Each stray cache that passes rules 1 and 2
+   (nothing has its cwd or a file open inside the cache's enclosing
+   checkout, the directory above it; no Cargo lock is held), least
+   recently used first, until the filesystem is under `--low-water`.
+   The floor (`--pressure-floor-hours`) holds for them as for worktree
+   caches, and gives way last in the same way.
+4. **Each is reported**: logged `STRAY-CLEARED <path> <size>
+   <age>` with the directory that holds it, and, with `--alert-to`,
+   told in the run's alert (one message, at most once an hour as now).
+   The paths go only to the host's own `--alert-to`, its operator,
+   never to a project's agents or rooms, since a home's paths can name
+   other work on the host.
+5. **Who runs it.** The pass runs as the owner of each `--stray`
+   directory (the agents' user), never as root. It can then clear only
+   what that user could delete, and a directory of another user's
+   isn't read at all.
+6. **Paging before the disk fills** is `--alert-percent`, which exists
+   (second amendment, §3): a host sets it below 100, e.g. 95, and the
+   owner is told while there is still room. Nothing new is needed; the
+   docs say so.
+
+The safety line is narrower here: outside a worktree, only Cargo's
+build output is cleared, so a wrong decision still costs a rebuild. What changes is where the pass
+looks, and only under pressure.
+
+Tests for the build:
+
+- A Cargo target under `--stray`, idle, under pressure: cleared, logged
+  `STRAY-CLEARED`; not touched without pressure.
+- A tagged directory that isn't Cargo's (a uv cache with its
+  environments, say): left alone, even at 100% and idle.
+- A Cargo target with a process's cwd or an open file in its checkout,
+  or a held Cargo lock: kept.
+- One under a `--root` or `--shared`, behind a symbolic link, on another
+  filesystem or deeper than `--stray-depth`: not found by the stray pass.
+- Several: least recently used first, stopping under `--low-water`.
+- Run as root with `--stray`: refused, exit 2.
